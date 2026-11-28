@@ -104,7 +104,7 @@ pub fn apply_unary(op: &str, operand: Object) -> VmResult<Object> {
     let operand = operand.unwrap_named();
     match op {
         "-" | "负" => match integer(&operand) {
-            Some(i) => Ok(Object::Int(-i)),
+            Some(i) => Ok(Object::Int(i.wrapping_neg())),
             None => match float(&operand) {
                 Some(f) => Ok(Object::Float(-f)),
                 None => Err(VmError::new("一元负号要求整数或小数")),
@@ -124,7 +124,8 @@ pub fn apply_unary(op: &str, operand: Object) -> VmResult<Object> {
 
 fn add(left: Object, right: Object) -> VmResult<Object> {
     if let (Some(a), Some(b)) = (integer(&left), integer(&right)) {
-        return Ok(Object::Int(a + b));
+        // 与 tree 引擎一致采用环绕语义，避免 debug 构建下整数溢出 panic
+        return Ok(Object::Int(a.wrapping_add(b)));
     }
     if let (Some(a), Some(b)) = (float(&left), float(&right)) {
         return Ok(Object::Float(a + b));
@@ -147,19 +148,20 @@ fn add(left: Object, right: Object) -> VmResult<Object> {
 fn arithmetic(op: &str, left: Object, right: Object) -> VmResult<Object> {
     if let (Some(a), Some(b)) = (integer(&left), integer(&right)) {
         let value = match op {
-            "-" | "减" => a - b,
-            "*" | "乘" => a * b,
+            // 整数统一环绕语义，与 tree 引擎对齐且不在 debug 构建 panic
+            "-" | "减" => a.wrapping_sub(b),
+            "*" | "乘" => a.wrapping_mul(b),
             "/" | "除" => {
                 if b == 0 {
                     return Err(VmError::new("整数除零"));
                 }
-                a / b
+                a.wrapping_div(b)
             }
             "%" | "模" => {
                 if b == 0 {
                     return Err(VmError::new("整数模零"));
                 }
-                a % b
+                a.wrapping_rem(b)
             }
             _ => unreachable!("算术运算分支已限定"),
         };

@@ -11,6 +11,12 @@ use fan_lexer::{Lexer, Token, TokenType};
 /// 优先级数值，越大结合越紧。
 pub type Precedence = u8;
 
+/// 表达式最大嵌套深度。超过即报解析错误而不是任递归下降撑爆原生栈
+/// （恶意或畸形的超深嵌套会触发 stack overflow 使进程 abort）。
+/// 取值远大于正常程序所需，又足以在原生栈耗尽前被拦截；注意括号等结构
+/// 每嵌套一层会经 parse_prefix→parse_expression 双重递归，故阈值不宜过大。
+pub const MAX_EXPR_DEPTH: usize = 128;
+
 /// 语法分析器。
 pub struct Parser {
     lexer: Lexer,
@@ -26,6 +32,8 @@ pub struct Parser {
     /// 块嵌套深度：0 表示模块顶层。扩展方法（`定义 类型 的 方法 …`）
     /// 只允许在模块顶层声明，块内出现即报错。
     block_depth: usize,
+    /// 表达式递归嵌套深度，用于在栈溢出前拦截超深嵌套。
+    expr_depth: usize,
 }
 
 impl Parser {
@@ -45,6 +53,7 @@ impl Parser {
             paren_depth: 0,
             implicit_call_ok: false,
             block_depth: 0,
+            expr_depth: 0,
         }
     }
 
@@ -1815,6 +1824,23 @@ impl Parser {
     // ------------------------------------------------------------ 表达式
 
     fn parse_expression(&mut self, prec: Precedence) -> Option<ast::Expr> {
+        // 深度守卫：所有嵌套表达式（括号、数组、运算、调用等）都经此递归下降，
+        // 在原生栈耗尽前拦截超深嵌套，返回解析错误而非让进程 stack overflow。
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            let token = self.cur.clone();
+            self.add_error(
+                &token,
+                format_args!("表达式嵌套超过最大深度 {MAX_EXPR_DEPTH}"),
+            );
+            return None;
+        }
+        self.expr_depth += 1;
+        let result = self.parse_expression_inner(prec);
+        self.expr_depth -= 1;
+        result
+    }
+
+    fn parse_expression_inner(&mut self, prec: Precedence) -> Option<ast::Expr> {
         let mut left = self.parse_prefix()?;
         left = self.parse_postfix(left)?;
         loop {
@@ -4465,5 +4491,24 @@ mod tests {
     fn 本地不能用于类型方法() {
         let errs = parse_err("定义 矩形 的 方法 本地(\"绘制\") 画()\n    返回 空\n结束");
         assert!(errs.first_message().unwrap().contains("不能用于类型方法"));
+    }
+
+    #[test]
+    fn 超深嵌套表达式报解析错误而非栈溢出() {
+        // 回归：万层括号曾让递归下降撑爆原生栈、进程 abort
+        let deep = format!("变量 x = {}1{}", "(".repeat(5000), ")".repeat(5000));
+        let errs = parse_err(&deep);
+        assert!(
+            errs.first_message().unwrap().contains("嵌套超过最大深度"),
+            "实际：{:?}",
+            errs.first_message()
+        );
+    }
+
+    #[test]
+    fn 正常深度嵌套仍可解析() {
+        // 阈值内的嵌套（远小于 MAX_EXPR_DEPTH）不应被误伤
+        let src = format!("变量 x = {}1{}", "(".repeat(50), ")".repeat(50));
+        parse_ok(&src);
     }
 }

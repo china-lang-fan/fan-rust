@@ -13,6 +13,11 @@ use fan_code::opcode::Opcode;
 use fan_object::{Builtin, Object, Runtime, TagContextValue};
 
 use crate::error::{VmError, VmResult};
+
+/// 函数调用帧最大嵌套深度。`invoke_bytecode_function` 会嵌套调用 `execute`，
+/// 每层凡函数调用对应一帧原生栈，超过上限即报 VM 错误而不是栈溢出 abort。
+/// 与 tree 引擎的 MAX_CALL_DEPTH 保持一致。
+pub const MAX_FRAME_DEPTH: usize = 40;
 use crate::frame::Frame;
 use crate::loader::ModuleLoader;
 use crate::upvalue::{ModuleId, Upvalue};
@@ -1217,6 +1222,11 @@ impl<'m> Vm<'m> {
         // 闭包携带的 upvalue 作为本帧 upvalue 槽的前缀，Load/StoreUpvalue 按索引访问。
         // 这些句柄来自外层，abs_pos 用哨兵标记，帧退出时不做关闭处理。
         frame.open_upvalues = upvalues.into_iter().map(|up| (usize::MAX, up)).collect();
+        if self.frames.len() >= MAX_FRAME_DEPTH {
+            return Err(VmError::new(format!(
+                "函数调用嵌套超过最大深度 {MAX_FRAME_DEPTH}"
+            )));
+        }
         self.frames.push(frame);
         let exec_result = self.execute();
 

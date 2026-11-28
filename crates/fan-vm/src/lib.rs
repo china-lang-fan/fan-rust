@@ -1005,4 +1005,20 @@ mod tests {
         // 满足元数时正常执行
         assert_eq!(run_with_natives("len([1, 2, 3])").unwrap(), Object::Int(3));
     }
+
+    #[test]
+    fn 超深函数调用返回错误而非栈溢出() {
+        // 回归：无限递归曾因 invoke_bytecode_function 嵌套 execute 撑爆原生栈。
+        // 用有限但超过 MAX_FRAME_DEPTH 的递归，避免在到达守卫前撑爆测试线程小栈。
+        let src = "函数 f(整数 n)\n\
+                     如果 n 大于 50 那么 返回 n 结束\n\
+                     返回 f(n 加 1)\n\
+                   结束\nf(1)";
+        let err = run_source(src).unwrap_err();
+        assert!(
+            err.message.contains("调用嵌套超过最大深度"),
+            "实际：{}",
+            err.message
+        );
+    }
 }

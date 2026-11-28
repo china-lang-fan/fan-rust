@@ -14,6 +14,14 @@ use fan_object::{
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// 函数调用最大嵌套深度。超过即返回运行时错误而不是任递归撑爆原生栈
+/// （无限递归会触发 stack overflow 使进程 abort，且无法被 稍后/恢复 兜底）。
+/// 注意每个凡函数调用在宿主侧对应 eval_expr→apply_function→eval_block 等多层
+/// 原生栈帧，debug 构建单帧开销大，在 2MB 测试线程栈上约数十层即耗尽；
+/// 故阈值取较小值 40：远大于正常程序的递归需求，又能在各种栈大小下、
+/// 栈耗尽前稳定触发。
+pub const MAX_CALL_DEPTH: usize = 40;
+
 /// 解释器：持有一个根环境与执行状态。
 pub struct Interpreter {
     /// 当前作用域。函数调用时会被替换为更内层的作用域。
@@ -1446,6 +1454,15 @@ impl Interpreter {
         // `定义 本地(...)` 绑定了原生实现的函数直接转调，不再执行函数体。
         if fn_obj.native_impl.is_some() {
             return self.call_native_impl(&fn_obj, args, pos);
+        }
+
+        // 递归深度守卫：在构造新栈帧前拦截超深调用，返回运行时错误
+        // （可被上层捕获）而不是让原生栈溢出 abort。
+        if self.fn_depth >= MAX_CALL_DEPTH {
+            return Err(FanError::at(
+                format!("函数调用嵌套超过最大深度 {MAX_CALL_DEPTH}"),
+                pos,
+            ));
         }
 
         // 标签处理器通过 `上下文.替换实现(...)` 改写了实现：转调替换函数。
@@ -2939,5 +2956,27 @@ mod tests {
         assert_eq!(run("长度([1, 2, 3])").unwrap(), Object::Int(3));
         // 可变参内建（arity=None）不受下限校验影响
         assert!(run("打印()").is_ok());
+    }
+
+    #[test]
+    fn 超深函数调用返回错误而非栈溢出() {
+        // 回归：超深递归曾让原生栈溢出 abort，现应在深度上限处报 FanError。
+        // 用有限但超过 MAX_CALL_DEPTH 的递归，避免在到达守卫前撑爆测试线程小栈。
+        let src = "函数 f(整数 n)\n\
+                     如果 n 大于 50 那么 返回 n 结束\n\
+                     返回 f(n 加 1)\n\
+                   结束\nf(1)";
+        let err = run(src).unwrap_err();
+        assert!(err.contains("调用嵌套超过最大深度"), "实际：{err}");
+    }
+
+    #[test]
+    fn 正常深度递归不受深度守卫影响() {
+        // 用较浅递归验证守卫不误伤（cargo 测试线程栈比发布二进制小，故不取大值）
+        let src = "函数 求和(整数 n) -> 整数\n\
+                     如果 n 小于等于 1 那么 返回 1 结束\n\
+                     返回 n 加 求和(n 减 1)\n\
+                   结束\n求和(20)";
+        assert_eq!(run(src).unwrap(), Object::Int(210));
     }
 }
