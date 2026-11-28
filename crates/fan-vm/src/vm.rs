@@ -1218,7 +1218,11 @@ impl<'m> Vm<'m> {
             };
             self.slots.push(Object::array(rest));
         }
-        let mut frame = Frame::function(module_id, index, base, args.len());
+        // 此刻实参已从操作数栈弹出，栈顶之上只剩调用方的中间操作数（如
+        // `1 加 f(...)` 里先压入的 `1`）。记下该长度作为本帧操作数栈基址，
+        // 函数返回时截断回此点再压返回值，避免本帧临时压栈污染调用方栈布局。
+        let stack_base = self.stack.len();
+        let mut frame = Frame::function(module_id, index, base, stack_base, args.len());
         // 闭包携带的 upvalue 作为本帧 upvalue 槽的前缀，Load/StoreUpvalue 按索引访问。
         // 这些句柄来自外层，abs_pos 用哨兵标记，帧退出时不做关闭处理。
         frame.open_upvalues = upvalues.into_iter().map(|up| (usize::MAX, up)).collect();
@@ -1273,6 +1277,9 @@ impl<'m> Vm<'m> {
         }
         // 回收本帧槽位。
         self.slots.truncate(base);
+        // 回收本帧操作数栈：截断到进入本帧时记录的基址，丢弃函数体执行期间压入的
+        // 所有临时操作数，再由下面的 match 把返回值压在调用方栈顶，保证嵌套调用互不污染。
+        self.stack.truncate(finished.stack_base);
 
         match exec_result {
             Ok(mut result) => {

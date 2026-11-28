@@ -22,6 +22,10 @@ pub struct Frame {
     pub ip: usize,
     /// 本帧局部槽位在 VM 槽位数组中的基址。
     pub slot_base: usize,
+    /// 本帧开始执行时操作数栈（`Vm::stack`）的长度。函数体内的所有压栈/弹栈都
+    /// 发生在此基址之上；返回时把操作数栈截断回该基址，再压入返回值，从而让嵌套
+    /// 调用帧之间的临时操作数互不污染（递归时尤为关键）。
+    pub stack_base: usize,
     /// 实际收到的实参个数（模块入口为 0），供默认参数缺省判定读取。
     pub argc: usize,
     /// 本帧创建的 open upvalue，按本帧局部槽的绝对位置登记。
@@ -45,6 +49,7 @@ impl Frame {
             function_index: Frame::ENTRY,
             ip: 0,
             slot_base,
+            stack_base: 0,
             argc: 0,
             open_upvalues: Vec::new(),
             defers: Vec::new(),
@@ -57,6 +62,7 @@ impl Frame {
         module_id: ModuleId,
         function_index: u16,
         slot_base: usize,
+        stack_base: usize,
         argc: usize,
     ) -> Self {
         Frame {
@@ -64,6 +70,7 @@ impl Frame {
             function_index,
             ip: 0,
             slot_base,
+            stack_base,
             argc,
             open_upvalues: Vec::new(),
             defers: Vec::new(),
