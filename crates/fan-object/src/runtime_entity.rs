@@ -513,6 +513,22 @@ impl Builtin {
             func,
         }
     }
+
+    /// 校验实参数量是否满足登记的最少元数。
+    ///
+    /// `arity` 语义为「最少参数个数」，`None` 表示不校验（可变参内建，如 `print`）。
+    /// 仅做下限检查，因此接受可选参数、可变参数的内建不会被误伤。
+    pub fn check_arity(&self, actual: usize) -> Result<(), String> {
+        if let Some(min) = self.arity {
+            if actual < min {
+                return Err(format!(
+                    "内建 {} 至少需要 {} 个参数，实际 {} 个",
+                    self.name, min, actual
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for Builtin {
@@ -655,5 +671,29 @@ mod tests {
         assert_eq!(b.name, "平方根");
         assert_eq!(b.arity, Some(1));
         assert!(format!("{b:?}").contains("平方根"));
+    }
+
+    #[test]
+    fn 内建最少元数校验拦截参数不足() {
+        let b = Builtin::new(
+            "长度",
+            Some(1),
+            Rc::new(|_rt, _args| Ok(vec![Object::Int(0)])),
+        );
+        // 少于登记的最少元数即报错，且错误信息带函数名与期望/实际数量
+        let err = b.check_arity(0).expect_err("零参应被拦截");
+        assert!(err.contains("长度"), "错误信息应含函数名：{err}");
+        assert!(err.contains('1') && err.contains('0'));
+        // 达到或超过最少元数放行（多出来的可选/可变实参由实现体处理）
+        assert!(b.check_arity(1).is_ok());
+        assert!(b.check_arity(3).is_ok());
+    }
+
+    #[test]
+    fn 元数为无时不校验() {
+        let b = Builtin::new("打印", None, Rc::new(|_rt, _args| Ok(vec![])));
+        // 可变参内建（如 print）登记为 None，任意实参数量都放行
+        assert!(b.check_arity(0).is_ok());
+        assert!(b.check_arity(9).is_ok());
     }
 }

@@ -87,7 +87,9 @@ pub fn register_builtins(rt: &mut Runtime) {
         let src = rt
             .lookup_native(english)
             .unwrap_or_else(|| panic!("core 组应提供 {english}"));
-        rt.register_native(Rc::new(Builtin::new(chinese, None, src.func.clone())));
+        // 透传源内建的最少元数，使中文别名与英文名共享同一套 arity 校验，
+        // 否则别名会因 arity=None 跳过参数检查、在 native 内越界 panic。
+        rt.register_native(Rc::new(Builtin::new(chinese, src.arity, src.func.clone())));
     }
 }
 
@@ -1360,6 +1362,8 @@ impl Interpreter {
         match callee.unwrap_named() {
             Object::Func(_) => self.apply_function(&callee, args, n.pos),
             Object::Builtin(b) => {
+                b.check_arity(args.len())
+                    .map_err(|e| FanError::at(e, n.pos))?;
                 let rt = self.env.borrow().runtime();
                 let out =
                     (b.func)(&mut rt.borrow_mut(), args).map_err(|e| FanError::at(e, n.pos))?;
@@ -2923,5 +2927,17 @@ mod tests {
 计数器().增加(\"x\")")
         .unwrap_err();
         assert!(err.contains("参数 步长 类型不匹配"), "实际：{err}");
+    }
+
+    #[test]
+    fn 内建参数不足返回错误而非崩溃() {
+        // 回归：零参调用单参内建曾直接触发 native 越界 panic，现应在分派前拦截
+        let err = run("长度()").unwrap_err();
+        assert!(err.contains("长度"), "错误信息应含内建名：{err}");
+        assert!(err.contains("参数"), "实际：{err}");
+        // 满足元数时正常执行
+        assert_eq!(run("长度([1, 2, 3])").unwrap(), Object::Int(3));
+        // 可变参内建（arity=None）不受下限校验影响
+        assert!(run("打印()").is_ok());
     }
 }

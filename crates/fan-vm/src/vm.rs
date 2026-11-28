@@ -1165,6 +1165,7 @@ impl<'m> Vm<'m> {
     }
 
     fn invoke_builtin(&mut self, builtin: &Rc<Builtin>, args: Vec<Object>) -> VmResult<()> {
+        builtin.check_arity(args.len()).map_err(VmError::new)?;
         let func = builtin.func.clone();
         let values = func(&mut self.runtime.borrow_mut(), args)
             .map_err(|e| VmError::new(format!("内建 {} 调用失败：{e}", builtin.name)))?;

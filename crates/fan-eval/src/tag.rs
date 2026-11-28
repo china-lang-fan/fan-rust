@@ -198,6 +198,9 @@ impl Interpreter {
         if let Some(receiver) = &func.self_value {
             call_args.insert(0, receiver.clone());
         }
+        builtin
+            .check_arity(call_args.len())
+            .map_err(|e| FanError::at(e, pos))?;
         let rt = self.env.borrow().runtime();
         let out = {
             let mut rt_mut = rt.borrow_mut();

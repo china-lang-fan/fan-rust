@@ -994,4 +994,15 @@ mod tests {
         let src = "@某标记\n 模型 盒子\n 属性 值\n结束\n 变量 b = 盒子{值: 1}\n b.值\n";
         assert_eq!(run_source(src).unwrap(), Object::Int(1));
     }
+
+    #[test]
+    fn 内建参数不足返回错误而非崩溃() {
+        // 回归：零参调用单参内建曾在 native 内越界 panic，现应在 invoke_builtin 拦截。
+        // run_with_natives 仅注册英文原生名（中文别名由 CLI 的 register_builtins 装配）。
+        let err = run_with_natives("len()").unwrap_err();
+        assert!(err.message.contains("len"), "实际：{}", err.message);
+        assert!(err.message.contains("参数"), "实际：{}", err.message);
+        // 满足元数时正常执行
+        assert_eq!(run_with_natives("len([1, 2, 3])").unwrap(), Object::Int(3));
+    }
 }
