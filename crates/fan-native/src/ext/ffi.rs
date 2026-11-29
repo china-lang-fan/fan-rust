@@ -56,6 +56,18 @@ impl CType {
             other => Err(format!("不支持的 FFI 类型：{other}")),
         }
     }
+
+    /// 该类型在原生内存中占据的字节宽度，用于读写前的缓冲边界检查。
+    /// `Void` 无宽度（读写前已被单独拦截）。
+    fn width(self) -> usize {
+        match self {
+            CType::Int => std::mem::size_of::<i64>(),
+            CType::Float => std::mem::size_of::<f64>(),
+            CType::Byte => std::mem::size_of::<u8>(),
+            CType::Ptr => std::mem::size_of::<*mut c_void>(),
+            CType::Void => 0,
+        }
+    }
 }
 
 // ===========================================================================
@@ -77,6 +89,17 @@ struct MemEntry {
     len: usize,
     /// C 字符串缓冲（含结尾 `\0`）。
     cstring: bool,
+}
+
+// 裸指针不自动实现 Clone；注册表仅在单线程解释器内访问，这里显式按位复制即可。
+impl Clone for MemEntry {
+    fn clone(&self) -> Self {
+        MemEntry {
+            ptr: self.ptr,
+            len: self.len,
+            cstring: self.cstring,
+        }
+    }
 }
 
 /// 已加载动态库登记。
@@ -120,14 +143,40 @@ fn register_mem(ptr: *mut c_void, len: usize, cstring: bool) -> Object {
 }
 
 /// 取回内存登记项；句柄无效或已释放时报错。
-fn lookup_mem(id: u64) -> Result<*mut c_void, String> {
+fn lookup_mem_entry(id: u64) -> Result<MemEntry, String> {
     REGISTRY.with(|r| {
         r.borrow()
             .mems
             .get(&id)
-            .map(|e| e.ptr)
+            .cloned()
             .ok_or_else(|| "内存句柄无效或已释放".to_string())
     })
+}
+
+/// 取回内存登记项的裸指针；句柄无效或已释放时报错。
+fn lookup_mem(id: u64) -> Result<*mut c_void, String> {
+    Ok(lookup_mem_entry(id)?.ptr)
+}
+
+/// 校验句柄缓冲足以承载一个 `ty` 标量。
+///
+/// - 句柄有效但登记大小为 0：来自外部 C 函数返回的裸指针，宿主不知其长度，
+///   拒绝裸读写，提示先用 `ffi.attachSize` 声明大小。
+/// - 登记大小不足类型宽度：返回明确的容量错误，避免 unsafe 越界破坏堆。
+fn check_mem_bounds(entry: &MemEntry, ty: CType) -> Result<(), String> {
+    let need = ty.width();
+    if entry.len == 0 {
+        return Err(
+            "该内存句柄大小未知（外部指针），请先用 ffi.attachSize 声明大小后再读写".to_string(),
+        );
+    }
+    if entry.len < need {
+        return Err(format!(
+            "缓冲 {} 字节不足以读写该类型（需 {} 字节）",
+            entry.len, need
+        ));
+    }
+    Ok(())
 }
 
 /// 句柄转 C 指针参数：内存句柄取登记指针，空值转 NULL。
@@ -402,16 +451,37 @@ fn builtin_call(args: Vec<Object>) -> Vec<Object> {
         return fail("ffi.call 第一个参数必须是函数句柄".to_string());
     }
     let call_args = &args[1..];
-    let outcome = REGISTRY.with(|r| {
-        let registry = r.borrow();
-        let entry = registry
-            .syms
-            .get(&sym_handle.id())
-            .ok_or_else(|| "函数句柄无效或已释放".to_string())?;
-        // SAFETY: 指针与签名来自 ffi.symbol，库被强引用保活；封送与 ABI
-        // 正确性由 invoke 的类型化 transmute 保证。
-        unsafe { invoke(entry, call_args) }
-    });
+    // 先取出符号所需数据并立即结束注册表借用：invoke 期间若 C 函数返回指针，
+    // unmarshal_ret 会 register_mem 再次借用同一 RefCell，借用不能跨调用持有。
+    // 克隆 Rc<Library> 保证库在本次调用期间不被卸载。
+    let (func, ret, params, _lib) = {
+        let outcome = REGISTRY.with(|r| {
+            let registry = r.borrow();
+            let entry = registry
+                .syms
+                .get(&sym_handle.id())
+                .ok_or_else(|| "函数句柄无效或已释放".to_string())?;
+            Ok((
+                entry.func,
+                entry.ret,
+                entry.params.clone(),
+                entry._lib.clone(),
+            ))
+        });
+        match outcome {
+            Ok(data) => data,
+            Err(e) => return fail(e),
+        }
+    };
+    let local_entry = SymEntry {
+        func,
+        _lib,
+        ret,
+        params,
+    };
+    // SAFETY: 指针与签名来自 ffi.symbol，库被强引用保活；封送与 ABI
+    // 正确性由 invoke 的类型化 transmute 保证。
+    let outcome = unsafe { invoke(&local_entry, call_args) };
     match outcome {
         Ok(v) => ok(v),
         Err(e) => fail(e),
@@ -461,7 +531,7 @@ fn builtin_free(args: Vec<Object>) -> Vec<Object> {
             std::alloc::dealloc(entry.ptr as *mut u8, layout);
         }
     }
-    vec![Object::Nil]
+    ok(Object::Nil)
 }
 
 /// 按类型读单值。
@@ -502,11 +572,15 @@ fn builtin_read(args: Vec<Object>) -> Vec<Object> {
     if ty == CType::Void {
         return fail("void 不能读取".to_string());
     }
-    let ptr = match lookup_mem(handle.id()) {
-        Ok(p) => p,
+    let entry = match lookup_mem_entry(handle.id()) {
+        Ok(e) => e,
         Err(e) => return fail(e),
     };
-    // SAFETY: 句柄指向注册表管理的有效缓冲，宽度由调用方保证。
+    if let Err(e) = check_mem_bounds(&entry, ty) {
+        return fail(e);
+    }
+    let ptr = entry.ptr;
+    // SAFETY: 句柄指向注册表管理的有效缓冲，边界检查已确认容量足够。
     ok(unsafe { read_typed(ptr, ty) })
 }
 
@@ -526,12 +600,16 @@ fn builtin_write(args: Vec<Object>) -> Vec<Object> {
         Ok(t) => t,
         Err(e) => return fail(e),
     };
-    let ptr = match lookup_mem(handle.id()) {
-        Ok(p) => p,
+    let entry = match lookup_mem_entry(handle.id()) {
+        Ok(e) => e,
         Err(e) => return fail(e),
     };
+    if let Err(e) = check_mem_bounds(&entry, ty) {
+        return fail(e);
+    }
+    let ptr = entry.ptr;
     let value = args[2].unwrap_named();
-    // SAFETY: 句柄指向可写且足够宽的注册表缓冲。
+    // SAFETY: 句柄指向可写缓冲，边界检查已确认容量足够容纳该类型。
     unsafe {
         match ty {
             CType::Int => {
@@ -563,7 +641,49 @@ fn builtin_write(args: Vec<Object>) -> Vec<Object> {
             CType::Void => return fail("void 不能写入".to_string()),
         }
     }
-    vec![Object::Nil]
+    ok(Object::Nil)
+}
+
+/// ffi.attachSize(内存句柄, 字节数) -> 错误
+///
+/// 为外部 C 函数返回的、大小未知（登记长度为 0）的裸指针句柄声明容量，声明后
+/// 才能通过 ffi.read/ffi.write 做带边界检查的读写。只允许对大小未知的句柄声明
+/// 一次；由 ffi.alloc/ffi.cstring 自管的缓冲容量固定，不可篡改，防止借改长度
+/// 绕过边界检查。
+fn builtin_attach_size(args: Vec<Object>) -> Vec<Object> {
+    let handle = match args.first().map(as_handle) {
+        Some(Ok(h)) => h,
+        Some(Err(e)) => return fail(e),
+        None => return fail("ffi.attachSize 需要内存句柄、字节数两个参数".to_string()),
+    };
+    if handle.kind() != HandleKind::Memory {
+        return fail("ffi.attachSize 只能用于内存句柄".to_string());
+    }
+    let Some(size) = args.get(1).and_then(Object::as_int) else {
+        return fail("字节数必须是整数".to_string());
+    };
+    if size <= 0 {
+        return fail("声明的字节数必须为正数".to_string());
+    }
+    let size = size as usize;
+    let outcome = REGISTRY.with(|r| {
+        let mut registry = r.borrow_mut();
+        let Some(entry) = registry.mems.get_mut(&handle.id()) else {
+            return Err("内存句柄无效或已释放".to_string());
+        };
+        if entry.len != 0 {
+            return Err(format!(
+                "该句柄已有确定大小（{} 字节），不能重复声明",
+                entry.len
+            ));
+        }
+        entry.len = size;
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => ok(Object::Nil),
+        Err(e) => fail(e),
+    }
 }
 
 /// ffi.cstring(字符串) -> (内存句柄, 错误)
@@ -591,28 +711,62 @@ fn builtin_to_cstring(args: Vec<Object>) -> Vec<Object> {
         Ok(h) => h,
         Err(e) => return fail(e),
     };
-    let ptr = match lookup_mem(handle.id()) {
-        Ok(p) => p,
+    let entry = match lookup_mem_entry(handle.id()) {
+        Ok(e) => e,
         Err(e) => return fail(e),
     };
-    // SAFETY: ptr 指向注册表管理的有效缓冲。
+    let ptr = entry.ptr;
+    // 已知容量的自管缓冲（alloc/cstring）：NUL 扫描与显式长度都不得越过容量，
+    // 避免读到相邻内存；外部指针（len=0）维持 NUL 结尾契约（C 字符串自带边界）。
+    let cap = if entry.len > 0 { Some(entry.len) } else { None };
+    // SAFETY: ptr 指向注册表管理的有效缓冲；有容量时读取被限制在容量内。
     unsafe {
         let cstr = match args.get(1).and_then(Object::as_int) {
             Some(n) if n > 0 => {
-                let n = n as usize;
+                let mut n = n as usize;
+                if let Some(cap) = cap {
+                    n = n.min(cap);
+                }
                 let bytes = std::slice::from_raw_parts(ptr as *const u8, n);
                 match std::ffi::CStr::from_bytes_with_nul(bytes) {
                     Ok(c) => c,
-                    Err(_) => std::ffi::CStr::from_ptr(ptr as *const std::os::raw::c_char),
+                    Err(_) => match bounded_cstr(ptr, cap) {
+                        Ok(c) => c,
+                        Err(e) => return fail(e),
+                    },
                 }
             }
-            _ => std::ffi::CStr::from_ptr(ptr as *const std::os::raw::c_char),
+            _ => match bounded_cstr(ptr, cap) {
+                Ok(c) => c,
+                Err(e) => return fail(e),
+            },
         };
         match cstr.to_str() {
             Ok(s) => ok(Object::string(s)),
             Err(_) => fail("C 字符串不是合法 UTF-8".to_string()),
         }
     }
+}
+
+/// 从 `ptr` 读取 NUL 结尾 C 字符串；`cap` 为 Some 时扫描不超过该容量，
+/// 容量内无 NUL 则报错而非越界；为 None 时按标准 strlen 语义扫描。
+///
+/// # Safety
+/// 调用方保证 `ptr` 指向有效内存；有 `cap` 时该范围可读。
+unsafe fn bounded_cstr<'a>(
+    ptr: *mut c_void,
+    cap: Option<usize>,
+) -> Result<&'a std::ffi::CStr, String> {
+    let Some(cap) = cap else {
+        return Ok(std::ffi::CStr::from_ptr(ptr as *const std::os::raw::c_char));
+    };
+    let bytes = std::slice::from_raw_parts(ptr as *const u8, cap);
+    let nul = bytes
+        .iter()
+        .position(|b| *b == 0)
+        .ok_or_else(|| format!("缓冲 {cap} 字节内缺少 NUL 结尾，无法按 C 字符串读取"))?;
+    std::ffi::CStr::from_bytes_with_nul(&bytes[..=nul])
+        .map_err(|e| format!("C 字符串读取失败：{e}"))
 }
 
 // ===========================================================================
@@ -670,10 +824,169 @@ pub fn specs() -> Vec<NativeSpec> {
             Rc::new(|_rt, a| Ok(builtin_cstring(a))),
         ),
         NativeSpec::ext(
+            "ffi.attachSize",
+            Some(2),
+            MODULE,
+            Rc::new(|_rt, a| Ok(builtin_attach_size(a))),
+        ),
+        NativeSpec::ext(
             "ffi.toCString",
             None,
             MODULE,
             Rc::new(|_rt, a| Ok(builtin_to_cstring(a))),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fan_object::error_message;
+
+    /// 取双返回值中的错误位消息；成功（错误位为空）返回 None。
+    fn err_of(result: &[Object]) -> Option<String> {
+        result.get(1).and_then(error_message)
+    }
+
+    /// 模拟外部 C 函数返回的裸指针：用 Rust 分配器取一块有效内存，登记长度为 0。
+    /// 返回的 `Layout` 供测试结束手动回收（不能走 ffi.free，那是给自管缓冲用的）。
+    fn fake_external_ptr(size: usize) -> (Object, std::alloc::Layout) {
+        let layout = std::alloc::Layout::from_size_align(size, 1).unwrap();
+        // SAFETY: size 非零、对齐 1，测试结束按同一 layout 手动释放。
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        assert!(!ptr.is_null());
+        (register_mem(ptr as *mut c_void, 0, false), layout)
+    }
+
+    unsafe fn free_external(handle: &Object, layout: std::alloc::Layout) {
+        let h = as_handle(handle).unwrap();
+        let entry = REGISTRY
+            .with(|r| r.borrow_mut().mems.remove(&h.id()))
+            .unwrap();
+        std::alloc::dealloc(entry.ptr as *mut u8, layout);
+    }
+
+    #[test]
+    fn 小缓冲读写整数被边界检查拦截() {
+        let alloc = builtin_alloc(vec![Object::Int(4)]);
+        assert!(err_of(&alloc).is_none());
+        let handle = alloc[0].clone();
+
+        // 4 字节装不下 8 字节整数，读和写都应报错且不触发 unsafe 越界。
+        let read = builtin_read(vec![handle.clone(), Object::string("整数")]);
+        assert!(err_of(&read).is_some());
+        let write = builtin_write(vec![handle.clone(), Object::string("整数"), Object::Int(7)]);
+        assert!(err_of(&write).is_some());
+
+        assert_eq!(err_of(&builtin_free(vec![handle])), None);
+    }
+
+    #[test]
+    fn 容量足够时字节读写正常往返() {
+        let alloc = builtin_alloc(vec![Object::Int(1)]);
+        let handle = alloc[0].clone();
+
+        let write = builtin_write(vec![
+            handle.clone(),
+            Object::string("字节"),
+            Object::Int(200),
+        ]);
+        assert!(err_of(&write).is_none());
+        let read = builtin_read(vec![handle.clone(), Object::string("字节")]);
+        assert!(err_of(&read).is_none());
+        assert_eq!(read[0], Object::Byte(200));
+
+        assert_eq!(err_of(&builtin_free(vec![handle])), None);
+    }
+
+    #[test]
+    fn 外部指针未声明大小前拒绝裸读写() {
+        let (handle, layout) = fake_external_ptr(16);
+
+        let read = builtin_read(vec![handle.clone(), Object::string("整数")]);
+        assert!(err_of(&read).unwrap().contains("大小未知"));
+        let write = builtin_write(vec![handle.clone(), Object::string("整数"), Object::Int(1)]);
+        assert!(err_of(&write).is_some());
+
+        // SAFETY: 测试结束手动回收模拟外部内存。
+        unsafe { free_external(&handle, layout) };
+    }
+
+    #[test]
+    fn 声明大小后外部指针可读写且不可重复声明() {
+        let (handle, layout) = fake_external_ptr(16);
+
+        // 声明 16 字节后即可读写 8 字节整数。
+        let attach = builtin_attach_size(vec![handle.clone(), Object::Int(16)]);
+        assert!(err_of(&attach).is_none());
+        let write = builtin_write(vec![
+            handle.clone(),
+            Object::string("整数"),
+            Object::Int(-42),
+        ]);
+        assert!(err_of(&write).is_none());
+        let read = builtin_read(vec![handle.clone(), Object::string("整数")]);
+        assert!(err_of(&read).is_none());
+        assert_eq!(read[0], Object::Int(-42));
+
+        // 已有确定大小，重复声明被拒绝。
+        let again = builtin_attach_size(vec![handle.clone(), Object::Int(32)]);
+        assert!(err_of(&again).unwrap().contains("不能重复声明"));
+
+        // SAFETY: 测试结束手动回收模拟外部内存。
+        unsafe { free_external(&handle, layout) };
+    }
+
+    #[test]
+    fn 自管缓冲不能被声明大小篡改() {
+        let alloc = builtin_alloc(vec![Object::Int(8)]);
+        let handle = alloc[0].clone();
+        let attach = builtin_attach_size(vec![handle.clone(), Object::Int(64)]);
+        assert!(err_of(&attach).unwrap().contains("不能重复声明"));
+        assert_eq!(err_of(&builtin_free(vec![handle])), None);
+    }
+
+    #[test]
+    fn 声明大小拒绝非正数() {
+        let (handle, layout) = fake_external_ptr(8);
+        let zero = builtin_attach_size(vec![handle.clone(), Object::Int(0)]);
+        assert!(err_of(&zero).unwrap().contains("必须为正数"));
+        // SAFETY: 测试结束手动回收模拟外部内存。
+        unsafe { free_external(&handle, layout) };
+    }
+
+    #[test]
+    fn c字符串读取被限制在缓冲容量内() {
+        // 自管缓冲 3 字节且容量内无 NUL：bounded_cstr 应在容量处报错而非越界扫描。
+        let alloc = builtin_alloc(vec![Object::Int(3)]);
+        let handle = alloc[0].clone();
+        let entry = lookup_mem_entry(as_handle(&handle).unwrap().id()).unwrap();
+        // SAFETY: 缓冲至少 3 字节，仅写入前 3 个字节。
+        unsafe {
+            std::ptr::write_bytes(entry.ptr as *mut u8, 65u8, 3);
+            let err = bounded_cstr(entry.ptr, Some(3)).unwrap_err();
+            assert!(err.contains("NUL"), "实际错误：{err}");
+        }
+        assert_eq!(err_of(&builtin_free(vec![handle])), None);
+
+        // 正常 C 字符串仍可读取。
+        let cstr = builtin_cstring(vec![Object::string("凡")]);
+        let str_handle = cstr[0].clone();
+        let back = builtin_to_cstring(vec![str_handle.clone()]);
+        assert!(err_of(&back).is_none());
+        assert_eq!(back[0], Object::string("凡"));
+        assert_eq!(err_of(&builtin_free(vec![str_handle])), None);
+    }
+
+    #[test]
+    fn 已释放句柄读写报无效错误() {
+        let alloc = builtin_alloc(vec![Object::Int(8)]);
+        let handle = alloc[0].clone();
+        assert_eq!(err_of(&builtin_free(vec![handle.clone()])), None);
+        assert!(
+            err_of(&builtin_read(vec![handle.clone(), Object::string("整数")]))
+                .unwrap()
+                .contains("无效或已释放")
+        );
+    }
 }
