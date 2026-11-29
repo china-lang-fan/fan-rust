@@ -4495,14 +4495,22 @@ mod tests {
 
     #[test]
     fn 超深嵌套表达式报解析错误而非栈溢出() {
-        // 回归：万层括号曾让递归下降撑爆原生栈、进程 abort
-        let deep = format!("变量 x = {}1{}", "(".repeat(5000), ")".repeat(5000));
-        let errs = parse_err(&deep);
-        assert!(
-            errs.first_message().unwrap().contains("嵌套超过最大深度"),
-            "实际：{:?}",
-            errs.first_message()
-        );
+        // 回归：万层括号曾让递归下降撑爆原生栈、进程 abort。
+        // debug 构建的解析栈帧较大，默认测试线程（约 2MB）可能在抵达深度守卫前
+        // 先溢出；放到显式大栈线程里跑，确保验证的是「深度守卫拦截」而非栈大小。
+        let child = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let deep = format!("变量 x = {}1{}", "(".repeat(5000), ")".repeat(5000));
+                let errs = parse_err(&deep);
+                assert!(
+                    errs.first_message().unwrap().contains("嵌套超过最大深度"),
+                    "实际：{:?}",
+                    errs.first_message()
+                );
+            })
+            .expect("启动大栈测试线程失败");
+        child.join().expect("超深嵌套测试线程 panic");
     }
 
     #[test]
