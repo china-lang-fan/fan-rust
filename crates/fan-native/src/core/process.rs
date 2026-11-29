@@ -92,7 +92,7 @@ pub fn specs() -> Vec<NativeSpec> {
                         cmd.arg(item.as_str().unwrap_or_default());
                     }
                 }
-                // 选项：cwd / input / env
+                // 选项：cwd / input / env / timeout（毫秒，>0 启用，缺省不限时）
                 let options = args.get(2).and_then(|v| match v {
                     Object::Dict(d) => Some(d.clone()),
                     _ => None,
@@ -122,53 +122,151 @@ pub fn specs() -> Vec<NativeSpec> {
                     .and_then(|d| d.get(&Object::string("input")))
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
+                // timeout 为毫秒数；仅正数启用，0/缺省/非数值均视为不限时。
+                let timeout_ms = options
+                    .as_ref()
+                    .and_then(|d| d.get(&Object::string("timeout")))
+                    .and_then(|v| v.as_int())
+                    .filter(|ms| *ms > 0);
 
-                let spawned = if stdin_text.is_empty() {
-                    cmd.stdin(std::process::Stdio::null()).output()
+                // 统一走 spawn：stdin 按需管道，stdout/stderr 始终管道并用独立线程排空，
+                // 避免输出量大时撑满管道缓冲导致死锁，超时杀死进程后线程也会随 EOF 结束。
+                cmd.stdin(if stdin_text.is_empty() {
+                    std::process::Stdio::null()
                 } else {
+                    std::process::Stdio::piped()
+                });
+                cmd.stdout(std::process::Stdio::piped());
+                cmd.stderr(std::process::Stdio::piped());
+                // 独立进程组：超时时整组杀死，避免只杀外壳而留下孙进程。
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    cmd.process_group(0);
+                }
+
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Ok(vec![Object::Dict(result), err_value("启动命令", e)]);
+                    }
+                };
+                if !stdin_text.is_empty() {
                     use std::io::Write;
-                    let mut child = match cmd
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped())
-                        .spawn()
-                    {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return Ok(vec![Object::Dict(result), err_value("启动命令", e)]);
-                        }
-                    };
                     if let Some(mut sin) = child.stdin.take() {
                         let _ = sin.write_all(stdin_text.as_bytes());
-                    }
-                    child.wait_with_output()
-                };
+                    } // stdin 在此 drop 关闭，子进程读到 EOF
+                }
+                let stdout_handle = child.stdout.take().map(|mut out| {
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+                        buf
+                    })
+                });
+                let stderr_handle = child.stderr.take().map(|mut err| {
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+                        buf
+                    })
+                });
 
-                match spawned {
-                    Ok(out) => {
-                        let code = out.status.code().unwrap_or(-1);
-                        result.set(
-                            Object::string("success"),
-                            Object::Bool(out.status.success()),
-                        );
+                let exec = run_with_timeout(&mut child, timeout_ms);
+                let stdout = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                result.set(
+                    Object::string("stdout"),
+                    Object::string(String::from_utf8_lossy(&stdout).to_string()),
+                );
+                result.set(
+                    Object::string("stderr"),
+                    Object::string(String::from_utf8_lossy(&stderr).to_string()),
+                );
+
+                match exec {
+                    Ok(status) => {
+                        let code = status.code().unwrap_or(-1);
+                        result.set(Object::string("success"), Object::Bool(status.success()));
                         result.set(Object::string("exitCode"), Object::int(code as i64));
-                        result.set(
-                            Object::string("stdout"),
-                            Object::string(String::from_utf8_lossy(&out.stdout).to_string()),
-                        );
-                        result.set(
-                            Object::string("stderr"),
-                            Object::string(String::from_utf8_lossy(&out.stderr).to_string()),
-                        );
                         // 非零退出码不是「执行错误」：调用方通过 success 判断
                         Ok(vec![Object::Dict(result), Object::Nil])
                     }
-                    // output() 自身的失败只可能是启动失败（命令不存在等）
-                    Err(e) => Ok(vec![Object::Dict(result), err_value("启动命令", e)]),
+                    Err(ExecError::Timeout(ms)) => {
+                        let timeout_err = Object::Error(Rc::new(std::cell::RefCell::new(
+                            fan_object::ErrorValue::new(format!("命令执行超时（{ms} 毫秒）")),
+                        )));
+                        Ok(vec![Object::Dict(result), timeout_err])
+                    }
+                    Err(ExecError::Io(e)) => {
+                        Ok(vec![Object::Dict(result), err_value("等待命令", e)])
+                    }
                 }
             }),
         ),
     ]
+}
+
+/// 子进程执行结果：成功带退出状态，超时带设定的毫秒数，其余为 IO 错误。
+enum ExecError {
+    Timeout(i64),
+    Io(std::io::Error),
+}
+
+/// 等待子进程结束；`timeout_ms` 为正数时按毫秒限时，超时则杀死整个进程组。
+///
+/// 用 `try_wait` 轮询而非阻塞，使单线程解释器也能在不引第三方依赖的前提下限时；
+/// 轮询间隔固定 10ms，粒度对脚本场景足够。
+fn run_with_timeout(
+    child: &mut std::process::Child,
+    timeout_ms: Option<i64>,
+) -> Result<std::process::ExitStatus, ExecError> {
+    let step = std::time::Duration::from_millis(10);
+    match timeout_ms {
+        None => child.wait().map_err(ExecError::Io),
+        Some(ms) => {
+            let total = std::time::Duration::from_millis(ms.max(0) as u64);
+            let mut elapsed = std::time::Duration::ZERO;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return Ok(status),
+                    Ok(None) => {
+                        if elapsed >= total {
+                            kill_child(child);
+                            let _ = child.wait();
+                            return Err(ExecError::Timeout(ms));
+                        }
+                        std::thread::sleep(step);
+                        elapsed += step;
+                    }
+                    Err(e) => return Err(ExecError::Io(e)),
+                }
+            }
+        }
+    }
+}
+
+/// 杀死子进程：Unix 上向整个进程组发 SIGKILL 以连带清理子孙进程，其余平台退回杀单进程。
+fn kill_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        // 进程组 ID 等于组长（子进程）PID，取负号表示整组。
+        if unsafe { kill(-(child.id() as i32), SIGKILL) } != 0 {
+            let _ = child.kill();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
 }
 
 /// 取父进程号；取不到时返回 0（凡语言层据此判断有效性）。
@@ -403,5 +501,60 @@ mod tests {
         ] {
             assert!(names.contains(&required), "缺少内建 {}", required);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 超时杀死长时间运行的命令并返回错误() {
+        // 睡 30 秒的命令，配 200ms 超时应被快速杀死并返回超时错误而非无限挂起
+        let mut options = FanDict::new();
+        options.set(Object::string("timeout"), Object::int(200));
+        let start = std::time::Instant::now();
+        let out = call(
+            "processExecute",
+            vec![
+                Object::string("/bin/sh"),
+                Object::array(vec![Object::string("-c"), Object::string("sleep 30")]),
+                Object::Dict(options),
+            ],
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        // 第二个返回值是超时错误
+        assert!(
+            out[1].inspect().contains("超时"),
+            "应返回超时错误，实际：{}",
+            out[1].inspect()
+        );
+        assert_eq!(
+            result_dict(&out).get(&Object::string("success")),
+            Some(Object::Bool(false))
+        );
+        assert!(
+            elapsed.as_millis() < 2000,
+            "超时未及时生效，耗时 {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 未超时命令正常返回且不触发错误() {
+        // 快速命令配较大超时，应正常成功、错误为空
+        let mut options = FanDict::new();
+        options.set(Object::string("timeout"), Object::int(5000));
+        let out = call(
+            "processExecute",
+            vec![
+                Object::string("/bin/echo"),
+                Object::array(vec![Object::string("好")]),
+                Object::Dict(options),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out[1], Object::Nil);
+        assert_eq!(
+            result_dict(&out).get(&Object::string("success")),
+            Some(Object::Bool(true))
+        );
     }
 }
