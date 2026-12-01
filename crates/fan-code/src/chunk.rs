@@ -94,7 +94,7 @@ pub struct ModuleChunk {
     /// 表达式在所属入口块的常量/指令中以独立小代码块编译，运行时求值后构造标签实例。
     pub tags: Vec<TagChunk>,
     /// 公开导出的原生别名：(凡语函数名, Runtime 原生 spec 名)。
-    /// `定义 公开 本地(...)` 的别名不占运行期槽值，加载器据此导出真实 Builtin。
+    /// `定义 公开 原生(...)` 的别名不占运行期槽值，加载器据此导出真实 Builtin。
     pub native_exports: Vec<(String, String)>,
     /// 导出的顶层绑定名。
     pub exports: Vec<String>,

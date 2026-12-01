@@ -5,7 +5,7 @@
 //! 共享的闭包注册表让被导入模块的函数能在主模块中被调用。
 //!
 //! 范围（本里程碑）：纯凡模块——顶层为函数与变量声明、可嵌套导入；不支持
-//! `定义 本地` 原生绑定、模型/接口等 fan-code 尚未覆盖的语法。搜索顺序与
+//! `定义 原生` 原生绑定、模型/接口等 fan-code 尚未覆盖的语法。搜索顺序与
 //! 树遍历求值器的 [`fan_eval::default_modules_dirs`] 保持一致。
 
 use std::cell::RefCell;
@@ -181,7 +181,7 @@ impl FsModuleLoader {
         // 入口帧已弹出，槽位保留；按入口基址读顶层槽，筛选公开导出。
         let mut module = ModuleValue::new(name);
         for export in &exports {
-            // `定义 公开 本地(...)` 的原生别名不占运行期槽值，直接从 Runtime 取真实 Builtin。
+            // `定义 公开 原生(...)` 的原生别名不占运行期槽值，直接从 Runtime 取真实 Builtin。
             if let Some((_, spec)) = native_exports.iter().find(|(alias, _)| alias == export) {
                 let builtin = runtime.borrow().lookup_native(spec).or_else(|| {
                     spec.rsplit_once('.')

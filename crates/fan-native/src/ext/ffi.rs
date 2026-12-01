@@ -13,7 +13,7 @@
 //!   结构体布局与回调函数指针留待二期。
 //!
 //! 内建以 `ffi.` 为模块前缀注册全名（如 `ffi.open`），经
-//! `定义 本地("ffi.open")` 绑定，运行时由 `bind_native` 按完整名查表。
+//! `定义 原生("ffi.open")` 绑定，运行时由 `bind_native` 按完整名查表。
 
 use fan_object::{new_error, HandleKind, HandleValue, NativeSpec, Object};
 use libloading::Library;
@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::rc::Rc;
 
-/// 本模块名，与 `动态库.凡` 的本地绑定前缀、静态诊断目录一致。
+/// 本模块名，与 `动态库.凡` 的原生绑定前缀、静态诊断目录一致。
 pub const MODULE: &str = "ffi";
 
 // ===========================================================================

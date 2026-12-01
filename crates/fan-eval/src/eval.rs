@@ -207,7 +207,7 @@ impl Interpreter {
     /// 注册全部内建（core + ext），并补上 `打印`/`打印行`。
     ///
     /// `打印`/`打印行` 是语言内置输出能力，无需导入模块即可调用；标准库
-    /// `系统.凡` 的 `打印` 则通过 `定义 本地("print") 函数 ...` 绑定到同一份实现。
+    /// `系统.凡` 的 `打印` 则通过 `定义 原生("print") 函数 ...` 绑定到同一份实现。
     fn register_core_natives(&self) {
         let rt = self.env.borrow().runtime();
         register_builtins(&mut rt.borrow_mut());
@@ -1262,7 +1262,7 @@ impl Interpreter {
         };
         // 应用自定义标签处理器（未注册标签静默忽略）。
         self.process_function_tags(&mut fn_obj)?;
-        // `定义 本地(...)`：native 优先；找不到原生实现时保持 None，
+        // `定义 原生(...)`：native 优先；找不到原生实现时保持 None，
         // 调用即回退执行函数体（见 apply_function 的 native_impl 分派）。
         if let Some(decl) = &n.native {
             if let Some(builtin) = self.bind_native(decl) {
@@ -1272,7 +1272,7 @@ impl Interpreter {
         value(Object::Func(Rc::new(fn_obj)))
     }
 
-    /// 按 `定义 本地("模块.函数")` 声明解析原生实现。
+    /// 按 `定义 原生("模块.函数")` 声明解析原生实现。
     ///
     /// 全部内建（core 与 ext）已在解释器启动时注册进同一张原生函数表。
     /// 带模块前缀的绑定（如 `ffi.open`）优先按**完整名**查注册表，命中即返回，
@@ -1451,7 +1451,7 @@ impl Interpreter {
         };
         let fn_obj = f.clone();
 
-        // `定义 本地(...)` 绑定了原生实现的函数直接转调，不再执行函数体。
+        // `定义 原生(...)` 绑定了原生实现的函数直接转调，不再执行函数体。
         if fn_obj.native_impl.is_some() {
             return self.call_native_impl(&fn_obj, args, pos);
         }

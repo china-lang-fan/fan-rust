@@ -1,4 +1,4 @@
-//! 跨文件符号索引：以入口文件为根，静态解析其导入的本地模块。
+//! 跨文件符号索引：以入口文件为根，静态解析其导入的原生模块。
 //!
 //! 对应 Go 版 `analysis.Index`。所有模块只 parse 不执行；找不到文件时
 //! 仍返回仅含入口的索引，把缺失留给 `import-not-found` 诊断。
@@ -240,7 +240,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn 静态解析本地导入模块() {
+    fn 静态解析原生导入模块() {
         let dir = std::env::temp_dir().join("fan_analysis_index_test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

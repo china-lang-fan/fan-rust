@@ -11,7 +11,7 @@
 //! `evaluator/tag.go` 的 `processTags`/`registerFanTagHandler`。
 //!
 //! 旧的 `@内建("名字")` 标签已移除：原生函数改由
-//! `定义 本地("模块.函数") 函数 ...` 声明绑定（见 `eval::Interpreter::bind_native`）。
+//! `定义 原生("模块.函数") 函数 ...` 声明绑定（见 `eval::Interpreter::bind_native`）。
 //! 遇到未注册标签时静默忽略，由 LSP 静态分析负责告警。
 
 use crate::error::FanError;
@@ -47,7 +47,7 @@ pub struct TagRegistry {
 impl TagRegistry {
     /// 创建空注册表。
     ///
-    /// 原生函数已改由 `定义 本地(...)` 绑定，框架不再内置任何标签处理器；
+    /// 原生函数已改由 `定义 原生(...)` 绑定，框架不再内置任何标签处理器；
     /// 名称保留以表达「解释器自带的注册表」这一语义。
     pub fn with_builtins() -> Self {
         TagRegistry {
@@ -181,7 +181,7 @@ impl Interpreter {
         Ok(())
     }
 
-    /// 调用带原生绑定（`定义 本地(...)`）的函数：转调原生实现。
+    /// 调用带原生绑定（`定义 原生(...)`）的函数：转调原生实现。
     ///
     /// 方法形式会把接收者作为第一个实参传入。
     pub(crate) fn call_native_impl(

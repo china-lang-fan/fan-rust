@@ -42,7 +42,7 @@ pub struct Function {
     /// 已绑定的接收者。模型方法为实例；为基本类型定义的方法则直接是那个值
     /// （字符串、数组等），因此这里不限制为 `Instance`。
     pub self_value: Option<Object>,
-    /// `定义 本地(...)` 绑定的原生实现；存在时调用函数即转调原生函数。
+    /// `定义 原生(...)` 绑定的原生实现；存在时调用函数即转调原生函数。
     pub native_impl: Option<Rc<Builtin>>,
     /// 标签处理器通过 `上下文.替换实现(...)` 写入的新实现；存在时调用优先转调它。
     pub tag_replacement: Option<Rc<Function>>,
@@ -421,7 +421,7 @@ pub type NativeImpl = Rc<dyn Fn(&mut crate::Runtime, Vec<Object>) -> Result<Vec<
 ///
 /// 两组都在解释器启动时静态注册，差别只在依赖来源：`Core` 仅用 Rust 标准库，
 /// `Ext` 依赖第三方 crate（正则/JSON/HTTP）。凡代码以
-/// `定义 本地("名字")`（core 裸名）或 `定义 本地("模块名.函数名")`（ext 前缀）绑定。
+/// `定义 原生("名字")`（core 裸名）或 `定义 原生("模块名.函数名")`（ext 前缀）绑定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NativeGroup {
     /// 仅依赖 Rust 标准库，编译进解释器本体。
@@ -445,7 +445,7 @@ impl std::fmt::Display for NativeGroup {
 /// 新增内建只需构造一个 `NativeSpec` 并加入所属组的 `specs()` 列表。
 #[derive(Clone)]
 pub struct NativeSpec {
-    /// 原生名，与 `定义 本地("名字") ...` 的绑定名一致。
+    /// 原生名，与 `定义 原生("名字") ...` 的绑定名一致。
     pub name: &'static str,
     /// 最少参数个数；`None` 表示不校验。
     pub arity: Option<usize>,

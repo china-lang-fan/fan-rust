@@ -1,6 +1,6 @@
 //! 正则内建：基于 `regex` crate，随解释器静态编入。
 //!
-//! 凡代码经 `定义 本地("regex.regexMatch") 函数 ...`（见 `fan-sdk/正则.凡`）
+//! 凡代码经 `定义 原生("regex.regexMatch") 函数 ...`（见 `fan-sdk/正则.凡`）
 //! 绑定本模块的内建。模块名常量保留中文 `正则`，与凡语言书写一致。
 
 use fan_object::{ErrorValue, NativeSpec, Object};

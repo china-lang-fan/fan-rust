@@ -1,6 +1,6 @@
 //! 未知标签的静态诊断。
 //!
-//! 旧的 `@内建` 标签处理器已移除，原生函数改由 `定义 本地(...)` 绑定。标签
+//! 旧的 `@内建` 标签处理器已移除，原生函数改由 `定义 原生(...)` 绑定。标签
 //! 框架仍保留（供 `@测试`、切面等自定义标签使用），运行时遇到未注册标签会
 //! 静默忽略。这里在静态层对「非已知标签名」给出 Warning，帮助发现拼写错误或
 //! 已废弃的 `@内建`，但不阻断运行。
@@ -39,7 +39,7 @@ pub fn check_unknown_tags(prog: &Program) -> Vec<Diagnostic> {
                     Severity::Warning,
                     "unknown-tag",
                     format!(
-                        "未注册的标签 @{}：运行时将静默忽略；原生函数请改用「定义 本地(...) 函数」",
+                        "未注册的标签 @{}：运行时将静默忽略；原生函数请改用「定义 原生(...) 函数」",
                         tag.type_name
                     ),
                 ));
@@ -75,7 +75,7 @@ mod tests {
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].code, "unknown-tag");
         assert_eq!(diags[0].severity, Severity::Warning);
-        assert!(diags[0].message.contains("定义 本地"));
+        assert!(diags[0].message.contains("定义 原生"));
     }
 
     #[test]

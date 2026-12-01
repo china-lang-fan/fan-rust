@@ -4,7 +4,7 @@
 //! 「把凡函数登记为标签处理器」这一注册动作由本模块的原生内建
 //! `tagRegisterHandler` 完成：
 //!
-//! - 凡代码经 `fan-sdk/库/标签工具.凡` 的 `定义 本地("tag.tagRegisterHandler")`
+//! - 凡代码经 `fan-sdk/库/标签工具.凡` 的 `定义 原生("tag.tagRegisterHandler")`
 //!   绑定到本内建；
 //! - 本模块随解释器静态编入，不再有动态库与默认回落之分。
 //!
@@ -18,7 +18,7 @@ use std::rc::Rc;
 /// 本模块提供的模块名。
 pub const MODULE: &str = "tag";
 
-/// 注册内建名（与 `fan-sdk/库/标签工具.凡` 的本地绑定名一致）。
+/// 注册内建名（与 `fan-sdk/库/标签工具.凡` 的原生绑定名一致）。
 pub const REGISTER_NAME: &str = "tagRegisterHandler";
 
 /// 本模块提供的内建描述符。

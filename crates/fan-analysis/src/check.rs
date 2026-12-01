@@ -237,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn 能解析的本地导入不报错() {
+    fn 能解析的原生导入不报错() {
         let dir = std::env::temp_dir().join("fan_analysis_check_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

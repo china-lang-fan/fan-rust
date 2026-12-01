@@ -1,4 +1,4 @@
-//! `定义 本地("模块.函数")` 的静态诊断。
+//! `定义 原生("模块.函数")` 的静态诊断。
 //!
 //! 运行时语义是「native 优先、找不到则静默回退函数体」，因此 native 名拼错
 //! 不会产生任何运行时信号。这里在**不执行程序**的前提下，静态读取 fan-native
@@ -37,7 +37,7 @@ impl NativeCatalog {
         }
     }
 
-    /// 校验一条本地声明，返回 0 或 1 条 Warning。
+    /// 校验一条原生声明，返回 0 或 1 条 Warning。
     fn check_decl(&self, decl: &NativeDecl) -> Option<Diagnostic> {
         let (line, column) = (decl.pos.line, decl.pos.column);
         let warn = |msg: String| Diagnostic::new(line, column, Severity::Warning, "native", msg);
@@ -49,7 +49,7 @@ impl NativeCatalog {
                     None
                 } else {
                     Some(warn(format!(
-                        "本地绑定 {} 未在 core 内建中注册，运行时将回退执行函数体",
+                        "原生绑定 {} 未在 core 内建中注册，运行时将回退执行函数体",
                         decl.spec
                     )))
                 }
@@ -59,7 +59,7 @@ impl NativeCatalog {
                 let key = ext::normalize_module(module);
                 match self.ext_modules.get(&key) {
                     None => Some(warn(format!(
-                        "本地绑定模块 {} 没有 ext 实现，运行时将回退执行函数体",
+                        "原生绑定模块 {} 没有 ext 实现，运行时将回退执行函数体",
                         module
                     ))),
                     Some(names) => {
@@ -78,7 +78,7 @@ impl NativeCatalog {
     }
 }
 
-/// 遍历程序里所有带 `本地` 声明的函数，产出 native 诊断。
+/// 遍历程序里所有带 `原生` 声明的函数，产出 native 诊断。
 pub fn check_native_bindings(prog: &Program) -> Vec<Diagnostic> {
     let catalog = NativeCatalog::build();
     let mut diags = Vec::new();
@@ -123,13 +123,13 @@ mod tests {
     #[test]
     fn core已注册名无诊断() {
         // print 是 core 内建。
-        let src = "定义 本地(\"print\") 函数 输出(任意... 内容)\n    返回 空\n结束\n";
+        let src = "定义 原生(\"print\") 函数 输出(任意... 内容)\n    返回 空\n结束\n";
         assert!(warnings(src).is_empty());
     }
 
     #[test]
     fn 未注册core名告警() {
-        let src = "定义 本地(\"不存在的函数\") 函数 甲()\n    返回 空\n结束\n";
+        let src = "定义 原生(\"不存在的函数\") 函数 甲()\n    返回 空\n结束\n";
         let diags = warnings(src);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].severity, Severity::Warning);
@@ -139,20 +139,20 @@ mod tests {
 
     #[test]
     fn 扩展模块命中静态注册无诊断() {
-        let src = "定义 本地(\"json.jsonEncode\") 函数 生成(任意 值)\n    返回 空\n结束\n";
+        let src = "定义 原生(\"json.jsonEncode\") 函数 生成(任意 值)\n    返回 空\n结束\n";
         assert!(warnings(src).is_empty());
     }
 
     #[test]
     fn 中文模块别名可识别() {
         let src =
-            "定义 本地(\"正则.regexMatch\") 函数 匹配(任意 模式, 任意 文本)\n    返回 空\n结束\n";
+            "定义 原生(\"正则.regexMatch\") 函数 匹配(任意 模式, 任意 文本)\n    返回 空\n结束\n";
         assert!(warnings(src).is_empty());
     }
 
     #[test]
     fn 模块中无此函数告警() {
-        let src = "定义 本地(\"json.不存在\") 函数 甲()\n    返回 空\n结束\n";
+        let src = "定义 原生(\"json.不存在\") 函数 甲()\n    返回 空\n结束\n";
         let diags = warnings(src);
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("没有原生函数"));
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn 未知模块告警() {
-        let src = "定义 本地(\"不存在的模块.某某\") 函数 甲()\n    返回 空\n结束\n";
+        let src = "定义 原生(\"不存在的模块.某某\") 函数 甲()\n    返回 空\n结束\n";
         let diags = warnings(src);
         assert_eq!(diags.len(), 1);
         assert!(diags[0].message.contains("没有 ext 实现"));
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn 诊断级别为warning不阻断() {
-        let src = "定义 本地(\"nope\") 函数 甲()\n    返回 1\n结束\n";
+        let src = "定义 原生(\"nope\") 函数 甲()\n    返回 1\n结束\n";
         assert_eq!(
             diag_codes(src),
             vec![("native".to_string(), Severity::Warning)]

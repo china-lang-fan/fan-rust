@@ -25,7 +25,7 @@ pub mod embedcheck;
 pub mod index;
 /// 分段函数段间空白与签名匹配检查。
 pub mod mixfixcheck;
-/// `定义 本地(...)` native 绑定的静态告警。
+/// `定义 原生(...)` native 绑定的静态告警。
 pub mod nativecheck;
 /// file:// URI 与路径互转。
 pub mod paths;

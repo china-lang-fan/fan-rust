@@ -213,7 +213,7 @@ fn visit_expr(
     match expr {
         // 嵌套函数字面量：独立作用域，不进入通用遍历
         Expr::Function(nested) => merge_nested(nested, result),
-        // 通过 模块 表达式：模块作用域标识符不在本地检查
+        // 通过 模块 表达式：模块作用域标识符不在原生检查
         Expr::Through(_) => {}
         Expr::Ident(Ident { pos, .. }) => {
             result.insert(*pos, visible(scopes));

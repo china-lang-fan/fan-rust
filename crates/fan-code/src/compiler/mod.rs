@@ -129,7 +129,7 @@ struct Compiler<'p> {
     /// 模块导出/导入名，模块内所有函数编译器共享。
     exports: Rc<RefCell<Vec<String>>>,
     imports: Rc<RefCell<Vec<String>>>,
-    /// `定义 本地` 建立的「凡语函数名 → 原生 spec 名」别名，模块内共享。
+    /// `定义 原生` 建立的「凡语函数名 → 原生 spec 名」别名，模块内共享。
     /// 调用命中别名时发 CallNative 直接走 Runtime 原生表，不生成字节码函数体。
     native_aliases: Rc<RefCell<HashMap<String, String>>>,
     scope: ScopeTracker,
@@ -227,7 +227,7 @@ impl<'p> Compiler<'p> {
         Ok(())
     }
 
-    /// 预扫描顶层语句，把函数声明（含 `公开` 可见性包裹、`定义 本地` 原生绑定）
+    /// 预扫描顶层语句，把函数声明（含 `公开` 可见性包裹、`定义 原生` 原生绑定）
     /// 的名字提前在根作用域占槽，实现模块级函数提升。
     fn predeclare_top_level_functions(&mut self, stmts: &[Stmt]) {
         for stmt in stmts {
@@ -250,7 +250,7 @@ impl<'p> Compiler<'p> {
         match stmt {
             Stmt::VarDecl(d) => {
                 self.line(d.pos.line as u32);
-                // `定义 本地(..) 函数 名(..)`：原生别名在 compile_function_literal
+                // `定义 原生(..) 函数 名(..)`：原生别名在 compile_function_literal
                 // 内登记，此处只声明名字槽位，不压值也不 StoreLocal（栈上无函数值）。
                 let is_native = matches!(
                     d.value.as_ref(),
@@ -991,7 +991,7 @@ impl<'p> Compiler<'p> {
                 return Ok(());
             }
         }
-        // 原生别名：`定义 本地` 声明的凡语函数名直接映射到 Runtime 原生 spec。
+        // 原生别名：`定义 原生` 声明的凡语函数名直接映射到 Runtime 原生 spec。
         let native_spec = if let fan_ast::expr::Expr::Ident(id) = &*call.callee {
             self.native_aliases.borrow().get(&id.name).cloned()
         } else {
@@ -1433,7 +1433,7 @@ impl<'p> Compiler<'p> {
 
     fn compile_function_literal(&mut self, f: &fan_ast::expr::FunctionLit) -> CompileResult<()> {
         self.line(f.pos.line as u32);
-        // `定义 本地("spec") 函数 名(...)`：不生成字节码函数体，把凡语函数名登记为
+        // `定义 原生("spec") 函数 名(...)`：不生成字节码函数体，把凡语函数名登记为
         // Runtime 原生 spec 的别名；调用该名时改发 CallNative。与树遍历求值器的
         // bind_native 对齐：带模块前缀优先按完整 spec，否则按点号后的短名。
         if let Some(decl) = &f.native {

@@ -573,7 +573,7 @@ pub struct Parameter {
     pub default: Option<Expr>,
 }
 
-/// `定义 本地("模块.函数") 函数 ...` 中的本地（native）绑定声明。
+/// `定义 原生("模块.函数") 函数 ...` 中的原生（native）绑定声明。
 ///
 /// `spec` 是源码里的原始字符串；解析期按第一个 `.` 拆成模块名（可空）与
 /// 原生函数名。运行时优先调用对应原生实现，找不到则回退执行函数体。
@@ -585,12 +585,12 @@ pub struct NativeDecl {
     pub module: Option<String>,
     /// 原生函数名（`.` 之后的部分）。
     pub name: String,
-    /// `本地` 关键字所在位置，用于诊断与 LSP。
+    /// `原生` 关键字所在位置，用于诊断与 LSP。
     pub pos: Position,
 }
 
 impl NativeDecl {
-    /// 按第一个 `.` 拆分绑定字符串，构造本地声明。
+    /// 按第一个 `.` 拆分绑定字符串，构造原生声明。
     pub fn parse(spec: &str, pos: Position) -> Self {
         let (module, name) = match spec.split_once('.') {
             Some((m, f)) if !m.is_empty() && !f.is_empty() => (Some(m.to_string()), f.to_string()),
@@ -623,7 +623,7 @@ pub struct FunctionLit {
     pub signature: String,
     pub return_types: Vec<DeclType>,
     pub tags: Vec<TagExpr>,
-    /// `定义 本地(...) 函数 ...` 的本地绑定；普通函数为 `None`。
+    /// `定义 原生(...) 函数 ...` 的原生绑定；普通函数为 `None`。
     ///
     /// 装箱以避免 `Expr::Function` 变体体积过大触发 `large_enum_variant`。
     pub native: Option<Box<NativeDecl>>,
@@ -805,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn 本地声明按首个点拆分模块与函数名() {
+    fn 原生声明按首个点拆分模块与函数名() {
         let 带模块 = NativeDecl::parse("正则.匹配", pos());
         assert_eq!(带模块.spec, "正则.匹配");
         assert_eq!(带模块.module.as_deref(), Some("正则"));

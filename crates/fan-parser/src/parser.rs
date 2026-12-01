@@ -960,30 +960,30 @@ impl Parser {
         self.parse_function_statement_with_native(None)
     }
 
-    /// `定义 本地("模块.函数") 函数 名字(...) ... 结束`。
+    /// `定义 原生("模块.函数") 函数 名字(...) ... 结束`。
     ///
-    /// 仅允许出现在顶层函数：硬规则为 `本地` 后必须紧跟括号，括号内只能是
+    /// 仅允许出现在顶层函数：硬规则为 `原生` 后必须紧跟括号，括号内只能是
     /// 单个字符串字面量，随后必须是 `函数`。
     fn parse_native_function_statement(&mut self) -> Option<Stmt> {
         let native = self.parse_native_decl()?;
         if self.cur.type_ != TokenType::Function {
             let t = self.cur.clone();
-            self.add_error(&t, "本地 声明后应为 函数 定义");
+            self.add_error(&t, "原生 声明后应为 函数 定义");
             return None;
         }
         self.parse_function_statement_with_native(Some(native))
     }
 
-    /// 消费 `本地("模块.函数")`，返回本地绑定声明。
+    /// 消费 `原生("模块.函数")`，返回原生绑定声明。
     ///
     /// 硬规则：必须有括号；括号内只接受单个普通字符串字面量（插值字符串、
     /// 变量、缺参、空括号均报错）。
     fn parse_native_decl(&mut self) -> Option<ast::NativeDecl> {
         let pos = self.cur_pos();
-        self.next(); // 消费 本地
+        self.next(); // 消费 原生
         if self.cur.type_ != TokenType::LParen {
             let t = self.cur.clone();
-            self.add_error(&t, "本地 后应为括号包裹的字符串字面量：本地(\"模块.函数\")");
+            self.add_error(&t, "原生 后应为括号包裹的字符串字面量：原生(\"模块.函数\")");
             return None;
         }
         self.next(); // 消费 (
@@ -995,18 +995,18 @@ impl Parser {
             }
             TokenType::RParen => {
                 let t = self.cur.clone();
-                self.add_error(&t, "本地 绑定缺少字符串字面量");
+                self.add_error(&t, "原生 绑定缺少字符串字面量");
                 return None;
             }
             _ => {
                 let t = self.cur.clone();
-                self.add_error(&t, "本地 绑定只接受字符串字面量，不支持插值或变量");
+                self.add_error(&t, "原生 绑定只接受字符串字面量，不支持插值或变量");
                 return None;
             }
         };
         if self.cur.type_ != TokenType::RParen {
             let t = self.cur.clone();
-            self.add_error(&t, "本地 绑定只能有一个字符串参数");
+            self.add_error(&t, "原生 绑定只能有一个字符串参数");
             return None;
         }
         self.next(); // 消费 )
@@ -1676,7 +1676,7 @@ impl Parser {
         self.next();
         if self.cur.type_ == TokenType::Local {
             let t = self.cur.clone();
-            self.add_error(&t, "本地 绑定只能用于顶层函数，不能用于类型方法");
+            self.add_error(&t, "原生 绑定只能用于顶层函数，不能用于类型方法");
             return None;
         }
         if self.cur.type_ != TokenType::Ident {
@@ -4398,7 +4398,7 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------ 本地(native) 绑定
+    // ------------------------------------------------ 原生(native) 绑定
 
     /// 从源码首条语句取出函数字面量。
     fn first_function(prog: &Program) -> &ast::FunctionLit {
@@ -4412,18 +4412,18 @@ mod tests {
     }
 
     #[test]
-    fn 本地绑定带模块前缀() {
-        let prog = parse_ok("定义 本地(\"正则.匹配\") 函数 匹配(任意 内容)\n    返回 空\n结束");
+    fn 原生绑定带模块前缀() {
+        let prog = parse_ok("定义 原生(\"正则.匹配\") 函数 匹配(任意 内容)\n    返回 空\n结束");
         let f = first_function(&prog);
-        let n = f.native.as_ref().expect("应有本地声明");
+        let n = f.native.as_ref().expect("应有原生声明");
         assert_eq!(n.spec, "正则.匹配");
         assert_eq!(n.module.as_deref(), Some("正则"));
         assert_eq!(n.name, "匹配");
     }
 
     #[test]
-    fn 本地绑定不带模块前缀() {
-        let prog = parse_ok("定义 本地(\"打印\") 函数 输出(任意... 内容)\n    返回 空\n结束");
+    fn 原生绑定不带模块前缀() {
+        let prog = parse_ok("定义 原生(\"打印\") 函数 输出(任意... 内容)\n    返回 空\n结束");
         let f = first_function(&prog);
         let n = f.native.as_ref().unwrap();
         assert_eq!(n.spec, "打印");
@@ -4432,8 +4432,8 @@ mod tests {
     }
 
     #[test]
-    fn 本地绑定可带公开可见性() {
-        let prog = parse_ok("定义 公开 本地(\"print\") 函数 打印(任意... 内容)\n    返回 空\n结束");
+    fn 原生绑定可带公开可见性() {
+        let prog = parse_ok("定义 公开 原生(\"print\") 函数 打印(任意... 内容)\n    返回 空\n结束");
         let stmt = &prog.statements[0];
         let Stmt::Visibility(v) = stmt else {
             panic!("应为可见性语句，实际 {stmt:?}")
@@ -4449,8 +4449,8 @@ mod tests {
     }
 
     #[test]
-    fn 本地绑定可带私有可见性() {
-        let prog = parse_ok("定义 私有 本地(\"print\") 函数 打印(任意... 内容)\n    返回 空\n结束");
+    fn 原生绑定可带私有可见性() {
+        let prog = parse_ok("定义 私有 原生(\"print\") 函数 打印(任意... 内容)\n    返回 空\n结束");
         let Stmt::Visibility(v) = &prog.statements[0] else {
             panic!("应为可见性语句")
         };
@@ -4458,38 +4458,38 @@ mod tests {
     }
 
     #[test]
-    fn 本地后缺括号报错() {
-        let errs = parse_err("定义 本地 函数 甲()\n    返回 空\n结束");
+    fn 原生后缺括号报错() {
+        let errs = parse_err("定义 原生 函数 甲()\n    返回 空\n结束");
         assert!(errs.first_message().unwrap().contains("括号"));
     }
 
     #[test]
-    fn 本地空括号报错() {
-        let errs = parse_err("定义 本地() 函数 甲()\n    返回 空\n结束");
+    fn 原生空括号报错() {
+        let errs = parse_err("定义 原生() 函数 甲()\n    返回 空\n结束");
         assert!(errs.first_message().unwrap().contains("字符串字面量"));
     }
 
     #[test]
-    fn 本地绑定不接受插值字符串() {
-        let errs = parse_err("定义 本地(\"前缀.${名字}\") 函数 甲()\n    返回 空\n结束");
+    fn 原生绑定不接受插值字符串() {
+        let errs = parse_err("定义 原生(\"前缀.${名字}\") 函数 甲()\n    返回 空\n结束");
         assert!(errs.first_message().unwrap().contains("只接受字符串字面量"));
     }
 
     #[test]
-    fn 本地绑定多参数报错() {
-        let errs = parse_err("定义 本地(\"a\", \"b\") 函数 甲()\n    返回 空\n结束");
+    fn 原生绑定多参数报错() {
+        let errs = parse_err("定义 原生(\"a\", \"b\") 函数 甲()\n    返回 空\n结束");
         assert!(errs.first_message().unwrap().contains("一个字符串参数"));
     }
 
     #[test]
-    fn 本地声明后必须是函数() {
-        let errs = parse_err("定义 本地(\"打印\") 变量 甲 = 1");
+    fn 原生声明后必须是函数() {
+        let errs = parse_err("定义 原生(\"打印\") 变量 甲 = 1");
         assert!(errs.first_message().unwrap().contains("函数"));
     }
 
     #[test]
-    fn 本地不能用于类型方法() {
-        let errs = parse_err("定义 矩形 的 方法 本地(\"绘制\") 画()\n    返回 空\n结束");
+    fn 原生不能用于类型方法() {
+        let errs = parse_err("定义 矩形 的 方法 原生(\"绘制\") 画()\n    返回 空\n结束");
         assert!(errs.first_message().unwrap().contains("不能用于类型方法"));
     }
 
