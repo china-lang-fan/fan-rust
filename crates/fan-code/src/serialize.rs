@@ -391,6 +391,24 @@ impl ClassChunk {
         for e in &self.embeds {
             w.string(e);
         }
+        // 追加字段（旧版本无此段，由 BYTECODE_VERSION 拒绝旧产物保证安全）。
+        match &self.native_name {
+            Some(name) => {
+                w.u8(1);
+                w.string(name);
+            }
+            None => w.u8(0),
+        }
+        w.u32(self.field_aliases.len() as u32);
+        for alias in &self.field_aliases {
+            match alias {
+                Some(a) => {
+                    w.u8(1);
+                    w.string(a);
+                }
+                None => w.u8(0),
+            }
+        }
     }
 
     fn read(r: &mut Reader) -> CodeResult<ClassChunk> {
@@ -405,10 +423,26 @@ impl ClassChunk {
         for _ in 0..embed_len {
             embeds.push(r.string()?);
         }
+        let native_name = if r.u8()? == 1 {
+            Some(r.string()?)
+        } else {
+            None
+        };
+        let alias_len = r.u32()? as usize;
+        let mut field_aliases = Vec::with_capacity(alias_len);
+        for _ in 0..alias_len {
+            if r.u8()? == 1 {
+                field_aliases.push(Some(r.string()?));
+            } else {
+                field_aliases.push(None);
+            }
+        }
         Ok(ClassChunk {
             name,
             fields,
             embeds,
+            native_name,
+            field_aliases,
         })
     }
 }

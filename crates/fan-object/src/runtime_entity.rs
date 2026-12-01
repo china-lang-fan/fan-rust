@@ -125,6 +125,8 @@ pub struct Class {
     /// 定义该模型时的环境，供方法体求值解析名字。
     pub parent: Option<Rc<RefCell<Environment>>>,
     pub visibility: Visibility,
+    /// 模型级原生契约名（`定义 原生("宿主类型") 模型 …`）；普通模型为 `None`。
+    pub native_name: Option<String>,
 }
 
 /// 一次方法查找的结果（沿嵌入链提升）。
@@ -147,6 +149,7 @@ impl Class {
             embeds: Vec::new(),
             parent: None,
             visibility: Visibility::File,
+            native_name: None,
         }
     }
 
@@ -614,6 +617,7 @@ mod tests {
             name: "宽".to_string(),
             type_: DeclType::named("整数"),
             visibility: Visibility::File,
+            native_alias: None,
         });
         let method = Rc::new(empty_fn("面积"));
         cls.methods.insert("面积".to_string(), method.clone());

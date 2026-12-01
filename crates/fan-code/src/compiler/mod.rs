@@ -1107,11 +1107,15 @@ impl<'p> Compiler<'p> {
         self.line(c.pos.line as u32);
         // 模型上的标签与 tree 求值器一样暂不产生任何效果，静默忽略。
         let field_names: Vec<String> = c.fields.iter().map(|f| f.name.clone()).collect();
+        let field_aliases: Vec<Option<String>> =
+            c.fields.iter().map(|f| f.native_alias.clone()).collect();
         let index = self.classes.borrow().len() as u16;
         self.classes.borrow_mut().push(ClassChunk {
             name: c.name.clone(),
             fields: field_names,
             embeds: c.embeds.clone(),
+            native_name: c.native.as_ref().map(|n| n.spec.clone()),
+            field_aliases,
         });
         self.builder.emit(Opcode::BindClass(index));
         // 类名作为当前作用域局部绑定（含函数提升预声明的槽位复用）。

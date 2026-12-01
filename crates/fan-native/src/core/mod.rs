@@ -7,6 +7,7 @@ mod codec;
 mod convert;
 mod file;
 mod math;
+mod model_codec;
 mod path;
 mod process;
 mod random;
@@ -30,6 +31,7 @@ pub fn specs() -> Vec<NativeSpec> {
     all.extend(time::specs());
     all.extend(random::specs());
     all.extend(codec::specs());
+    all.extend(model_codec::specs());
     all
 }
 

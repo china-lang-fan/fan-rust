@@ -25,6 +25,7 @@ impl Interpreter {
         cls.fields = stmt.fields.clone();
         cls.parent = Some(self.env.clone());
         cls.visibility = stmt.visibility;
+        cls.native_name = stmt.native.as_ref().map(|n| n.spec.clone());
 
         for embed_name in &stmt.embeds {
             let existing = self.env.borrow().get(embed_name);
@@ -53,6 +54,7 @@ impl Interpreter {
             merged.fields = cls.fields;
             merged.embeds = cls.embeds;
             merged.parent = cls.parent;
+            merged.native_name = cls.native_name;
             self.env
                 .borrow_mut()
                 .force_set(&stmt.name, Object::Class(Rc::new(merged)));
@@ -909,6 +911,7 @@ mod tests {
                 name: f.to_string(),
                 type_: DeclType::any(),
                 visibility: Visibility::File,
+                native_alias: None,
             });
         }
         Rc::new(cls)
@@ -1649,5 +1652,59 @@ mod tests {
     fn 错误对象未知成员报错() {
         let err = run("变量 e = 错误(\"x\")\ne.不存在").unwrap_err();
         assert!(err.contains("错误 没有成员 不存在"), "实际：{err}");
+    }
+
+    // ---------------------------------------- 原生模型实例直传闭包
+
+    #[derive(fan_object::IntoFan, fan_object::TryFromFan, PartialEq, Debug)]
+    #[fan(type_name = "user")]
+    struct EchoUser {
+        #[fan(rename = "name")]
+        name: String,
+        // 凡侧字段 年龄 无别名，契约键即「年龄」；Rust 侧显式对齐。
+        #[fan(rename = "年龄")]
+        age: i64,
+    }
+
+    #[test]
+    fn 原生模型实例直传闭包并返回实例() {
+        use fan_object::codec::{IntoFan, TryFromFan};
+        use fan_object::{Builtin, Object, Runtime};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let rt = Rc::new(RefCell::new(Runtime::new()));
+        // 注册一个探针原生：收实例 → derive 解码 → derive 编码回实例。
+        rt.borrow_mut().register_native(Rc::new(Builtin::new(
+            "echoUser",
+            Some(1),
+            Rc::new(|_rt, args| {
+                let u = EchoUser::try_from_fan(&args[0])?;
+                let class = match &args[0] {
+                    Object::Instance(inst) => inst.class.clone(),
+                    other => {
+                        return Err(format!("期望实例，实际 {}", other.kind()));
+                    }
+                };
+                Ok(vec![u.into_fan(&class)])
+            }),
+        )));
+
+        let src = "\
+定义 原生(\"echoUser\") 函数 回声(任意 入参)
+    返回 空
+结束
+定义 原生(\"user\") 模型 用户
+    原生(\"name\") 属性 字符串 姓名
+    属性 整数 年龄
+结束
+变量 某人 = 用户{姓名: \"凡\", 年龄: 3}
+变量 回来的 = 回声(某人)
+回来的.姓名";
+        let (program, errors) = parse_program(src);
+        assert!(errors.is_empty(), "解析错误：{errors}");
+        let mut interp = Interpreter::new_with_runtime(rt);
+        let out = interp.run(&program).map_err(|e| e.display()).unwrap();
+        assert_eq!(out.inspect(), "凡");
     }
 }

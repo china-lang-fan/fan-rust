@@ -1061,4 +1061,35 @@ mod tests {
                    结束\n累计";
         assert_eq!(run_source(src).unwrap(), Object::Int(16));
     }
+
+    #[test]
+    fn 原生模型实例经字节码直通探针并往返() {
+        // VM 端到端：带原生契约的模型实例经 CallNative 直入 fan-native 探针，
+        // 宿主 derive 解码再编码回实例；契约键（含字段别名）在字节码往返后仍有效。
+        let src = "定义 原生(\"codec.echoUser\") 函数 回声用户(任意 入参)\n 返回 空\n结束\n\
+                   定义 原生(\"codec.user\") 模型 用户\n\
+                     原生(\"name\") 属性 字符串 姓名\n\
+                     属性 整数 年龄\n\
+                   结束\n\
+                   变量 某人 = 用户{姓名: \"凡\", 年龄: 3}\n\
+                   变量 回来的 = 回声用户(某人)\n\
+                   [回来的.姓名, 回来的.年龄]\n";
+        assert_eq!(
+            run_with_natives(src).unwrap(),
+            Object::array(vec![Object::string("凡"), Object::Int(3)])
+        );
+
+        // echoList：数组/集合字段契约。
+        let src2 = "定义 原生(\"codec.echoList\") 函数 回声组(任意 入参)\n 返回 空\n结束\n\
+                    定义 原生(\"codec.team\") 模型 团队\n\
+                      原生(\"name\") 属性 字符串 名称\n\
+                      原生(\"成员\") 属性 成员\n\
+                    结束\n\
+                    变量 组 = 团队{名称: \"甲\", 成员: [1, 2, 3]}\n\
+                    回声组(组).成员\n";
+        assert_eq!(
+            run_with_natives(src2).unwrap(),
+            Object::array(vec![Object::Int(1), Object::Int(2), Object::Int(3)])
+        );
+    }
 }

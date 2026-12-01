@@ -54,22 +54,27 @@ impl NativeCatalog {
                     )))
                 }
             }
-            // 带模块前缀：先看模块是否存在，再看模块里有没有该函数。
+            // 带模块前缀：core 组也允许带点号的契约名（如 codec.echoUser），
+            // 先按完整 spec 查 core 全名单；未命中再按 ext 模块目录解析。
             Some(module) => {
-                let key = ext::normalize_module(module);
-                match self.ext_modules.get(&key) {
-                    None => Some(warn(format!(
-                        "原生绑定模块 {} 没有 ext 实现，运行时将回退执行函数体",
-                        module
-                    ))),
-                    Some(names) => {
-                        if names.contains(decl.name.as_str()) {
-                            None
-                        } else {
-                            Some(warn(format!(
-                                "模块 {} 中没有原生函数 {}，运行时将回退执行函数体",
-                                module, decl.name
-                            )))
+                if self.core.contains(decl.spec.as_str()) {
+                    None
+                } else {
+                    let key = ext::normalize_module(module);
+                    match self.ext_modules.get(&key) {
+                        None => Some(warn(format!(
+                            "原生绑定模块 {} 没有 ext 实现，运行时将回退执行函数体",
+                            module
+                        ))),
+                        Some(names) => {
+                            if names.contains(decl.name.as_str()) {
+                                None
+                            } else {
+                                Some(warn(format!(
+                                    "模块 {} 中没有原生函数 {}，运行时将回退执行函数体",
+                                    module, decl.name
+                                )))
+                            }
                         }
                     }
                 }
@@ -87,14 +92,52 @@ pub fn check_native_bindings(prog: &Program) -> Vec<Diagnostic> {
             Stmt::Visibility(v) => &*v.inner,
             other => other,
         };
-        let Stmt::VarDecl(v) = inner else { continue };
-        let Some(Expr::Function(f)) = &v.value else {
-            continue;
-        };
-        if let Some(decl) = &f.native {
-            if let Some(diag) = catalog.check_decl(decl) {
-                diags.push(diag);
+        match inner {
+            Stmt::VarDecl(v) => {
+                let Some(Expr::Function(f)) = &v.value else {
+                    continue;
+                };
+                if let Some(decl) = &f.native {
+                    if let Some(diag) = catalog.check_decl(decl) {
+                        diags.push(diag);
+                    }
+                }
             }
+            Stmt::Class(_) => {
+                // 模型级未注册告警无静态名单（宿主自定义类型）；重复契约名由
+                // check_duplicate_native_types 统一检测。
+            }
+            _ => {}
+        }
+    }
+    diags
+}
+
+/// 跨全部模型检测重复的模型级原生类型名，冲突时产出 Error 级诊断。
+pub fn check_duplicate_native_types(prog: &Program) -> Vec<Diagnostic> {
+    let mut seen: HashMap<String, (String, usize, usize)> = HashMap::new();
+    let mut diags = Vec::new();
+    for stmt in &prog.statements {
+        let inner = match stmt {
+            Stmt::Visibility(v) => &*v.inner,
+            other => other,
+        };
+        let Stmt::Class(c) = inner else { continue };
+        let Some(decl) = &c.native else { continue };
+        let key = decl.spec.clone();
+        if let Some((prev_name, _, _)) = seen.get(&key) {
+            diags.push(Diagnostic::new(
+                decl.pos.line,
+                decl.pos.column,
+                Severity::Error,
+                "native",
+                format!(
+                    "原生类型名 {key} 已被模型 {prev_name} 绑定，模型 {} 不能重复绑定",
+                    c.name
+                ),
+            ));
+        } else {
+            seen.insert(key, (c.name.clone(), decl.pos.line, decl.pos.column));
         }
     }
     diags
@@ -179,5 +222,63 @@ mod tests {
             diag_codes(src),
             vec![("native".to_string(), Severity::Warning)]
         );
+    }
+
+    #[test]
+    fn 原生模型不触发函数native告警() {
+        let src = "\
+定义 原生(\"user\") 模型 用户
+    原生(\"name\") 属性 字符串 姓名
+结束
+";
+        assert!(warnings(src).is_empty());
+    }
+
+    #[test]
+    fn 重复模型原生类型名报错() {
+        let src = "\
+定义 原生(\"user\") 模型 甲
+    属性 整数 年龄
+结束
+定义 原生(\"user\") 模型 乙
+    属性 整数 年龄
+结束
+";
+        let (prog, errors) = parse_program(src);
+        assert!(errors.is_empty());
+        let diags = check_duplicate_native_types(&prog);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].severity, Severity::Error);
+        assert!(diags[0].message.contains("user"));
+    }
+
+    #[test]
+    fn 带点号core探针名不误报() {
+        // codec.echoUser 注册在 core 组但带模块前缀，不应被 ext 目录逻辑误判。
+        let src = "定义 原生(\"codec.echoUser\") 函数 回声(任意 入参)\n    返回 空\n结束\n";
+        assert!(warnings(src).is_empty());
+    }
+
+    #[test]
+    fn 未知带前缀模块仍告警() {
+        let src = "定义 原生(\"不存在模块.函数\") 函数 甲()\n    返回 空\n结束\n";
+        let diags = warnings(src);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn 不同模型原生类型名无诊断() {
+        let src = "\
+定义 原生(\"user\") 模型 甲
+    属性 整数 年龄
+结束
+定义 原生(\"order\") 模型 乙
+    属性 整数 序号
+结束
+";
+        let (prog, errors) = parse_program(src);
+        assert!(errors.is_empty());
+        assert!(check_duplicate_native_types(&prog).is_empty());
     }
 }

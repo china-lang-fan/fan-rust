@@ -960,18 +960,21 @@ impl Parser {
         self.parse_function_statement_with_native(None)
     }
 
-    /// `定义 原生("模块.函数") 函数 名字(...) ... 结束`。
+    /// `定义 原生("模块.函数") 函数 …` 或 `定义 原生("宿主类型") 模型 …`。
     ///
-    /// 仅允许出现在顶层函数：硬规则为 `原生` 后必须紧跟括号，括号内只能是
-    /// 单个字符串字面量，随后必须是 `函数`。
+    /// 硬规则为 `原生` 后必须紧跟括号，括号内只能是单个字符串字面量；
+    /// 随后必须是 `函数` 或 `模型`，其他形态报错。
     fn parse_native_function_statement(&mut self) -> Option<Stmt> {
         let native = self.parse_native_decl()?;
-        if self.cur.type_ != TokenType::Function {
-            let t = self.cur.clone();
-            self.add_error(&t, "原生 声明后应为 函数 定义");
-            return None;
+        match self.cur.type_ {
+            TokenType::Function => self.parse_function_statement_with_native(Some(native)),
+            TokenType::Class => self.parse_class_statement_with_native(Some(native)),
+            _ => {
+                let t = self.cur.clone();
+                self.add_error(&t, "原生 声明后应为 函数 或 模型 定义");
+                None
+            }
         }
-        self.parse_function_statement_with_native(Some(native))
     }
 
     /// 消费 `原生("模块.函数")`，返回原生绑定声明。
@@ -1343,6 +1346,14 @@ impl Parser {
     // ------------------------------------------------------------ 模型 / 接口 / 类型
 
     fn parse_class_statement(&mut self) -> Option<Stmt> {
+        self.parse_class_statement_with_native(None)
+    }
+
+    /// 解析模型定义；`native` 为 `定义 原生("宿主类型") 模型` 路径传入的模型级绑定。
+    fn parse_class_statement_with_native(
+        &mut self,
+        native: Option<ast::NativeDecl>,
+    ) -> Option<Stmt> {
         let pos = self.cur_pos();
         self.next();
         if self.cur.type_ != TokenType::Ident {
@@ -1359,6 +1370,7 @@ impl Parser {
             embeds: Vec::new(),
             tags: Vec::new(),
             visibility: Visibility::File,
+            native: native.map(Box::new),
         };
         if self.cur.type_ != TokenType::Newline && self.cur.type_ != TokenType::Eof {
             let t = self.cur.clone();
@@ -1382,7 +1394,7 @@ impl Parser {
                     self.add_error(&t, format_args!("非法字符：{}", t.literal));
                     return None;
                 }
-                TokenType::Property | TokenType::Public | TokenType::Private => {
+                TokenType::Property | TokenType::Public | TokenType::Private | TokenType::Local => {
                     let mut field_vis = Visibility::File;
                     if self.cur.type_ == TokenType::Public || self.cur.type_ == TokenType::Private {
                         field_vis = if self.cur.type_ == TokenType::Public {
@@ -1391,9 +1403,22 @@ impl Parser {
                             Visibility::Private
                         };
                         self.next();
-                        if self.cur.type_ != TokenType::Property {
+                        if self.cur.type_ != TokenType::Property
+                            && self.cur.type_ != TokenType::Local
+                        {
                             let t = self.cur.clone();
                             self.add_error(&t, "可见性修饰后应为 属性 字段声明");
+                            return None;
+                        }
+                    }
+                    // 可选字段级原生契约键：原生("宿主字段") 属性 …
+                    let mut native_alias = None;
+                    if self.cur.type_ == TokenType::Local {
+                        let alias_decl = self.parse_native_decl()?;
+                        native_alias = Some(alias_decl.spec);
+                        if self.cur.type_ != TokenType::Property {
+                            let t = self.cur.clone();
+                            self.add_error(&t, "字段原生声明后应为 属性 字段声明");
                             return None;
                         }
                     }
@@ -1420,6 +1445,7 @@ impl Parser {
                         name: name_tok.literal,
                         type_: dt,
                         visibility: field_vis,
+                        native_alias,
                     });
                     if self.cur.type_ != TokenType::Newline && self.cur.type_ != TokenType::Eof {
                         let t = self.cur.clone();
@@ -4491,6 +4517,85 @@ mod tests {
     fn 原生不能用于类型方法() {
         let errs = parse_err("定义 矩形 的 方法 原生(\"绘制\") 画()\n    返回 空\n结束");
         assert!(errs.first_message().unwrap().contains("不能用于类型方法"));
+    }
+
+    // ------------------------------------------------ 原生模型/属性
+
+    fn first_class(prog: &Program) -> &ast::ClassStmt {
+        match &prog.statements[0] {
+            Stmt::Class(c) => c,
+            other => panic!("应为模型语句，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 原生模型级绑定可解析() {
+        let prog = parse_ok("定义 原生(\"user\") 模型 用户\n    属性 整数 年龄\n结束");
+        let c = first_class(&prog);
+        let n = c.native.as_ref().expect("应有模型级原生声明");
+        assert_eq!(n.spec, "user");
+        assert_eq!(c.fields.len(), 1);
+        assert_eq!(c.fields[0].native_alias, None);
+    }
+
+    #[test]
+    fn 原生字段别名与默认同名() {
+        let prog = parse_ok(
+            "定义 原生(\"user\") 模型 用户\n\
+             \u{20}   原生(\"name\") 属性 字符串 姓名\n\
+             \u{20}   属性 整数 年龄\n结束",
+        );
+        let c = first_class(&prog);
+        assert_eq!(c.fields[0].name, "姓名");
+        assert_eq!(c.fields[0].native_alias.as_deref(), Some("name"));
+        assert_eq!(c.fields[1].name, "年龄");
+        assert_eq!(c.fields[1].native_alias, None);
+    }
+
+    #[test]
+    fn 原生模型可带可见性() {
+        let prog = parse_ok("定义 公开 原生(\"user\") 模型 用户\n    属性 整数 年龄\n结束");
+        let Stmt::Visibility(v) = &prog.statements[0] else {
+            panic!("应为可见性语句，实际 {:#?}", prog.statements[0])
+        };
+        assert_eq!(v.visibility, Visibility::Public);
+        let Stmt::Class(c) = &*v.inner else {
+            panic!("可见性内应为模型")
+        };
+        assert_eq!(c.native.as_ref().unwrap().spec, "user");
+    }
+
+    #[test]
+    fn 普通模型无原生绑定() {
+        let prog = parse_ok("定义 模型 坐标\n    属性 整数 横向\n结束");
+        let c = first_class(&prog);
+        assert!(c.native.is_none());
+        assert_eq!(c.fields[0].native_alias, None);
+    }
+
+    #[test]
+    fn 字段原生声明后必须跟属性() {
+        let errs = parse_err("定义 原生(\"user\") 模型 用户\n    原生(\"name\") 整数 姓名\n结束");
+        assert!(errs.first_message().unwrap().contains("属性"));
+    }
+
+    #[test]
+    fn 模型原生绑定仍只接受字符串字面量() {
+        let errs = parse_err("定义 原生() 模型 用户\n    属性 整数 年龄\n结束");
+        assert!(errs.first_message().unwrap().contains("字符串字面量"));
+    }
+
+    #[test]
+    fn 原生声明后非函数非模型报错() {
+        let errs = parse_err("定义 原生(\"打印\") 变量 甲 = 1");
+        assert!(errs.first_message().unwrap().contains("函数 或 模型"));
+    }
+
+    #[test]
+    fn 函数原生绑定回归不变() {
+        let prog = parse_ok("定义 原生(\"打印\") 函数 输出(任意... 内容)\n    返回 空\n结束");
+        let f = first_function(&prog);
+        assert_eq!(f.native.as_ref().unwrap().spec, "打印");
     }
 
     #[test]

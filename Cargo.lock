@@ -99,6 +99,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fan-derive"
+version = "0.10.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "fan-eval"
 version = "0.10.0"
 dependencies = [
@@ -154,6 +163,7 @@ name = "fan-object"
 version = "0.10.0"
 dependencies = [
  "fan-ast",
+ "fan-derive",
 ]
 
 [[package]]

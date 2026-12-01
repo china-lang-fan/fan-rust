@@ -20,6 +20,10 @@
 //! 本 crate 用 `Rc<RefCell<…>>` 承载引用语义类型，
 //! `Clone` 即“浅拷贝=共享”，无需额外的两套 API。
 
+// 让 derive 宏生成的 `::fan_object::...` 绝对路径在本 crate 内（含自测）也可解析。
+extern crate self as fan_object;
+
+pub mod codec;
 pub mod collection;
 pub mod environment;
 pub mod handle;
@@ -47,6 +51,10 @@ pub use runtime_entity::{
     Builtin, Class, Function, Instance, Interface, NamedType, NativeGroup, NativeImpl, NativeSpec,
 };
 pub use tag_context::TagContextValue;
+
+/// 过程宏 re-export：与本 crate 的 `IntoFan`/`TryFromFan` trait 同名（宏与 trait
+/// 属不同命名空间，可共存），宿主写 `#[derive(IntoFan, TryFromFan)]` 即可。
+pub use fan_derive::{IntoFan, TryFromFan};
 
 #[cfg(test)]
 mod tests {

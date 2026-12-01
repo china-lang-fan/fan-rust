@@ -112,4 +112,21 @@ mod tests {
         assert_eq!(a, c);
         assert_eq!(b.build().constants.len(), 1);
     }
+
+    #[test]
+    fn 模型原生契约元数据序列化往返() {
+        let mut module = sample_module();
+        module.classes.push(chunk::ClassChunk {
+            name: "用户".to_string(),
+            fields: vec!["姓名".to_string(), "年龄".to_string()],
+            embeds: vec![],
+            native_name: Some("codec.user".to_string()),
+            field_aliases: vec![Some("name".to_string()), None],
+        });
+        let bytes = encode_module(&module);
+        let restored = decode_module(&bytes).expect("解码应成功");
+        let cls = &restored.classes[0];
+        assert_eq!(cls.native_name.as_deref(), Some("codec.user"));
+        assert_eq!(cls.field_aliases, vec![Some("name".to_string()), None]);
+    }
 }

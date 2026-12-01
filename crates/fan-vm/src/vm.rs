@@ -716,13 +716,15 @@ impl<'m> Vm<'m> {
                         .get(idx)
                         .ok_or_else(|| VmError::new(format!("类表索引 {idx} 越界")))?;
                     let mut class = fan_object::Class::new(class_chunk.name.clone());
+                    class.native_name = class_chunk.native_name.clone();
                     // 用字段声明构造零值字段元数据（类型信息不参与运行期，复用 any）。
-                    for field_name in &class_chunk.fields {
+                    for (i, field_name) in class_chunk.fields.iter().enumerate() {
                         class.fields.push(fan_ast::FieldDecl {
                             pos: fan_ast::Position::default(),
                             name: field_name.clone(),
                             type_: fan_ast::DeclType::any(),
                             visibility: fan_ast::Visibility::File,
+                            native_alias: class_chunk.field_aliases.get(i).cloned().flatten(),
                         });
                     }
                     // 解析嵌入模型：嵌入类必须已在同模块更早定义并登记。

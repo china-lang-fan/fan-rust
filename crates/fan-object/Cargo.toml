@@ -8,3 +8,4 @@ description = "凡语言对象系统与环境"
 
 [dependencies]
 fan-ast = { workspace = true }
+fan-derive = { workspace = true }

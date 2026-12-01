@@ -9,7 +9,7 @@ use crate::opcode::Opcode;
 /// 魔数：凡语言编译产物（`.fanc` / `.凡码`）的文件头标识。
 pub const MAGIC: [u8; 4] = *b"FANC";
 /// 字节码格式版本。破坏性变更时 +1，旧产物将被拒绝并回退源码重编译。
-pub const BYTECODE_VERSION: u16 = 7;
+pub const BYTECODE_VERSION: u16 = 8;
 /// 项目清单文件名，用于上溯定位项目根（与 fan-mod 的约定保持一致）。
 pub const MANIFEST_MARKER: &str = "fan.toml";
 
@@ -116,6 +116,10 @@ pub struct ClassChunk {
     pub fields: Vec<String>,
     /// 嵌入模型名，按声明顺序；BindClass 时由 VM 解析为对应类对象。
     pub embeds: Vec<String>,
+    /// 模型级原生契约名（`定义 原生("宿主类型") 模型 …`）；普通模型为 `None`。
+    pub native_name: Option<String>,
+    /// 字段原生契约键，与 `fields` 下标对齐；无别名处为 `None`（契约键即字段名）。
+    pub field_aliases: Vec<Option<String>>,
 }
 
 /// 模型方法编译产物：方法体作为普通函数进入模块函数表，这里记录定位信息。

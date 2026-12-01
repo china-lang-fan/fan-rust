@@ -485,6 +485,9 @@ pub struct FieldDecl {
     pub name: String,
     pub type_: DeclType,
     pub visibility: Visibility,
+    /// 字段级原生契约键：`原生("宿主字段") 属性 …` 中的字符串；无声明时为 `None`，
+    /// 契约键默认等于字段名。
+    pub native_alias: Option<String>,
 }
 
 /// 模型定义语句。模型内只定义字段与嵌入，方法在模型外定义。
@@ -497,6 +500,8 @@ pub struct ClassStmt {
     pub embeds: Vec<String>,
     pub tags: Vec<crate::expr::TagExpr>,
     pub visibility: Visibility,
+    /// 模型级原生绑定：`定义 原生("宿主类型") 模型 …`；普通模型为 `None`。
+    pub native: Option<Box<crate::expr::NativeDecl>>,
 }
 
 impl fmt::Display for ClassStmt {
@@ -919,10 +924,12 @@ mod tests {
                 name: "宽".to_string(),
                 type_: DeclType::named("整数"),
                 visibility: Visibility::File,
+                native_alias: None,
             }],
             embeds: vec!["人".to_string()],
             tags: vec![],
             visibility: Visibility::File,
+            native: None,
         };
         assert_eq!(c.to_string(), "类 矩形 变量 整数 宽 嵌入 人 结束");
     }
