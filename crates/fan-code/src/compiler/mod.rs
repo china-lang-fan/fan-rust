@@ -16,7 +16,7 @@ use fan_ast::Program;
 
 use crate::chunk::{
     Arity, ChunkBuilder, ClassChunk, FunctionChunk, InterfaceChunk, InterfaceMethodChunk,
-    MethodChunk, ModuleChunk, NamedTypeChunk, TagChunk, UpvalueDesc,
+    MethodChunk, MixfixChunk, ModuleChunk, NamedTypeChunk, TagChunk, UpvalueDesc,
 };
 use crate::opcode::Opcode;
 use crate::ConstValue;
@@ -48,6 +48,7 @@ pub fn compile_program(program: &Program) -> CompileResult<ModuleChunk> {
     let exports = Rc::new(RefCell::new(Vec::new()));
     let imports = Rc::new(RefCell::new(Vec::new()));
     let native_aliases = Rc::new(RefCell::new(HashMap::new()));
+    let mixfix_calls = Rc::new(RefCell::new(Vec::new()));
     let mut compiler = Compiler::new(
         functions,
         classes,
@@ -59,6 +60,7 @@ pub fn compile_program(program: &Program) -> CompileResult<ModuleChunk> {
         exports,
         imports,
         native_aliases,
+        mixfix_calls,
     );
     // 函数提升：预扫描顶层函数声明，先在根作用域占槽，使前置引用（后定义的函数
     // 在更早的函数体内被调用）能解析到同一局部槽，与 tree 求值器的模块作用域对齐。
@@ -95,6 +97,9 @@ pub fn compile_program(program: &Program) -> CompileResult<ModuleChunk> {
     let imports = Rc::try_unwrap(compiler.imports)
         .expect("导入表无其他引用")
         .into_inner();
+    let mixfix_calls = Rc::try_unwrap(compiler.mixfix_calls)
+        .expect("分段调用表无其他引用")
+        .into_inner();
     Ok(ModuleChunk {
         entry,
         functions,
@@ -107,6 +112,7 @@ pub fn compile_program(program: &Program) -> CompileResult<ModuleChunk> {
         exports,
         imports,
         top_slots: compiler.scope.root_slots(),
+        mixfix_calls,
     })
 }
 
@@ -132,6 +138,8 @@ struct Compiler<'p> {
     /// `定义 原生` 建立的「凡语函数名 → 原生 spec 名」别名，模块内共享。
     /// 调用命中别名时发 CallNative 直接走 Runtime 原生表，不生成字节码函数体。
     native_aliases: Rc<RefCell<HashMap<String, String>>>,
+    /// 模块内共享的分段函数调用段结构表，MixfixCall 以索引引用。
+    mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
     scope: ScopeTracker,
     /// 当前函数登记的 upvalue 描述，顺序即运行期 upvalue 槽位顺序。
     upvalues: Vec<UpvalueDesc>,
@@ -170,6 +178,7 @@ impl<'p> Compiler<'p> {
         exports: Rc<RefCell<Vec<String>>>,
         imports: Rc<RefCell<Vec<String>>>,
         native_aliases: Rc<RefCell<HashMap<String, String>>>,
+        mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
     ) -> Self {
         Compiler {
             builder: ChunkBuilder::new(),
@@ -183,6 +192,7 @@ impl<'p> Compiler<'p> {
             exports,
             imports,
             native_aliases,
+            mixfix_calls,
             scope: ScopeTracker::new(),
             upvalues: Vec::new(),
             parent: None,
@@ -206,6 +216,7 @@ impl<'p> Compiler<'p> {
             Rc::clone(&self.exports),
             Rc::clone(&self.imports),
             Rc::clone(&self.native_aliases),
+            Rc::clone(&self.mixfix_calls),
         );
         child.in_module = false;
         child.parent = Some(self as *const _ as *mut Compiler<'p>);
@@ -949,6 +960,44 @@ impl<'p> Compiler<'p> {
 
     fn compile_call(&mut self, call: &fan_ast::expr::CallExpr) -> CompileResult<()> {
         self.line(call.pos.line as u32);
+        // 分段（mixfix）函数调用：段结构在编译期确定，登记到模块表后发 MixfixCall，
+        // VM 运行时按实参动态类型重建签名做重载分派，与树遍历求值器对齐。
+        if let Some(info) = &call.mixfix {
+            if call
+                .args
+                .iter()
+                .any(|a| matches!(a, fan_ast::expr::Expr::Spread(_)))
+            {
+                return Err("分段函数调用不支持展开参数 ...".to_string());
+            }
+            let chunk_info = MixfixChunk {
+                root: info.root.clone(),
+                segments: info.segments.clone(),
+                connectors: info.connectors.clone(),
+                group_sizes: info.group_sizes.clone(),
+                signature: String::new(),
+            };
+            let info_index = {
+                let mut table = self.mixfix_calls.borrow_mut();
+                if let Some(existing) = table.iter().position(|m| {
+                    m.segments == chunk_info.segments
+                        && m.connectors == chunk_info.connectors
+                        && m.group_sizes == chunk_info.group_sizes
+                }) {
+                    existing as u16
+                } else {
+                    let idx = table.len() as u16;
+                    table.push(chunk_info);
+                    idx
+                }
+            };
+            for arg in &call.args {
+                self.compile_expr(arg)?;
+            }
+            self.builder
+                .emit(Opcode::MixfixCall(info_index, call.args.len() as u8));
+            return Ok(());
+        }
         // 异常控制流关键字：恢复() 取当前待恢复错误；崩溃了(描述) 抛规范错误对象。
         // 仅在名字未被局部/upvalue 绑定时生效（用户自定义同名函数优先），与 tree 对齐。
         if let fan_ast::expr::Expr::Ident(id) = &*call.callee {
@@ -1305,6 +1354,7 @@ impl<'p> Compiler<'p> {
             return_types: return_type_names(&f.return_types),
             body: child.builder.build(),
             upvalues: child.upvalues,
+            mixfix: None,
         };
         let function_index = self.functions.borrow().len() as u16;
         self.functions.borrow_mut().push(chunk);
@@ -1398,6 +1448,7 @@ impl<'p> Compiler<'p> {
             return_types: Vec::new(),
             body: child.builder.build(),
             upvalues: child.upvalues,
+            mixfix: None,
         };
         let index = self.functions.borrow().len() as u16;
         self.functions.borrow_mut().push(chunk);
@@ -1520,6 +1571,17 @@ impl<'p> Compiler<'p> {
             return_types: return_type_names(&f.return_types),
             body: child.builder.build(),
             upvalues: child.upvalues,
+            mixfix: if f.is_segmented() {
+                Some(MixfixChunk {
+                    root: f.name_segments[0].clone(),
+                    segments: f.name_segments.clone(),
+                    connectors: f.connectors.clone(),
+                    group_sizes: f.group_sizes.clone(),
+                    signature: f.signature.clone(),
+                })
+            } else {
+                None
+            },
         };
         let index = self.functions.borrow().len() as u16;
         self.functions.borrow_mut().push(chunk);

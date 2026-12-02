@@ -9,7 +9,7 @@ use crate::opcode::Opcode;
 /// 魔数：凡语言编译产物（`.fanc` / `.凡码`）的文件头标识。
 pub const MAGIC: [u8; 4] = *b"FANC";
 /// 字节码格式版本。破坏性变更时 +1，旧产物将被拒绝并回退源码重编译。
-pub const BYTECODE_VERSION: u16 = 8;
+pub const BYTECODE_VERSION: u16 = 9;
 /// 项目清单文件名，用于上溯定位项目根（与 fan-mod 的约定保持一致）。
 pub const MANIFEST_MARKER: &str = "fan.toml";
 
@@ -72,6 +72,25 @@ pub struct FunctionChunk {
     pub return_types: Vec<String>,
     pub body: Chunk,
     pub upvalues: Vec<UpvalueDesc>,
+    /// 分段（mixfix）函数的段结构；普通函数为 `None`。
+    /// 携带确定的根段名、各段名、连接词与分组大小，供 VM 按运行时实参类型
+    /// 重建签名做重载分派，与树遍历求值器的 `MixfixCallInfo` 对齐。
+    pub mixfix: Option<MixfixChunk>,
+}
+
+/// 分段函数编译后的段结构（与 fan-ast 的 `MixfixCallInfo` 同构，可序列化）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MixfixChunk {
+    /// 根段名。
+    pub root: String,
+    /// 各段名，`segments[0]` 即根段名。
+    pub segments: Vec<String>,
+    /// 各段连接词，`connectors[0]` 恒为空串。
+    pub connectors: Vec<String>,
+    /// 各段参数个数，长度与 `segments` 一致。
+    pub group_sizes: Vec<usize>,
+    /// 声明期类型签名（与 parser 的 build_mixfix_signature 同构），用于注册去重。
+    pub signature: String,
 }
 
 /// 一个源文件（模块）编译后的完整产物。
@@ -102,6 +121,9 @@ pub struct ModuleChunk {
     pub imports: Vec<String>,
     /// 模块入口顶层「名字 → 入口局部槽位」映射，供装配层执行入口后回收导出值。
     pub top_slots: Vec<(String, u16)>,
+    /// 模块内全部分段函数调用的确定段结构，`MixfixCall` 以索引引用。
+    /// 段名/连接词/分组大小在编译期固定，运行时仅按实参动态类型重建签名。
+    pub mixfix_calls: Vec<MixfixChunk>,
 }
 
 /// 模型（类）编译后的静态元数据。

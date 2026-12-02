@@ -60,6 +60,7 @@ mod tests {
                     from_local: true,
                     index: 0,
                 }],
+                mixfix: None,
             }],
             exports: vec!["加倍".to_string()],
             imports: vec!["依赖/问候包/库/问候".to_string()],
@@ -70,6 +71,7 @@ mod tests {
             tags: Vec::new(),
             native_exports: Vec::new(),
             top_slots: vec![("加倍".to_string(), 0)],
+            mixfix_calls: Vec::new(),
         }
     }
 
@@ -128,5 +130,36 @@ mod tests {
         let cls = &restored.classes[0];
         assert_eq!(cls.native_name.as_deref(), Some("codec.user"));
         assert_eq!(cls.field_aliases, vec![Some("name".to_string()), None]);
+    }
+
+    #[test]
+    fn 分段函数与调用元数据序列化往返() {
+        let mut module = sample_module();
+        module.functions[0].mixfix = Some(chunk::MixfixChunk {
+            root: "在".to_string(),
+            segments: vec!["在".to_string(), "上加秒".to_string()],
+            connectors: vec![String::new(), String::new()],
+            group_sizes: vec![1, 1],
+            signature: "在(整数)上加秒(整数)".to_string(),
+        });
+        module.mixfix_calls.push(chunk::MixfixChunk {
+            root: "在".to_string(),
+            segments: vec!["在".to_string(), "上加秒".to_string()],
+            connectors: vec![String::new(), String::new()],
+            group_sizes: vec![1, 1],
+            signature: String::new(),
+        });
+        let bytes = encode_module(&module);
+        let restored = decode_module(&bytes).expect("解码应成功");
+        assert_eq!(module, restored);
+        assert_eq!(
+            restored.functions[0]
+                .mixfix
+                .as_ref()
+                .map(|m| m.signature.as_str()),
+            Some("在(整数)上加秒(整数)")
+        );
+        assert_eq!(restored.mixfix_calls.len(), 1);
+        assert_eq!(restored.mixfix_calls[0].root, "在");
     }
 }

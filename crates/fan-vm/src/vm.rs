@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use fan_code::chunk::{Chunk, ModuleChunk};
+use fan_code::chunk::{Chunk, MixfixChunk, ModuleChunk};
 use fan_code::opcode::Opcode;
 use fan_object::{Builtin, Object, Runtime, TagContextValue};
 
@@ -33,6 +33,10 @@ const THROW_SENTINEL: &str = "__vm_throw__";
 
 /// 跨 VM 共享的模块表：模块 ID → 模块块（持有所有权）。
 pub type SharedModules = Rc<RefCell<HashMap<ModuleId, Rc<ModuleChunk>>>>;
+
+/// 跨 VM 共享的分段函数分派表：(根段名, 运行时签名) → (所属模块, 函数表索引)。
+/// 主/子 VM 共享同一张表，使跨模块的分段函数调用也能正确做重载分派。
+pub type SharedMixfixRegistry = Rc<RefCell<HashMap<(String, String), (ModuleId, u16)>>>;
 
 /// 已导入模块成员在当前 VM 的裸名回退绑定。
 ///
@@ -78,6 +82,10 @@ pub struct Vm<'m> {
     /// 自定义命名类型扩展方法表：(命名类型名, 方法名) → (所属模块, 函数表索引)。
     /// 命名类型方法在成员访问时优先于底层基本类型的同名方法（对齐 tree 查找顺序）。
     named_method_registry: HashMap<(String, String), (ModuleId, u16)>,
+    /// 分段（mixfix）函数分派表：(根段名, 运行时签名) → (所属模块, 函数表索引)。
+    /// 链接模块时按各分段函数的声明签名登记，MixfixCall 按实参类型重建签名查表。
+    /// 主/子 VM 共享同一张表，支持跨模块分段调用。
+    mixfix_registry: SharedMixfixRegistry,
     /// 已导入模块公开成员的裸名回退表：裸成员名 → 条目（唯一值或多模块歧义）。
     /// 局部/upvalue/全局均未命中时才查这里；按 VM 实例隔离，不跨模块泄漏。
     imported: HashMap<String, ImportedEntry>,
@@ -92,12 +100,42 @@ pub struct Vm<'m> {
 
 impl<'m> Vm<'m> {
     pub fn new(module: &'m ModuleChunk, runtime: Rc<RefCell<Runtime>>) -> Self {
+        Self::for_module(MAIN_MODULE, module, runtime)
+    }
+
+    /// 以指定模块 ID 构造并立即链接的 VM（`MAIN_MODULE` 之外的 id 供模块加载器使用）。
+    pub fn for_module(
+        module_id: ModuleId,
+        module: &'m ModuleChunk,
+        runtime: Rc<RefCell<Runtime>>,
+    ) -> Self {
+        let mut vm = Self::new_unlinked(module_id, module, runtime);
+        let module = Rc::clone(
+            vm.modules
+                .borrow()
+                .get(&module_id)
+                .expect("模块已在构造期登记"),
+        );
+        vm.link_module(module_id, &module);
+        vm
+    }
+
+    /// 构造 VM 但不做任何模块链接（命名类型/扩展方法/分段函数/接口均未登记）。
+    ///
+    /// 供装配层在注入共享注册表（`with_shared_*`）之后再调用
+    /// [`Vm::link_module`]，确保登记落在最终使用的共享表上，而不是构造期的
+    /// 临时表（后者在替换后会被丢弃，造成跨模块分派表缺失）。
+    pub fn new_unlinked(
+        module_id: ModuleId,
+        module: &'m ModuleChunk,
+        runtime: Rc<RefCell<Runtime>>,
+    ) -> Self {
         let mut table = HashMap::new();
         let main = Rc::new(module.clone());
-        table.insert(MAIN_MODULE, Rc::clone(&main));
-        let mut vm = Vm {
+        table.insert(module_id, Rc::clone(&main));
+        Vm {
             modules: Rc::new(RefCell::new(table)),
-            current_module: MAIN_MODULE,
+            current_module: module_id,
             runtime,
             frames: Vec::new(),
             stack: Vec::new(),
@@ -109,16 +147,36 @@ impl<'m> Vm<'m> {
             method_registry: HashMap::new(),
             primitive_method_registry: HashMap::new(),
             named_method_registry: HashMap::new(),
+            mixfix_registry: Rc::new(RefCell::new(HashMap::new())),
             imported: HashMap::new(),
             loader: None,
             pending_throw: None,
             _marker: std::marker::PhantomData,
-        };
-        // 先登记命名类型，扩展方法登记需据此区分命名类型方法与基本类型方法。
-        vm.register_named_types(&main);
-        vm.register_primitive_methods(MAIN_MODULE, &main);
-        vm.register_interfaces(&main);
-        vm
+        }
+    }
+
+    /// 把主模块（id=0）登记到当前持有的各共享表。仅在 `new_unlinked` +
+    /// `with_shared_*` 装配路径下需要；普通 [`Vm::new`] 已自动完成链接。
+    pub fn link_main_module(&mut self) {
+        let main = Rc::clone(
+            self.modules
+                .borrow()
+                .get(&MAIN_MODULE)
+                .expect("主模块已在构造期登记"),
+        );
+        self.link_module(MAIN_MODULE, &main);
+    }
+
+    /// 把一个模块的命名类型、扩展方法、分段函数、接口登记到本 VM 的共享表。
+    ///
+    /// 命名类型/接口写入 Runtime（主/子 VM 共享同一 Runtime）；扩展方法与分段函数
+    /// 写入本 VM 持有的共享注册表。装配层在 `new_unlinked` + `with_shared_*` 之后
+    /// 调用，确保登记落在最终使用的共享表上。
+    pub fn link_module(&mut self, id: ModuleId, module: &ModuleChunk) {
+        self.register_named_types(module);
+        self.register_primitive_methods(id, module);
+        self.register_mixfix_functions(id, module);
+        self.register_interfaces(module);
     }
 
     /// 登记模块内声明的自定义命名类型到 Runtime，供 `是`/`转为` 与类型名构造使用。
@@ -248,13 +306,24 @@ impl<'m> Vm<'m> {
         }
     }
 
+    /// 登记模块内的分段函数到 mixfix 分派表，键为 (根段名, 声明期类型签名)。
+    ///
+    /// 同一模块内重复签名已在 parser 阶段报错，这里后登记的同名条目仅作为跨模块
+    /// 场景的确定性兜底；运行时按实参重建的签名与声明签名同构，可直接精确查表。
+    fn register_mixfix_functions(&mut self, id: ModuleId, module: &ModuleChunk) {
+        for (index, func) in module.functions.iter().enumerate() {
+            if let Some(mixfix) = &func.mixfix {
+                self.mixfix_registry.borrow_mut().insert(
+                    (mixfix.root.clone(), mixfix.signature.clone()),
+                    (id, index as u16),
+                );
+            }
+        }
+    }
+
     /// 注册一个已链接的外部模块块。供模块加载器在执行前/执行中装配。
     pub fn register_module(&mut self, id: ModuleId, module: Rc<ModuleChunk>) {
-        // 先登记命名类型：扩展方法登记需据此区分命名类型方法与基本类型方法。
-        self.register_named_types(&module);
-        // 基本类型扩展方法不依赖 BindClass（其模块可能无任何模型），链接时即登记。
-        self.register_primitive_methods(id, &module);
-        self.register_interfaces(&module);
+        self.link_module(id, &module);
         self.modules.borrow_mut().insert(id, module);
     }
 
@@ -283,6 +352,20 @@ impl<'m> Vm<'m> {
     /// 注入外部共享注册表，使子 VM 与主 VM 共享闭包身份表（跨模块调用）。
     pub fn with_shared_registry(mut self, registry: SharedRegistry) -> Self {
         self.functions = registry;
+        self
+    }
+
+    /// 暴露共享的分段函数分派表，供加载子模块的子 VM 复用同一张表。
+    pub fn shared_mixfix_registry(&self) -> SharedMixfixRegistry {
+        Rc::clone(&self.mixfix_registry)
+    }
+
+    /// 注入外部共享的分段函数分派表，使子 VM 与主 VM 共享（跨模块分段调用）。
+    ///
+    /// 仅在 `new_unlinked` 装配路径下使用：替换后由调用方执行
+    /// [`Vm::link_main_module`] 把主模块登记到新表。
+    pub fn with_shared_mixfix_registry(mut self, registry: SharedMixfixRegistry) -> Self {
+        self.mixfix_registry = registry;
         self
     }
 
@@ -530,6 +613,16 @@ impl<'m> Vm<'m> {
                 Opcode::Call(_) => {
                     let argc = self.read_u8(&chunk)? as usize;
                     self.call_value(argc)?;
+                }
+                Opcode::MixfixCall(_, _) => {
+                    let info_index = self.read_u16(&chunk)? as usize;
+                    let argc = self.read_u8(&chunk)? as usize;
+                    let module_id = self
+                        .frames
+                        .last()
+                        .map(|f| f.module_id)
+                        .unwrap_or(MAIN_MODULE);
+                    self.call_mixfix(module_id, info_index, argc)?;
                 }
                 Opcode::CallIfFunc => {
                     let callee = self
@@ -1178,6 +1271,74 @@ impl<'m> Vm<'m> {
             .map_err(|e| VmError::new(format!("内建 {} 调用失败：{e}", builtin.name)))?;
         self.push_call_result(values);
         Ok(())
+    }
+
+    /// 执行分段（mixfix）函数调用：按实参运行时类型重建签名，在 mixfix 分派表
+    /// 中精确查找目标字节码函数，与树遍历求值器的重载分派行为对齐。
+    fn call_mixfix(&mut self, module_id: ModuleId, info_index: usize, argc: usize) -> VmResult<()> {
+        let args = self.pop_args(argc)?;
+        let info = {
+            let modules = self.modules.borrow();
+            let module = modules
+                .get(&module_id)
+                .ok_or_else(|| VmError::new("MixfixCall 时找不到当前模块"))?;
+            module
+                .mixfix_calls
+                .get(info_index)
+                .cloned()
+                .ok_or_else(|| VmError::new("MixfixCall 引用了不存在的分段调用信息"))?
+        };
+        let signature = Self::build_mixfix_signature(&info, &args);
+        let target = self
+            .mixfix_registry
+            .borrow()
+            .get(&(info.root.clone(), signature.clone()))
+            .copied();
+        let Some((target_module, fn_index)) = target else {
+            return Err(VmError::new(format!("找不到匹配的分段函数：{signature}")));
+        };
+        // 顶层分段函数不捕获 upvalue，以空 upvalue 列表进入字节码帧。
+        self.invoke_bytecode_function(target_module, fn_index, Vec::new(), args)?;
+        Ok(())
+    }
+
+    /// 按调用实参的运行时类型重建分段函数签名，与 fan-eval 的
+    /// `build_runtime_mixfix_signature` 产出同构。
+    fn build_mixfix_signature(info: &MixfixChunk, args: &[Object]) -> String {
+        let mut out = String::new();
+        let mut index = 0usize;
+        for (seg_index, segment) in info.segments.iter().enumerate() {
+            out.push_str(&info.connectors[seg_index]);
+            out.push_str(segment);
+            out.push('(');
+            let group_size = info.group_sizes[seg_index];
+            for offset in 0..group_size {
+                if offset > 0 {
+                    out.push_str(", ");
+                }
+                if let Some(value) = args.get(index + offset) {
+                    out.push_str(&Self::mixfix_type_label(value));
+                }
+            }
+            out.push(')');
+            index += group_size;
+        }
+        out
+    }
+
+    /// 分段签名使用的运行时类型标签：命名类型取类名，基本类型取中文显示名，
+    /// 与树遍历求值器的 `mixfix_type_label` 对齐。
+    fn mixfix_type_label(value: &Object) -> String {
+        match value.unwrap_named() {
+            Object::Instance(inst) => inst.class.name.clone(),
+            other => {
+                let kind = fan_object::runtime_type_name(&other);
+                match fan_object::kind_display_name(kind) {
+                    "未知" => kind.to_string(),
+                    name => name.to_string(),
+                }
+            }
+        }
     }
 
     fn invoke_bytecode_function(

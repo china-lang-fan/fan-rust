@@ -182,21 +182,25 @@ fn run_vm(
 ) -> Result<(), String> {
     fan_eval::register_builtins(&mut rt.borrow_mut());
     let module = fan_code::compiler::compile_program(program)?;
-    // 先建主 VM 取得共享闭包注册表与模块表，再让加载器与最终主 VM 复用同一实例，
-    // 保证被导入模块在子 VM 中登记的字节码闭包/模块块能在主 VM 调用时被识别。
-    let seed = fan_vm::Vm::new(&module, Rc::clone(&rt));
-    let registry = seed.shared_registry();
-    let modules = seed.shared_modules();
+    // 用未链接的构造器建主 VM，先注入共享表，再把主模块登记到最终使用的表上，
+    // 保证主/子 VM 共享同一组分派表（闭包、模块块、分段函数）。
+    let vm = fan_vm::Vm::new_unlinked(fan_vm::MAIN_MODULE, &module, Rc::clone(&rt));
+    let registry = vm.shared_registry();
+    let modules = vm.shared_modules();
+    let mixfix = vm.shared_mixfix_registry();
     let loader = FsModuleLoader::new(
         script_dir,
         Rc::clone(&rt),
         Rc::clone(&registry),
         Rc::clone(&modules),
+        Rc::clone(&mixfix),
     );
-    let mut vm = fan_vm::Vm::new(&module, rt)
+    let mut vm = vm
         .with_shared_registry(registry)
         .with_shared_modules(modules)
+        .with_shared_mixfix_registry(mixfix)
         .with_loader(Box::new(loader));
+    vm.link_main_module();
     vm.run().map_err(|e| e.to_string())?;
     Ok(())
 }

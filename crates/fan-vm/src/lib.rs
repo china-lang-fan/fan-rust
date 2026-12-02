@@ -20,7 +20,7 @@ mod vm_function;
 pub use error::{VmError, VmResult};
 pub use loader::ModuleLoader;
 pub use upvalue::ModuleId;
-pub use vm::{SharedModules, Vm, MAIN_MODULE};
+pub use vm::{SharedMixfixRegistry, SharedModules, Vm, MAIN_MODULE};
 pub use vm_function::SharedRegistry;
 
 #[cfg(test)]
@@ -1090,6 +1090,66 @@ mod tests {
         assert_eq!(
             run_with_natives(src2).unwrap(),
             Object::array(vec![Object::Int(1), Object::Int(2), Object::Int(3)])
+        );
+    }
+
+    #[test]
+    fn 分段函数按参数类型重载() {
+        // 同一拼接全名、仅参数类型不同的两个重载，VM 必须按运行时类型分派。
+        let src = "函数 修改(字符串 值)的状态为(字符串 状态) -> 字符串\n\
+                      返回 \"字符串\"\n\
+                  结束\n\
+                  函数 修改(整数 值)的状态为(字符串 状态) -> 字符串\n\
+                      返回 \"整数\"\n\
+                  结束\n\
+                  修改(\"x\")的状态为(\"a\")";
+        assert_eq!(
+            run_source(src).unwrap(),
+            Object::Str("字符串".to_string().into())
+        );
+        let src2 = "函数 修改(字符串 值)的状态为(字符串 状态) -> 字符串\n\
+                       返回 \"字符串\"\n\
+                   结束\n\
+                   函数 修改(整数 值)的状态为(字符串 状态) -> 字符串\n\
+                       返回 \"整数\"\n\
+                   结束\n\
+                   修改(1)的状态为(\"a\")";
+        assert_eq!(
+            run_source(src2).unwrap(),
+            Object::Str("整数".to_string().into())
+        );
+    }
+
+    #[test]
+    fn 同根名分段重载按段名稳定分派() {
+        // 同根名、段结构一致、仅末段名不同的重载，VM 必须各走各的实现。
+        let src = "函数 在(整数 时间戳)上加秒(整数 秒数) -> 整数\n\
+                      返回 时间戳 加 秒数\n\
+                  结束\n\
+                  函数 在(整数 时间戳)上加分钟(整数 分钟数) -> 整数\n\
+                      返回 时间戳 加 分钟数 乘 60\n\
+                  结束\n\
+                  在(1000000)上加秒(5)";
+        assert_eq!(run_source(src).unwrap(), Object::Int(1_000_005));
+        let src2 = "函数 在(整数 时间戳)上加秒(整数 秒数) -> 整数\n\
+                       返回 时间戳 加 秒数\n\
+                   结束\n\
+                   函数 在(整数 时间戳)上加分钟(整数 分钟数) -> 整数\n\
+                       返回 时间戳 加 分钟数 乘 60\n\
+                   结束\n\
+                   在(1000000)上加分钟(1)";
+        assert_eq!(run_source(src2).unwrap(), Object::Int(1_000_060));
+    }
+
+    #[test]
+    fn 三段式空末段分段调用正确分派() {
+        let src = "函数 拆分文本(字符串 文本)按(字符串 分隔符)成数组() -> 字符串\n\
+                      返回 文本 加 分隔符\n\
+                  结束\n\
+                  拆分文本(\"a,b\")按(\",\")成数组()";
+        assert_eq!(
+            run_source(src).unwrap(),
+            Object::Str("a,b,".to_string().into())
         );
     }
 }

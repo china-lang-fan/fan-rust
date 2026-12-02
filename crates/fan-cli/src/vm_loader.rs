@@ -16,7 +16,10 @@ use std::rc::Rc;
 use fan_code::compiler::compile_program;
 use fan_object::{ModuleValue, Object, Runtime};
 use fan_parser::parse_program;
-use fan_vm::{ModuleId, ModuleLoader, SharedModules, SharedRegistry, Vm, VmError, VmResult};
+use fan_vm::{
+    ModuleId, ModuleLoader, SharedMixfixRegistry, SharedModules, SharedRegistry, Vm, VmError,
+    VmResult,
+};
 
 use fan_eval::default_modules_dirs;
 
@@ -27,6 +30,8 @@ struct Core {
     registry: SharedRegistry,
     /// 主/子 VM 共享的模块表，编译后的模块块以 Rc 登记其中。
     modules: SharedModules,
+    /// 主/子 VM 共享的分段函数分派表。
+    mixfix: SharedMixfixRegistry,
     path_to_id: HashMap<String, ModuleId>,
     loaded: HashMap<String, Object>,
     loading: Vec<String>,
@@ -44,12 +49,14 @@ impl FsModuleLoader {
         runtime: Rc<RefCell<Runtime>>,
         registry: SharedRegistry,
         modules: SharedModules,
+        mixfix: SharedMixfixRegistry,
     ) -> Self {
         let core = Core {
             search_dirs: default_modules_dirs(script_dir),
             runtime,
             registry,
             modules,
+            mixfix,
             path_to_id: HashMap::new(),
             loaded: HashMap::new(),
             loading: Vec::new(),
@@ -153,7 +160,7 @@ impl FsModuleLoader {
         };
 
         // 取出执行所需的快照，避免在子 VM 运行期间持有 core 借用。
-        let (chunk, runtime, registry, modules) = {
+        let (chunk, runtime, registry, modules, mixfix) = {
             let core = self.core.borrow();
             let chunk = Rc::clone(core.modules.borrow().get(&id).expect("模块已注册"));
             (
@@ -161,6 +168,7 @@ impl FsModuleLoader {
                 Rc::clone(&core.runtime),
                 Rc::clone(&core.registry),
                 Rc::clone(&core.modules),
+                Rc::clone(&core.mixfix),
             )
         };
         let exports = chunk.exports.clone();
@@ -171,10 +179,13 @@ impl FsModuleLoader {
         // 子 VM：共享运行时、闭包注册表、模块表，加载器用同核心代理支持嵌套导入。
         // 入口帧以真实模块 id 执行，避免误用主模块（id=0）的入口指令。
         let proxy = self.proxy();
-        let mut vm = Vm::new(&chunk, runtime.clone())
+        let mut vm = Vm::new_unlinked(id, &chunk, runtime.clone())
             .with_shared_registry(registry)
             .with_shared_modules(modules)
+            .with_shared_mixfix_registry(mixfix)
             .with_loader(Box::new(proxy));
+        // 共享表注入后再链接，确保该模块的分段函数登记到共享分派表。
+        vm.link_module(id, &chunk);
         let base = vm.slots_len();
         vm.run_module(id)?;
 

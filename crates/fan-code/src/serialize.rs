@@ -6,7 +6,8 @@
 
 use crate::chunk::{
     Arity, Chunk, ClassChunk, ConstValue, FunctionChunk, InterfaceChunk, InterfaceMethodChunk,
-    MethodChunk, ModuleChunk, NamedTypeChunk, TagChunk, UpvalueDesc, BYTECODE_VERSION, MAGIC,
+    MethodChunk, MixfixChunk, ModuleChunk, NamedTypeChunk, TagChunk, UpvalueDesc, BYTECODE_VERSION,
+    MAGIC,
 };
 
 /// 序列化错误。
@@ -260,6 +261,13 @@ impl FunctionChunk {
         for u in &self.upvalues {
             u.write(w);
         }
+        match &self.mixfix {
+            Some(m) => {
+                w.bool(true);
+                m.write(w);
+            }
+            None => w.bool(false),
+        }
     }
 
     fn read(r: &mut Reader) -> CodeResult<FunctionChunk> {
@@ -278,6 +286,11 @@ impl FunctionChunk {
         for _ in 0..up_len {
             upvalues.push(UpvalueDesc::read(r)?);
         }
+        let mixfix = if r.bool()? {
+            Some(MixfixChunk::read(r)?)
+        } else {
+            None
+        };
         Ok(FunctionChunk {
             name,
             arity,
@@ -286,6 +299,39 @@ impl FunctionChunk {
             return_types,
             body,
             upvalues,
+            mixfix,
+        })
+    }
+}
+
+impl MixfixChunk {
+    fn write(&self, w: &mut Writer) {
+        w.string(&self.root);
+        write_string_list(w, &self.segments);
+        write_string_list(w, &self.connectors);
+        w.u32(self.group_sizes.len() as u32);
+        for g in &self.group_sizes {
+            w.u32(*g as u32);
+        }
+        w.string(&self.signature);
+    }
+
+    fn read(r: &mut Reader) -> CodeResult<MixfixChunk> {
+        let root = r.string()?;
+        let segments = read_string_list(r)?;
+        let connectors = read_string_list(r)?;
+        let size_len = r.u32()? as usize;
+        let mut group_sizes = Vec::with_capacity(size_len);
+        for _ in 0..size_len {
+            group_sizes.push(r.u32()? as usize);
+        }
+        let signature = r.string()?;
+        Ok(MixfixChunk {
+            root,
+            segments,
+            connectors,
+            group_sizes,
+            signature,
         })
     }
 }
@@ -514,6 +560,10 @@ impl ModuleChunk {
             w.string(name);
             w.u16(*slot);
         }
+        w.u32(self.mixfix_calls.len() as u32);
+        for call in &self.mixfix_calls {
+            call.write(w);
+        }
     }
 
     fn read_body(r: &mut Reader) -> CodeResult<ModuleChunk> {
@@ -570,6 +620,11 @@ impl ModuleChunk {
             let slot = r.u16()?;
             top_slots.push((name, slot));
         }
+        let mixfix_len = r.u32()? as usize;
+        let mut mixfix_calls = Vec::with_capacity(mixfix_len);
+        for _ in 0..mixfix_len {
+            mixfix_calls.push(MixfixChunk::read(r)?);
+        }
         Ok(ModuleChunk {
             entry,
             functions,
@@ -582,6 +637,7 @@ impl ModuleChunk {
             exports,
             imports,
             top_slots,
+            mixfix_calls,
         })
     }
 }
