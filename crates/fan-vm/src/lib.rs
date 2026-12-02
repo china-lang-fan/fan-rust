@@ -1152,4 +1152,35 @@ mod tests {
             Object::Str("a,b,".to_string().into())
         );
     }
+
+    #[test]
+    fn 字符串与字符相加按拼接处理() {
+        // 回归：VM 的 add 原本只支持 字符串+字符串，遇到 char 原生产出的字符类型
+        // 会报「无法对 字符串 与 字符 执行加法」，与 tree/Go 分歧。
+        let src = "定义 原生(\"char\") 函数 取字符(整数 编码) -> 字符\n\
+                       返回 空\n\
+                   结束\n\
+                   变量 文本 = \"\"\n\
+                   文本 = 文本 加 取字符(65)\n\
+                   文本 = 取字符(66) 加 文本\n\
+                   文本";
+        assert_eq!(
+            run_with_natives(src).unwrap(),
+            Object::Str("BA".to_string().into())
+        );
+    }
+
+    #[test]
+    fn 分段函数可引用同模块兄弟顶层名() {
+        // 回归：分段函数体引用同模块兄弟函数时，编译器把兄弟名描述为指向模块
+        // 入口帧的 upvalue；MixfixCall 原先传空 upvalue，导致 LoadUpvalue 越界。
+        let src = "函数 助手(整数 基数) -> 整数\n\
+                       返回 基数 乘 10\n\
+                   结束\n\
+                   函数 在(整数 基数)上加(整数 增量) -> 整数\n\
+                       返回 助手(基数) 加 增量\n\
+                   结束\n\
+                   在(5)上加(3)";
+        assert_eq!(run_source(src).unwrap(), Object::Int(53));
+    }
 }

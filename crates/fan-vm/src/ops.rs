@@ -130,6 +130,11 @@ fn add(left: Object, right: Object) -> VmResult<Object> {
     if let (Some(a), Some(b)) = (float(&left), float(&right)) {
         return Ok(Object::Float(a + b));
     }
+    // 字符参与运算：与 tree 的 operators::add 对齐。先于整数/浮点分支处理，
+    // 但整数+整数已在上面命中，故这里只需覆盖字符串拼接与字符偏移。
+    if let Some(result) = char_add(&left, &right)? {
+        return Ok(result);
+    }
     match (&left, &right) {
         (Object::Str(a), Object::Str(b)) => Ok(Object::string(format!("{a}{b}"))),
         (Object::Array(a), Object::Array(b)) => {
@@ -142,6 +147,52 @@ fn add(left: Object, right: Object) -> VmResult<Object> {
             left.kind(),
             right.kind()
         ))),
+    }
+}
+
+/// 字符相关加法：字符串↔字符拼接、字符+整数偏移。返回 `Ok(None)` 表示不属于字符规则。
+fn char_add(left: &Object, right: &Object) -> VmResult<Option<Object>> {
+    let l = unwrap_named(left);
+    let r = unwrap_named(right);
+    match (l, r) {
+        (Object::Str(a), Object::Char(b)) => Ok(Some(Object::string(format!("{a}{b}")))),
+        (Object::Char(a), Object::Str(b)) => Ok(Some(Object::string(format!("{a}{b}")))),
+        (Object::Char(c), other) => {
+            if let Some(delta) = integer(other) {
+                return shift_char(*c, delta)
+                    .map(|ch| Some(Object::Char(ch)))
+                    .ok_or_else(|| VmError::new("字符偏移超出 Unicode 范围"));
+            }
+            Ok(None)
+        }
+        (other, Object::Char(c)) => {
+            if let Some(delta) = integer(other) {
+                return shift_char(*c, delta)
+                    .map(|ch| Some(Object::Char(ch)))
+                    .ok_or_else(|| VmError::new("字符偏移超出 Unicode 范围"));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// 字符按整数偏移，代理区与超界返回 None（与 tree 的 shift_char 一致）。
+fn shift_char(c: char, delta: i64) -> Option<char> {
+    let code = c as i64 + delta;
+    if !(0..=0x10FFFF).contains(&code) {
+        return None;
+    }
+    if (0xD800..=0xDFFF).contains(&code) {
+        return None;
+    }
+    char::from_u32(code as u32)
+}
+
+fn unwrap_named(value: &Object) -> &Object {
+    match value {
+        Object::Named(n) => unwrap_named(&n.value),
+        other => other,
     }
 }
 

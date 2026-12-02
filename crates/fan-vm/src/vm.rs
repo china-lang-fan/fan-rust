@@ -20,12 +20,26 @@ use crate::error::{VmError, VmResult};
 pub const MAX_FRAME_DEPTH: usize = 40;
 use crate::frame::Frame;
 use crate::loader::ModuleLoader;
-use crate::upvalue::{ModuleId, Upvalue};
+use crate::upvalue::{Closure, ModuleId, Upvalue};
 use crate::value::const_to_object;
 use crate::vm_function::{SharedRegistry, VmFunctionRegistry};
 
 /// 主模块在模块表中的固定标识。
 pub const MAIN_MODULE: ModuleId = 0;
+
+/// 分段函数分派目标。
+///
+/// `module_id` + `fn_index` 是链接期即可确定的静态定位（保留它使尚未执行到
+/// MakeClosure 的同模块前置引用也能解析）；`closure` 在模块入口执行到该分段
+/// 函数的 MakeClosure 时补登，携带已从模块入口帧捕获的持久 upvalue 句柄。
+/// 跨模块调用时被导入模块的入口帧已弹出，只有带上 closure 才能正确解析函数体
+/// 里对兄弟顶层名的引用，故调用期优先使用 closure，缺失时回退静态定位。
+#[derive(Clone)]
+pub struct MixfixTarget {
+    pub module_id: ModuleId,
+    pub fn_index: u16,
+    pub closure: Option<Rc<Closure>>,
+}
 
 /// 栈展开哨兵消息：`崩溃了` 触发的控制流用它与真实 VM 错误区分，
 /// 沿调用帧上溯时每帧先执行自己的 `稍后` 队列。
@@ -34,9 +48,9 @@ const THROW_SENTINEL: &str = "__vm_throw__";
 /// 跨 VM 共享的模块表：模块 ID → 模块块（持有所有权）。
 pub type SharedModules = Rc<RefCell<HashMap<ModuleId, Rc<ModuleChunk>>>>;
 
-/// 跨 VM 共享的分段函数分派表：(根段名, 运行时签名) → (所属模块, 函数表索引)。
+/// 跨 VM 共享的分段函数分派表：(根段名, 运行时签名) → 分派目标。
 /// 主/子 VM 共享同一张表，使跨模块的分段函数调用也能正确做重载分派。
-pub type SharedMixfixRegistry = Rc<RefCell<HashMap<(String, String), (ModuleId, u16)>>>;
+pub type SharedMixfixRegistry = Rc<RefCell<HashMap<(String, String), MixfixTarget>>>;
 
 /// 已导入模块成员在当前 VM 的裸名回退绑定。
 ///
@@ -315,7 +329,11 @@ impl<'m> Vm<'m> {
             if let Some(mixfix) = &func.mixfix {
                 self.mixfix_registry.borrow_mut().insert(
                     (mixfix.root.clone(), mixfix.signature.clone()),
-                    (id, index as u16),
+                    MixfixTarget {
+                        module_id: id,
+                        fn_index: index as u16,
+                        closure: None,
+                    },
                 );
             }
         }
@@ -576,6 +594,23 @@ impl<'m> Vm<'m> {
                             self.capture_upvalue(desc.index)?
                         };
                         upvalues.push(upvalue);
+                    }
+                    // 分段函数：把携带持久 upvalue 的闭包补登到共享分派表，使跨模块
+                    // 调用（被导入模块入口帧已弹出）也能解析函数体引用的兄弟顶层名。
+                    if let Some(mixfix) = &func.mixfix {
+                        let target = MixfixTarget {
+                            module_id,
+                            fn_index: index,
+                            closure: Some(Rc::new(Closure {
+                                module_id,
+                                function_index: index,
+                                upvalues: upvalues.clone(),
+                                receiver: None,
+                            })),
+                        };
+                        self.mixfix_registry
+                            .borrow_mut()
+                            .insert((mixfix.root.clone(), mixfix.signature.clone()), target);
                     }
                     let value = self
                         .functions
@@ -1293,12 +1328,20 @@ impl<'m> Vm<'m> {
             .mixfix_registry
             .borrow()
             .get(&(info.root.clone(), signature.clone()))
-            .copied();
-        let Some((target_module, fn_index)) = target else {
+            .cloned();
+        let Some(target) = target else {
             return Err(VmError::new(format!("找不到匹配的分段函数：{signature}")));
         };
-        // 顶层分段函数不捕获 upvalue，以空 upvalue 列表进入字节码帧。
-        self.invoke_bytecode_function(target_module, fn_index, Vec::new(), args)?;
+        let target_module = target.module_id;
+        let fn_index = target.fn_index;
+        // 优先用 MakeClosure 时捕获并随共享表持久化的 upvalue（跨模块调用时被导入
+        // 模块的入口帧已弹出，只有这条路径可解析兄弟顶层名）；同模块前置引用等尚未
+        // 产生闭包的场景，回退到按当前栈上模块入口帧解析。
+        let upvalues = match target.closure {
+            Some(closure) => closure.upvalues.clone(),
+            None => self.build_method_upvalues(target_module, fn_index)?,
+        };
+        self.invoke_bytecode_function(target_module, fn_index, upvalues, args)?;
         Ok(())
     }
 
