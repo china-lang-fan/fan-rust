@@ -169,7 +169,7 @@ pub fn default_modules_dirs(base: &str) -> Vec<String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut candidates: Vec<String> = vec![base.to_string()];
     // 第三方依赖优先：从脚本目录逐级上溯定位项目根的 `依赖/` 目录，把其中每个
-    // 包根加入搜索路径，使 `导入 "依赖/<包>/库/xxx"` 与包内根相对导入可被解析。
+    // 包根加入搜索路径，使 `导入 "依赖/<包>/主题/xxx"` 与包内根相对导入可被解析。
     candidates.extend(dependency_dirs(base));
     if let Ok(env) = std::env::var("FAN_SDK") {
         candidates.push(env);
@@ -232,7 +232,8 @@ fn ancestors_with_sdk(start: &str) -> Vec<String> {
 ///
 /// 从脚本目录逐级上溯，找到项目根下的 `依赖/` 目录（由 `fan 模块` 物化），
 /// 把其中每个包根作为模块搜索目录返回。包根本身即模块搜索根，因此包内
-/// `库/...` 布局可用与标准库一致的根相对路径导入。Go 端有对称实现。
+/// 主题目录布局（如 `基础/...`、`集合/...`）可用与标准库一致的根相对路径导入。
+/// Go 端有对称实现。
 fn dependency_dirs(start: &str) -> Vec<String> {
     const DEPS_DIR: &str = "依赖";
     let mut current = match std::path::absolute(PathBuf::from(start)) {

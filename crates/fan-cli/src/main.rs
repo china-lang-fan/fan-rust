@@ -1065,19 +1065,19 @@ mod tests {
 
     #[test]
     fn 检查工程根相对导入能解析() {
-        // 工程根下 库/子目录里的模块用「库/xxx」根相对导入，应以工程根为搜索基目录，
+        // 工程根下主题子目录里的模块用「主题/xxx」根相对导入，应以工程根为搜索基目录，
         // 不应误报找不到模块。
         let dir = temp_dir("check-imports-root");
-        std::fs::create_dir_all(dir.join("库")).unwrap();
+        std::fs::create_dir_all(dir.join("基础")).unwrap();
         write(
             &dir,
-            "库/系统.凡",
+            "基础/系统.凡",
             "函数 版本号() -> 字符串\n    返回 \"1\"\n结束\n",
         );
         write(
             &dir,
-            "库/应用.凡",
-            "导入 \"库/系统\" 作为 系统\n变量 v = 系统.版本号()\n",
+            "基础/应用.凡",
+            "导入 \"基础/系统\" 作为 系统\n变量 v = 系统.版本号()\n",
         );
         assert!(run(args(&["检查", &dir.to_string_lossy()])).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1174,15 +1174,22 @@ mod tests {
             eprintln!("跳过 SDK 对拍：未设置 FAN_SDK 或目录不存在");
             return;
         };
-        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                n.ends_with("_测试.凡") || n.ends_with("_test.凡")
-            })
-            .collect();
+        // 测试按主题目录嵌套（测试/<主题>/*_测试.凡、测试/语言特性/...），需递归收集。
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut stack = vec![dir.clone()];
+        while let Some(cur) = stack.pop() {
+            for entry in std::fs::read_dir(&cur).unwrap().filter_map(Result::ok) {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let n = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if n.ends_with("_测试.凡") || n.ends_with("_test.凡") {
+                    files.push(path);
+                }
+            }
+        }
         files.sort();
         assert!(!files.is_empty(), "SDK 测试目录应至少含一个测试文件");
 

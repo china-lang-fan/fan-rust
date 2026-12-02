@@ -211,9 +211,9 @@ mod tests {
     /// 在 `base` 下创建一个带清单的本地 git 仓库，返回仓库路径。
     fn make_repo(base: &Path, dir_name: &str, manifest_toml: &str) -> PathBuf {
         let repo = base.join(dir_name);
-        std::fs::create_dir_all(repo.join("库")).unwrap();
+        std::fs::create_dir_all(repo.join("基础")).unwrap();
         std::fs::write(repo.join("fan.toml"), manifest_toml).unwrap();
-        std::fs::write(repo.join("库/占位.凡"), "结束\n").unwrap();
+        std::fs::write(repo.join("基础/占位.凡"), "结束\n").unwrap();
         run_git(&repo, &["init"]);
         run_git(&repo, &["config", "user.email", "t@fan"]);
         run_git(&repo, &["config", "user.name", "测试"]);
@@ -309,8 +309,8 @@ mod tests {
         let base = unique_temp("cycle");
         let repo_a = base.join("A");
         let repo_b = base.join("B");
-        std::fs::create_dir_all(repo_a.join("库")).unwrap();
-        std::fs::create_dir_all(repo_b.join("库")).unwrap();
+        std::fs::create_dir_all(repo_a.join("基础")).unwrap();
+        std::fs::create_dir_all(repo_b.join("基础")).unwrap();
         std::fs::write(repo_a.join("fan.toml"), manifest_with_dep("B", &repo_b)).unwrap();
         std::fs::write(repo_b.join("fan.toml"), manifest_with_dep("A", &repo_a)).unwrap();
         for repo in [&repo_a, &repo_b] {

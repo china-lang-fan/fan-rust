@@ -337,8 +337,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 
 /// 扫描项目源码中的根相对导入，提取引用到的第三方依赖名。
 ///
-/// 约定：第三方包以 `依赖/<名称>/...` 的根相对路径导入；标准库 `库/...` 与
-/// 相对导入（`./`、`../`）不计入。这里用轻量文本规则，避免引入 AST 依赖。
+/// 约定：第三方包以 `依赖/<名称>/...` 的根相对路径导入；标准库（主题目录如
+/// `基础/...`、`集合/...`，无 `库/` 前缀）与相对导入（`./`、`../`）不计入。
+/// 这里用轻量文本规则，避免引入 AST 依赖。
 fn scan_dependency_imports(root: &Path, _manifest: &Manifest) -> Result<Vec<String>, String> {
     let mut found = std::collections::BTreeSet::new();
     let mut stack = vec![root.to_path_buf()];
@@ -413,10 +414,10 @@ mod tests {
     #[test]
     fn 依赖名从导入路径提取() {
         assert_eq!(
-            dependency_name("依赖/工具包/库/字符串").as_deref(),
+            dependency_name("依赖/工具包/集合/数组").as_deref(),
             Some("工具包")
         );
-        assert_eq!(dependency_name("库/系统"), None);
+        assert_eq!(dependency_name("基础/系统"), None);
         assert_eq!(dependency_name("./本地"), None);
     }
 
