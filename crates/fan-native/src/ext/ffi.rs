@@ -9,8 +9,9 @@
 //! - 句柄不透明：不提供指针算术，不与整数互转，凡语言只能经本模块内建操作。
 //! - 不自动释放：句柄离开作用域不回收原生内存，调用方必须显式 `ffi.free`/关闭，
 //!   避免与 C 库的所有权约定冲突造成 double-free。
-//! - 最小可用：仅支持标量（整数/小数/字节）、C 字符串、裸内存与不透明句柄；
-//!   结构体布局与回调函数指针留待二期。
+//! - 最小可用：支持标量（整数/小数/字节）、C 字符串、裸内存、不透明句柄，以及
+//!   按 C ABI 布局在原生内存上构造/读写的结构体（仅以指针参与调用）；回调函数指针
+//!   仍留待后续。
 //!
 //! 内建以 `ffi.` 为模块前缀注册全名（如 `ffi.open`），经
 //! `定义 原生("ffi.open")` 绑定，运行时由 `bind_native` 按完整名查表。
@@ -68,6 +69,109 @@ impl CType {
             CType::Void => 0,
         }
     }
+
+    /// 该标量类型的自然对齐（字节）。
+    fn align(self) -> usize {
+        match self {
+            CType::Int => std::mem::align_of::<i64>(),
+            CType::Float => std::mem::align_of::<f64>(),
+            CType::Byte => std::mem::align_of::<u8>(),
+            CType::Ptr => std::mem::align_of::<*mut c_void>(),
+            CType::Void => 1,
+        }
+    }
+}
+
+// ===========================================================================
+// 结构体布局：按 C ABI 计算字段偏移、整体对齐与总大小
+// ===========================================================================
+
+/// 字段的类型描述：受支持的标量，或嵌套结构体（指向另一布局的指针）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldType {
+    /// 标量字段（int/double/byte/ptr）。
+    Scalar(CType),
+    /// 嵌套结构体字段，值是指向该布局句柄 id 的指针。
+    Nested(u64),
+}
+
+impl FieldType {
+    /// 该字段类型占用的字节宽度；嵌套取指针宽度。
+    fn width(self, layouts: &HashMap<u64, Rc<StructLayout>>) -> usize {
+        match self {
+            FieldType::Scalar(ty) => ty.width(),
+            FieldType::Nested(id) => layouts
+                .get(&id)
+                .map_or(std::mem::size_of::<*mut c_void>(), |l| l.size),
+        }
+    }
+
+    /// 该字段类型的对齐要求；嵌套取子布局的整体对齐。
+    fn align(self, layouts: &HashMap<u64, Rc<StructLayout>>) -> usize {
+        match self {
+            FieldType::Scalar(ty) => ty.align(),
+            FieldType::Nested(id) => layouts
+                .get(&id)
+                .map_or(std::mem::align_of::<*mut c_void>(), |l| l.align),
+        }
+    }
+}
+
+/// 结构体中的一个字段：名字、类型与宿主计算出的偏移。
+#[derive(Debug, Clone)]
+struct Field {
+    name: String,
+    ty: FieldType,
+    offset: usize,
+}
+
+impl Field {
+    /// 字段宽度，用于字段级边界检查。
+    fn width(&self, layouts: &HashMap<u64, Rc<StructLayout>>) -> usize {
+        self.ty.width(layouts)
+    }
+}
+
+/// 一张 C 结构体布局图纸：字段表（保序）、总大小与整体对齐。
+#[derive(Debug, Clone)]
+struct StructLayout {
+    fields: Vec<Field>,
+    size: usize,
+    align: usize,
+}
+
+impl StructLayout {
+    /// 按字段声明顺序，用通用 C ABI 规则计算偏移、整体对齐与总大小。
+    ///
+    /// 嵌套字段的大小/对齐从已登记的 `layouts` 中取子布局；算法不依赖具体
+    /// C 编译器，只用白名单类型与子布局的 size/align，双端须保持同一算法。
+    fn build(fields: Vec<(String, FieldType)>, layouts: &HashMap<u64, Rc<StructLayout>>) -> Self {
+        let mut offset = 0usize;
+        let mut max_align = 1usize;
+        let mut built = Vec::with_capacity(fields.len());
+        for (name, ty) in fields {
+            let falign = ty.align(layouts);
+            offset = align_up(offset, falign);
+            built.push(Field { name, ty, offset });
+            offset += ty.width(layouts);
+            max_align = max_align.max(falign);
+        }
+        StructLayout {
+            fields: built,
+            size: align_up(offset, max_align),
+            align: max_align,
+        }
+    }
+
+    /// 按字段名查找字段。
+    fn field(&self, name: &str) -> Option<&Field> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+}
+
+/// 把 `offset` 向上对齐到 `align`（`align` 为 2 的幂）。
+fn align_up(offset: usize, align: usize) -> usize {
+    (offset + align - 1) & !(align - 1)
 }
 
 // ===========================================================================
@@ -83,12 +187,19 @@ struct SymEntry {
     params: Vec<CType>,
 }
 
-/// 原生内存登记：一块由 `malloc`/C 字符串分配的缓冲及其容量。
+/// 原生内存登记：一块由宿主分配或外部 C 函数返回的缓冲及其容量与归属。
 struct MemEntry {
     ptr: *mut c_void,
     len: usize,
     /// C 字符串缓冲（含结尾 `\0`）。
     cstring: bool,
+    /// 分配时的对齐，供宿主分配器配对回收（外部指针不回收，此字段无意义）。
+    align: usize,
+    /// 关联的结构体布局 id（`ffi.bindLayout`/`ffi.allocStruct` 写入）。
+    layout: Option<u64>,
+    /// 内存归属：true=宿主分配器自管（alloc/allocStruct/cstring），
+    /// false=外部 C 函数返回的裸指针，宿主从不拥有、不得回收。
+    owned: bool,
 }
 
 // 裸指针不自动实现 Clone；注册表仅在单线程解释器内访问，这里显式按位复制即可。
@@ -98,6 +209,9 @@ impl Clone for MemEntry {
             ptr: self.ptr,
             len: self.len,
             cstring: self.cstring,
+            align: self.align,
+            layout: self.layout,
+            owned: self.owned,
         }
     }
 }
@@ -114,6 +228,8 @@ struct Registry {
     libs: HashMap<u64, LibEntry>,
     syms: HashMap<u64, SymEntry>,
     mems: HashMap<u64, MemEntry>,
+    /// 结构体布局句柄 id → 布局图纸。
+    layouts: HashMap<u64, Rc<StructLayout>>,
 }
 
 thread_local! {
@@ -131,13 +247,48 @@ fn as_handle(o: &Object) -> Result<Rc<HandleValue>, String> {
     }
 }
 
-/// 登记一块原生内存并返回内存句柄。
-fn register_mem(ptr: *mut c_void, len: usize, cstring: bool) -> Object {
+/// 登记一块宿主自管的原生内存（`ffi.alloc`/`ffi.allocStruct`/`ffi.cstring` 产出），
+/// 返回内存句柄。`owned=true`，回收走宿主分配器并按记录的对齐配对。
+fn register_owned_mem(
+    ptr: *mut c_void,
+    len: usize,
+    cstring: bool,
+    align: usize,
+    layout: Option<u64>,
+) -> Object {
     let handle = HandleValue::new(HandleKind::Memory);
     REGISTRY.with(|r| {
-        r.borrow_mut()
-            .mems
-            .insert(handle.id(), MemEntry { ptr, len, cstring })
+        r.borrow_mut().mems.insert(
+            handle.id(),
+            MemEntry {
+                ptr,
+                len,
+                cstring,
+                align,
+                layout,
+                owned: true,
+            },
+        )
+    });
+    Object::Handle(Rc::new(handle))
+}
+
+/// 登记外部 C 函数返回的裸指针（初始长度未知），返回内存句柄。
+/// `owned=false`：宿主不拥有该内存，拒绝回收，仅做读写边界登记。
+fn register_external_mem(ptr: *mut c_void) -> Object {
+    let handle = HandleValue::new(HandleKind::Memory);
+    REGISTRY.with(|r| {
+        r.borrow_mut().mems.insert(
+            handle.id(),
+            MemEntry {
+                ptr,
+                len: 0,
+                cstring: false,
+                align: 1,
+                layout: None,
+                owned: false,
+            },
+        )
     });
     Object::Handle(Rc::new(handle))
 }
@@ -191,6 +342,58 @@ fn handle_to_ptr(o: &Object) -> Result<usize, String> {
     }
 }
 
+/// 取回布局登记项；句柄不是布局种类或已失效时报错。
+fn lookup_layout(id: u64) -> Result<Rc<StructLayout>, String> {
+    REGISTRY.with(|r| {
+        r.borrow()
+            .layouts
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "布局句柄无效".to_string())
+    })
+}
+
+/// 解析结构体原语的前两个参数：内存句柄（返回其 id）与布局句柄（返回布局）。
+fn memory_and_layout(mem: &Object, layout: &Object) -> Result<(u64, Rc<StructLayout>), String> {
+    let mem_handle = as_handle(mem)?;
+    if mem_handle.kind() != HandleKind::Memory {
+        return Err("第一个参数必须是内存句柄".to_string());
+    }
+    let layout_handle = as_handle(layout)?;
+    if layout_handle.kind() != HandleKind::Layout {
+        return Err("第二个参数必须是布局句柄".to_string());
+    }
+    let layout = lookup_layout(layout_handle.id())?;
+    Ok((mem_handle.id(), layout))
+}
+
+/// 在内存登记项上定位布局字段，并做字段级边界检查。
+/// 返回字段相对缓冲基址的裸指针与字段类型。
+///
+/// # Safety
+/// 调用方仅在本函数返回的指针上做不超过 `field.width()` 的读写；边界已校验
+/// `offset + width <= entry.len`，不会越界。
+fn field_ptr(
+    entry: &MemEntry,
+    layout: &StructLayout,
+    field_name: &str,
+    layouts: &HashMap<u64, Rc<StructLayout>>,
+) -> Result<(*mut c_void, FieldType), String> {
+    let field = layout
+        .field(field_name)
+        .ok_or_else(|| format!("布局中不存在字段：{field_name}"))?;
+    let width = field.width(layouts);
+    if field.offset + width > entry.len {
+        return Err(format!(
+            "字段 {field_name} 访问越界：偏移 {} + 宽度 {} 超过缓冲容量 {}",
+            field.offset, width, entry.len
+        ));
+    }
+    // SAFETY: entry.ptr 指向有效缓冲，上面已确认 offset+width 在容量内。
+    let ptr = unsafe { entry.ptr.add(field.offset) };
+    Ok((ptr, field.ty))
+}
+
 // ===========================================================================
 // 参数封送与调用分派
 // ===========================================================================
@@ -232,8 +435,8 @@ fn unmarshal_ret(ty: CType, int_ret: isize, float_ret: f64) -> Object {
             if int_ret == 0 {
                 Object::Nil
             } else {
-                // 返回的裸指针登记为内存句柄（长度未知，读写边界由调用方负责）。
-                register_mem(int_ret as *mut c_void, 0, false)
+                // 返回的裸指针登记为外部所有（长度未知，读写边界由调用方负责）。
+                register_external_mem(int_ret as *mut c_void)
             }
         }
         CType::Void => Object::Nil,
@@ -505,7 +708,13 @@ fn builtin_alloc(args: Vec<Object>) -> Vec<Object> {
     if ptr.is_null() {
         return fail("内存分配失败".to_string());
     }
-    ok(register_mem(ptr as *mut c_void, n as usize, false))
+    ok(register_owned_mem(
+        ptr as *mut c_void,
+        n as usize,
+        false,
+        1,
+        None,
+    ))
 }
 
 /// ffi.free(内存句柄) -> 错误
@@ -522,16 +731,35 @@ fn builtin_free(args: Vec<Object>) -> Vec<Object> {
     let Some(entry) = removed else {
         return fail("内存句柄无效或已释放".to_string());
     };
-    // SAFETY: 指针与容量来自 ffi.alloc/ffi.cstring，同一分配器，仅释放一次。
+    if let Err(e) = dealloc_owned(&entry) {
+        // 回收被拒绝：把登记项放回，保持句柄仍可查、不丢失外部指针登记。
+        REGISTRY.with(|r| r.borrow_mut().mems.insert(handle.id(), entry));
+        return fail(e);
+    }
+    ok(Object::Nil)
+}
+
+/// 回收一块宿主自管内存。外部所有（`owned == false`）的指针拒绝回收，
+/// 杜绝跨分配器 `dealloc` 的未定义行为。
+fn dealloc_owned(entry: &MemEntry) -> Result<(), String> {
+    if !entry.owned {
+        return Err(
+            "外部内存不由宿主分配，不能用 ffi.free/ffi.freeStruct 释放，请用对应 C 库的释放函数"
+                .to_string(),
+        );
+    }
+    // SAFETY: 指针、容量与对齐来自宿主分配（ffi.alloc/ffi.allocStruct/ffi.cstring），
+    // 同一分配器、同一 layout 配对回收，且登记项已从注册表移除、仅释放一次。
     unsafe {
         if entry.cstring {
             drop(CString::from_raw(entry.ptr as *mut std::os::raw::c_char));
         } else {
-            let layout = std::alloc::Layout::from_size_align_unchecked(entry.len.max(1), 1);
+            let layout =
+                std::alloc::Layout::from_size_align_unchecked(entry.len.max(1), entry.align.max(1));
             std::alloc::dealloc(entry.ptr as *mut u8, layout);
         }
     }
-    ok(Object::Nil)
+    Ok(())
 }
 
 /// 按类型读单值。
@@ -546,7 +774,7 @@ unsafe fn read_typed(ptr: *mut c_void, ty: CType) -> Object {
             if p.is_null() {
                 Object::Nil
             } else {
-                register_mem(p, 0, false)
+                register_external_mem(p)
             }
         }
         CType::Void => Object::Nil,
@@ -698,7 +926,7 @@ fn builtin_cstring(args: Vec<Object>) -> Vec<Object> {
     let len = c.as_bytes_with_nul().len();
     // into_raw 后内存交注册表管理，ffi.free 时用 from_raw 回收。
     let ptr = c.into_raw() as *mut c_void;
-    ok(register_mem(ptr, len, true))
+    ok(register_owned_mem(ptr, len, true, 1, None))
 }
 
 /// ffi.toCString(内存句柄[, 长度]) -> (字符串, 错误)
@@ -770,6 +998,311 @@ unsafe fn bounded_cstr<'a>(
 }
 
 // ===========================================================================
+// 结构体原语：布局声明、实例分配/释放、字段读写、外部指针套布局
+// ===========================================================================
+
+/// 把字段类型值解析为 [`FieldType`]：英文标量类型串，或嵌套布局句柄。
+fn parse_field_type(value: &Object) -> Result<FieldType, String> {
+    match value {
+        Object::Handle(h) if h.kind() == HandleKind::Layout => Ok(FieldType::Nested(h.id())),
+        Object::Handle(_) => Err("字段类型句柄必须是布局句柄".to_string()),
+        other => {
+            let name = other.as_str().ok_or_else(|| {
+                format!("字段类型必须是字符串或布局句柄，实际为 {}", other.kind())
+            })?;
+            let ty = CType::parse(&name)?;
+            match ty {
+                CType::Void => Err("void 不能作为结构体字段类型".to_string()),
+                scalar => Ok(FieldType::Scalar(scalar)),
+            }
+        }
+    }
+}
+
+/// ffi.defineLayout(字段表) -> (布局句柄, 错误)
+///
+/// 字段表是保序数组，每个元素为含英文键 `name`/`type` 的字典，如
+/// `{"name": "x", "type": "int"}`；`type` 也可以是另一个布局句柄（嵌套）。
+fn builtin_define_layout(args: Vec<Object>) -> Vec<Object> {
+    let Some(table) = args.first().and_then(|o| match o {
+        Object::Array(a) => Some(a.elements()),
+        _ => None,
+    }) else {
+        return fail("ffi.defineLayout 需要字段表数组参数".to_string());
+    };
+    if table.is_empty() {
+        return fail("字段表不能为空".to_string());
+    }
+
+    // 第一遍：解析并校验字段名/类型（不访问注册表，先做纯校验）。
+    let mut parsed: Vec<(String, FieldType)> = Vec::with_capacity(table.len());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in &table {
+        let Object::Dict(dict) = item else {
+            return fail("字段表的每个元素必须是含 name/type 的字典".to_string());
+        };
+        let name = match dict.get(&Object::string("name")).and_then(|v| v.as_str()) {
+            Some(n) if !n.trim().is_empty() => n,
+            _ => return fail("字段 name 必须是非空字符串".to_string()),
+        };
+        if !seen.insert(name.clone()) {
+            return fail(format!("字段名重复：{name}"));
+        }
+        let Some(type_value) = dict.get(&Object::string("type")) else {
+            return fail(format!("字段 {name} 缺少 type"));
+        };
+        let ty = match parse_field_type(&type_value) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        parsed.push((name, ty));
+    }
+
+    // 第二遍：在注册表内按 C ABI 计算布局并登记（嵌套取已登记子布局）。
+    let handle = HandleValue::new(HandleKind::Layout);
+    let id = handle.id();
+    REGISTRY.with(|r| {
+        let mut registry = r.borrow_mut();
+        let layout = StructLayout::build(parsed, &registry.layouts);
+        registry.layouts.insert(id, Rc::new(layout));
+    });
+    ok(Object::Handle(Rc::new(handle)))
+}
+
+/// ffi.allocStruct(布局句柄) -> (内存句柄, 错误)
+fn builtin_alloc_struct(args: Vec<Object>) -> Vec<Object> {
+    let Some(layout_handle) = args.first().map(as_handle) else {
+        return fail("ffi.allocStruct 需要布局句柄参数".to_string());
+    };
+    let layout_handle = match layout_handle {
+        Ok(h) => h,
+        Err(e) => return fail(e),
+    };
+    if layout_handle.kind() != HandleKind::Layout {
+        return fail("ffi.allocStruct 参数必须是布局句柄".to_string());
+    }
+    let layout = match lookup_layout(layout_handle.id()) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    let alloc_layout = match std::alloc::Layout::from_size_align(layout.size, layout.align.max(1)) {
+        Ok(l) => l,
+        Err(e) => return fail(format!("结构体内存布局无效：{e}")),
+    };
+    // SAFETY: size 来自布局计算（至少 1 字节），对齐为合法的 2 的幂。
+    let ptr = unsafe { std::alloc::alloc_zeroed(alloc_layout) };
+    if ptr.is_null() {
+        return fail("结构体内存分配失败".to_string());
+    }
+    ok(register_owned_mem(
+        ptr as *mut c_void,
+        layout.size,
+        false,
+        layout.align,
+        Some(layout_handle.id()),
+    ))
+}
+
+/// ffi.freeStruct(内存句柄) -> 错误
+///
+/// 与 `ffi.free` 共用释放逻辑与来源防护，仅在命名上与 `ffi.allocStruct` 配对。
+fn builtin_free_struct(args: Vec<Object>) -> Vec<Object> {
+    builtin_free(args)
+}
+
+/// ffi.readField(内存句柄, 布局句柄, 字段名) -> (值, 错误)
+fn builtin_read_field(args: Vec<Object>) -> Vec<Object> {
+    if args.len() < 3 {
+        return fail("ffi.readField 需要 内存、布局、字段名 三个参数".to_string());
+    }
+    let (mem_id, layout) = match memory_and_layout(&args[0], &args[1]) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let Some(field_name) = args[2].as_str() else {
+        return fail("字段名必须是字符串".to_string());
+    };
+    // 先在注册表借用内定位字段并读出原始结果；指针/嵌套字段需在借用结束后
+    // 再登记新句柄（register_external_mem 会可变借用同一 RefCell，不能嵌套）。
+    let outcome = REGISTRY.with(|r| {
+        let registry = r.borrow();
+        let entry = registry
+            .mems
+            .get(&mem_id)
+            .cloned()
+            .ok_or_else(|| "内存句柄无效或已释放".to_string())?;
+        let (ptr, ty) = field_ptr(&entry, &layout, &field_name, &registry.layouts)?;
+        // SAFETY: field_ptr 已校验 ptr 处可读写该字段宽度。
+        let raw = unsafe { read_field_raw(ptr, ty) };
+        Ok::<_, String>(raw)
+    });
+    match outcome {
+        Ok(RawField::Scalar(obj)) => ok(obj),
+        Ok(RawField::Ptr(p)) => {
+            if p.is_null() {
+                ok(Object::Nil)
+            } else {
+                ok(register_external_mem(p))
+            }
+        }
+        Ok(RawField::Nested(p)) => ok(register_external_mem(p)),
+        Err(e) => fail(e),
+    }
+}
+
+/// ffi.writeField(内存句柄, 布局句柄, 字段名, 值) -> 错误
+fn builtin_write_field(args: Vec<Object>) -> Vec<Object> {
+    if args.len() < 4 {
+        return fail("ffi.writeField 需要 内存、布局、字段名、值 四个参数".to_string());
+    }
+    let (mem_id, layout) = match memory_and_layout(&args[0], &args[1]) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let Some(field_name) = args[2].as_str() else {
+        return fail("字段名必须是字符串".to_string());
+    };
+    let value = args[3].clone();
+    let outcome = REGISTRY.with(|r| {
+        let registry = r.borrow();
+        let entry = registry
+            .mems
+            .get(&mem_id)
+            .cloned()
+            .ok_or_else(|| "内存句柄无效或已释放".to_string())?;
+        let (ptr, ty) = field_ptr(&entry, &layout, &field_name, &registry.layouts)?;
+        // SAFETY: field_ptr 已校验 ptr 处可写该字段宽度。
+        unsafe { write_field_typed(ptr, ty, &value, &registry.layouts) }
+    });
+    match outcome {
+        Ok(()) => ok(Object::Nil),
+        Err(e) => fail(e),
+    }
+}
+
+/// ffi.bindLayout(外部内存句柄, 布局句柄) -> 错误
+///
+/// 仅允许对大小未知（len==0）的外部指针套用一次：声明容量并关联布局，
+/// 之后即可字段读写。宿主自管的定长缓冲拒绝改绑。
+fn builtin_bind_layout(args: Vec<Object>) -> Vec<Object> {
+    if args.len() < 2 {
+        return fail("ffi.bindLayout 需要 内存、布局 两个参数".to_string());
+    }
+    let (mem_id, layout) = match memory_and_layout(&args[0], &args[1]) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let layout_handle = match as_handle(&args[1]) {
+        Ok(h) => h,
+        Err(e) => return fail(e),
+    };
+    let size = layout.size;
+    let outcome = REGISTRY.with(|r| {
+        let mut registry = r.borrow_mut();
+        let Some(entry) = registry.mems.get_mut(&mem_id) else {
+            return Err("内存句柄无效或已释放".to_string());
+        };
+        if entry.len != 0 {
+            return Err(format!(
+                "该句柄已有确定大小（{} 字节），不能重复声明布局",
+                entry.len
+            ));
+        }
+        entry.len = size;
+        entry.layout = Some(layout_handle.id());
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => ok(Object::Nil),
+        Err(e) => fail(e),
+    }
+}
+
+/// 字段读取的原始结果：标量直接成值；指针/嵌套先带出裸地址，借用结束后再登记句柄。
+enum RawField {
+    /// 标量字段（int/double/byte）。
+    Scalar(Object),
+    /// 指针字段读出的地址（可能为 NULL）。
+    Ptr(*mut c_void),
+    /// 嵌套结构体字段的起始地址（按值内联）。
+    Nested(*mut c_void),
+}
+
+/// 按字段类型读取原始字段值，不触碰注册表。
+///
+/// # Safety
+/// 调用方保证 `ptr` 指向至少该字段宽度的有效内存。
+unsafe fn read_field_raw(ptr: *mut c_void, ty: FieldType) -> RawField {
+    match ty {
+        FieldType::Scalar(CType::Ptr) => RawField::Ptr(std::ptr::read(ptr as *const *mut c_void)),
+        FieldType::Scalar(CType::Int) => {
+            RawField::Scalar(Object::Int(std::ptr::read(ptr as *const i64)))
+        }
+        FieldType::Scalar(CType::Float) => {
+            RawField::Scalar(Object::Float(std::ptr::read(ptr as *const f64)))
+        }
+        FieldType::Scalar(CType::Byte) => {
+            RawField::Scalar(Object::Byte(std::ptr::read(ptr as *const u8)))
+        }
+        FieldType::Scalar(CType::Void) => RawField::Scalar(Object::Nil),
+        FieldType::Nested(_) => RawField::Nested(ptr),
+    }
+}
+
+/// 按字段类型写入一个字段值。
+///
+/// # Safety
+/// 调用方保证 `ptr` 指向至少该字段宽度的可写内存。
+unsafe fn write_field_typed(
+    ptr: *mut c_void,
+    ty: FieldType,
+    value: &Object,
+    layouts: &HashMap<u64, Rc<StructLayout>>,
+) -> Result<(), String> {
+    match ty {
+        FieldType::Scalar(scalar) => write_scalar_field(ptr, scalar, value),
+        FieldType::Nested(id) => {
+            // 内联嵌套结构体不支持整块按值写入，只能经指针字段引用子实例。
+            let _ = (id, layouts);
+            Err("嵌套结构体字段不能整块写入，请通过指针字段引用子实例".to_string())
+        }
+    }
+}
+
+/// 标量字段写入，复用既有类型校验规则。
+///
+/// # Safety
+/// 调用方保证 `ptr` 指向至少该标量宽度的可写内存。
+unsafe fn write_scalar_field(ptr: *mut c_void, ty: CType, value: &Object) -> Result<(), String> {
+    let value = value.unwrap_named();
+    match ty {
+        CType::Int => {
+            let Some(v) = value.as_int() else {
+                return Err(format!("整数字段写入值实际为 {}", value.kind()));
+            };
+            std::ptr::write(ptr as *mut i64, v);
+        }
+        CType::Float => {
+            let Some(v) = value.as_float() else {
+                return Err(format!("小数字段写入值实际为 {}", value.kind()));
+            };
+            std::ptr::write(ptr as *mut f64, v);
+        }
+        CType::Byte => match &value {
+            Object::Byte(b) => std::ptr::write(ptr as *mut u8, *b),
+            Object::Int(v) if (0..=255).contains(v) => std::ptr::write(ptr as *mut u8, *v as u8),
+            _ => return Err(format!("字节字段写入值实际为 {}", value.kind())),
+        },
+        CType::Ptr => {
+            let target = handle_to_ptr(&value)? as *mut c_void;
+            std::ptr::write(ptr as *mut *mut c_void, target);
+        }
+        CType::Void => return Err("void 不能作为字段类型".to_string()),
+    }
+    Ok(())
+}
+
+// ===========================================================================
 // 内建描述符：全名带 ffi. 前缀，经 bind_native 按完整名查表
 // ===========================================================================
 
@@ -835,6 +1368,42 @@ pub fn specs() -> Vec<NativeSpec> {
             MODULE,
             Rc::new(|_rt, a| Ok(builtin_to_cstring(a))),
         ),
+        NativeSpec::ext(
+            "ffi.defineLayout",
+            Some(1),
+            MODULE,
+            Rc::new(|_rt, a| Ok(builtin_define_layout(a))),
+        ),
+        NativeSpec::ext(
+            "ffi.allocStruct",
+            Some(1),
+            MODULE,
+            Rc::new(|_rt, a| Ok(builtin_alloc_struct(a))),
+        ),
+        NativeSpec::ext(
+            "ffi.freeStruct",
+            Some(1),
+            MODULE,
+            Rc::new(|_rt, a| Ok(builtin_free_struct(a))),
+        ),
+        NativeSpec::ext(
+            "ffi.readField",
+            Some(3),
+            MODULE,
+            Rc::new(|_rt, a| Ok(builtin_read_field(a))),
+        ),
+        NativeSpec::ext(
+            "ffi.writeField",
+            Some(4),
+            MODULE,
+            Rc::new(|_rt, a| Ok(builtin_write_field(a))),
+        ),
+        NativeSpec::ext(
+            "ffi.bindLayout",
+            Some(2),
+            MODULE,
+            Rc::new(|_rt, a| Ok(builtin_bind_layout(a))),
+        ),
     ]
 }
 
@@ -855,7 +1424,7 @@ mod tests {
         // SAFETY: size 非零、对齐 1，测试结束按同一 layout 手动释放。
         let ptr = unsafe { std::alloc::alloc(layout) };
         assert!(!ptr.is_null());
-        (register_mem(ptr as *mut c_void, 0, false), layout)
+        (register_external_mem(ptr as *mut c_void), layout)
     }
 
     unsafe fn free_external(handle: &Object, layout: std::alloc::Layout) {
@@ -988,5 +1557,295 @@ mod tests {
                 .unwrap()
                 .contains("无效或已释放")
         );
+    }
+
+    // ---- 结构体布局（二期能力） ---------------------------------------------
+
+    use fan_object::FanDict;
+
+    /// 构造一个字段字典 `{"name": ..., "type": ...}`。
+    fn field_dict(name: &str, ty: Object) -> Object {
+        let mut d = FanDict::new();
+        d.set(Object::string("name"), Object::string(name));
+        d.set(Object::string("type"), ty);
+        Object::Dict(d)
+    }
+
+    /// 用字段表调用 defineLayout，返回布局句柄（断言成功）。
+    fn define(fields: Vec<Object>) -> Object {
+        let result = builtin_define_layout(vec![Object::array(fields)]);
+        assert_eq!(err_of(&result), None, "定义布局不应失败");
+        result[0].clone()
+    }
+
+    /// 取布局句柄对应的登记布局。
+    fn layout_of(handle: &Object) -> Rc<StructLayout> {
+        let id = as_handle(handle).unwrap().id();
+        lookup_layout(id).unwrap()
+    }
+
+    #[test]
+    fn 布局遵循c对齐填充规则() {
+        // [byte, int]：byte 在 0，int 需对齐到 8，总大小 16。
+        let padded = define(vec![
+            field_dict("标记", Object::string("byte")),
+            field_dict("数值", Object::string("int")),
+        ]);
+        let layout = layout_of(&padded);
+        assert_eq!(layout.size, 16);
+        assert_eq!(layout.align, 8);
+        assert_eq!(layout.field("标记").unwrap().offset, 0);
+        assert_eq!(layout.field("数值").unwrap().offset, 8);
+
+        // [int, byte]：int 在 0，byte 在 8，尾部填充到 16。
+        let other = define(vec![
+            field_dict("数值", Object::string("int")),
+            field_dict("标记", Object::string("byte")),
+        ]);
+        let layout = layout_of(&other);
+        assert_eq!(layout.size, 16);
+        assert_eq!(layout.field("数值").unwrap().offset, 0);
+        assert_eq!(layout.field("标记").unwrap().offset, 8);
+    }
+
+    #[test]
+    fn 嵌套布局取子布局大小与对齐() {
+        let inner = define(vec![
+            field_dict("x", Object::string("double")),
+            field_dict("y", Object::string("double")),
+        ]);
+        // 外层：一个 byte 后内联一个子布局（align=8，size=16）。
+        let outer = define(vec![
+            field_dict("标记", Object::string("byte")),
+            field_dict("中心点", inner),
+        ]);
+        let layout = layout_of(&outer);
+        assert_eq!(layout.align, 8);
+        assert_eq!(layout.field("中心点").unwrap().offset, 8);
+        assert_eq!(layout.size, 24);
+    }
+
+    #[test]
+    fn 字段表非法情形被拒绝() {
+        // 空字段表。
+        assert!(err_of(&builtin_define_layout(vec![Object::array(vec![])])).is_some());
+        // 元素不是字典。
+        let bad_elem = builtin_define_layout(vec![Object::array(vec![Object::Int(1)])]);
+        assert!(err_of(&bad_elem).is_some());
+        // 字段名重复。
+        let dup = builtin_define_layout(vec![Object::array(vec![
+            field_dict("x", Object::string("int")),
+            field_dict("x", Object::string("byte")),
+        ])]);
+        assert!(err_of(&dup).unwrap().contains("重复"));
+        // void 被拒绝。
+        let void = builtin_define_layout(vec![Object::array(vec![field_dict(
+            "v",
+            Object::string("void"),
+        )])]);
+        assert!(err_of(&void).is_some());
+        // 非法类型串。
+        let unknown = builtin_define_layout(vec![Object::array(vec![field_dict(
+            "v",
+            Object::string("nope"),
+        )])]);
+        assert!(err_of(&unknown).is_some());
+    }
+
+    #[test]
+    fn 非布局句柄不能分配实例() {
+        let mem = builtin_alloc(vec![Object::Int(8)]);
+        let result = builtin_alloc_struct(vec![mem[0].clone()]);
+        assert!(err_of(&result).unwrap().contains("布局句柄"));
+        assert_eq!(err_of(&builtin_free(vec![mem[0].clone()])), None);
+    }
+
+    #[test]
+    fn 实例零初始化且字段读写往返() {
+        let layout = define(vec![
+            field_dict("a", Object::string("int")),
+            field_dict("b", Object::string("double")),
+            field_dict("c", Object::string("byte")),
+        ]);
+        let alloc = builtin_alloc_struct(vec![layout.clone()]);
+        assert_eq!(err_of(&alloc), None);
+        let instance = alloc[0].clone();
+
+        // 零初始化：写入前读回 0。
+        let zero = builtin_read_field(vec![instance.clone(), layout.clone(), Object::string("a")]);
+        assert_eq!(zero[0], Object::Int(0));
+
+        // 三种标量写入后读回一致。
+        assert_eq!(
+            err_of(&builtin_write_field(vec![
+                instance.clone(),
+                layout.clone(),
+                Object::string("a"),
+                Object::Int(-123),
+            ])),
+            None
+        );
+        assert_eq!(
+            err_of(&builtin_write_field(vec![
+                instance.clone(),
+                layout.clone(),
+                Object::string("b"),
+                Object::Float(2.5),
+            ])),
+            None
+        );
+        assert_eq!(
+            err_of(&builtin_write_field(vec![
+                instance.clone(),
+                layout.clone(),
+                Object::string("c"),
+                Object::Int(250),
+            ])),
+            None
+        );
+        let ra = builtin_read_field(vec![instance.clone(), layout.clone(), Object::string("a")]);
+        assert_eq!(ra[0], Object::Int(-123));
+        let rb = builtin_read_field(vec![instance.clone(), layout.clone(), Object::string("b")]);
+        assert_eq!(rb[0], Object::Float(2.5));
+        let rc = builtin_read_field(vec![instance.clone(), layout.clone(), Object::string("c")]);
+        assert_eq!(rc[0], Object::Byte(250));
+
+        // 不存在的字段报错。
+        let missing =
+            builtin_read_field(vec![instance.clone(), layout.clone(), Object::string("无")]);
+        assert!(err_of(&missing).unwrap().contains("不存在"));
+
+        // 类型不符报错。
+        let bad_type = builtin_write_field(vec![
+            instance.clone(),
+            layout.clone(),
+            Object::string("a"),
+            Object::string("不是整数"),
+        ]);
+        assert!(err_of(&bad_type).is_some());
+        let bad_byte = builtin_write_field(vec![
+            instance.clone(),
+            layout.clone(),
+            Object::string("c"),
+            Object::Int(256),
+        ]);
+        assert!(err_of(&bad_byte).is_some());
+
+        // freeStruct 配对释放，释放后句柄失效。
+        assert_eq!(err_of(&builtin_free_struct(vec![instance.clone()])), None);
+        let after = builtin_read_field(vec![instance, layout, Object::string("a")]);
+        assert!(err_of(&after).unwrap().contains("无效或已释放"));
+    }
+
+    #[test]
+    fn 指针字段以句柄封送() {
+        let layout = define(vec![field_dict("next", Object::string("ptr"))]);
+        let instance = builtin_alloc_struct(vec![layout.clone()])[0].clone();
+        let target = builtin_alloc(vec![Object::Int(8)])[0].clone();
+
+        // 写入句柄，读回应得到指向同一地址的内存句柄。
+        assert_eq!(
+            err_of(&builtin_write_field(vec![
+                instance.clone(),
+                layout.clone(),
+                Object::string("next"),
+                target.clone(),
+            ])),
+            None
+        );
+        let read = builtin_read_field(vec![
+            instance.clone(),
+            layout.clone(),
+            Object::string("next"),
+        ]);
+        assert_eq!(err_of(&read), None);
+        let back_handle = as_handle(&read[0]).unwrap();
+        let target_handle = as_handle(&target).unwrap();
+        assert_eq!(
+            lookup_mem(back_handle.id()).unwrap(),
+            lookup_mem(target_handle.id()).unwrap()
+        );
+
+        // 写空值读回空。
+        assert_eq!(
+            err_of(&builtin_write_field(vec![
+                instance.clone(),
+                layout.clone(),
+                Object::string("next"),
+                Object::Nil,
+            ])),
+            None
+        );
+        let nil_read = builtin_read_field(vec![instance.clone(), layout, Object::string("next")]);
+        assert_eq!(nil_read[0], Object::Nil);
+
+        assert_eq!(err_of(&builtin_free(vec![instance])), None);
+        assert_eq!(err_of(&builtin_free(vec![target])), None);
+    }
+
+    #[test]
+    fn 布局句柄不能当指针传() {
+        let layout = define(vec![field_dict("x", Object::string("int"))]);
+        let err = handle_to_ptr(&layout).unwrap_err();
+        assert!(err.contains("只有内存句柄"));
+    }
+
+    #[test]
+    fn 外部指针套用布局后可读写且只能套一次() {
+        let layout = define(vec![field_dict("值", Object::string("int"))]);
+        let (external, raw_layout) = fake_external_ptr(16);
+
+        // 套布局前字段读写被边界拦截（len==0）。
+        let before =
+            builtin_read_field(vec![external.clone(), layout.clone(), Object::string("值")]);
+        assert!(err_of(&before).is_some());
+
+        // 套用成功后可写字段。
+        assert_eq!(
+            err_of(&builtin_bind_layout(vec![external.clone(), layout.clone()])),
+            None
+        );
+        assert_eq!(
+            err_of(&builtin_write_field(vec![
+                external.clone(),
+                layout.clone(),
+                Object::string("值"),
+                Object::Int(99),
+            ])),
+            None
+        );
+        let read = builtin_read_field(vec![external.clone(), layout.clone(), Object::string("值")]);
+        assert_eq!(read[0], Object::Int(99));
+
+        // 第二次套用被拒绝（已有确定大小）。
+        let again = builtin_bind_layout(vec![external.clone(), layout]);
+        assert!(err_of(&again).unwrap().contains("不能重复声明"));
+
+        // SAFETY: 测试结束手动回收模拟外部内存。
+        unsafe { free_external(&external, raw_layout) };
+    }
+
+    #[test]
+    fn 自管实例不能改绑布局() {
+        let layout = define(vec![field_dict("x", Object::string("int"))]);
+        let instance = builtin_alloc_struct(vec![layout.clone()])[0].clone();
+        let rebound = builtin_bind_layout(vec![instance.clone(), layout.clone()]);
+        assert!(err_of(&rebound).unwrap().contains("不能重复声明"));
+        assert_eq!(err_of(&builtin_free_struct(vec![instance])), None);
+    }
+
+    #[test]
+    fn 外部指针拒绝宿主释放() {
+        let (external, raw_layout) = fake_external_ptr(16);
+        // ffi.free 与 ffi.freeStruct 都必须拒绝外部指针，且登记项保留。
+        let by_free = builtin_free(vec![external.clone()]);
+        assert!(err_of(&by_free).unwrap().contains("外部内存不由宿主分配"));
+        let by_free_struct = builtin_free_struct(vec![external.clone()]);
+        assert!(err_of(&by_free_struct).is_some());
+        // 登记项仍在：仍能查到该句柄。
+        let id = as_handle(&external).unwrap().id();
+        assert!(lookup_mem_entry(id).is_ok());
+        // SAFETY: 测试结束手动回收模拟外部内存。
+        unsafe { free_external(&external, raw_layout) };
     }
 }

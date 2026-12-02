@@ -25,6 +25,8 @@ pub enum HandleKind {
     Symbol,
     /// `malloc`/C 字符串等原生内存缓冲。
     Memory,
+    /// 结构体 C ABI 布局描述（不含任何原生内存，仅字段偏移/大小元数据）。
+    Layout,
 }
 
 impl HandleKind {
@@ -34,6 +36,7 @@ impl HandleKind {
             HandleKind::Library => "库",
             HandleKind::Symbol => "符号",
             HandleKind::Memory => "内存",
+            HandleKind::Layout => "布局",
         }
     }
 }
@@ -114,6 +117,7 @@ mod tests {
         assert_eq!(HandleKind::Library.label(), "库");
         assert_eq!(HandleKind::Symbol.label(), "符号");
         assert_eq!(HandleKind::Memory.label(), "内存");
+        assert_eq!(HandleKind::Layout.label(), "布局");
     }
 
     #[test]
