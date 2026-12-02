@@ -1968,7 +1968,7 @@ impl Parser {
                 pos,
                 callee: Box::new(ast::Expr::Ident(callee)),
                 args,
-                mixfix_root: None,
+                mixfix: None,
             })),
             _ => {
                 let t = self.cur.clone();
@@ -2110,7 +2110,7 @@ impl Parser {
                         pos,
                         callee: Box::new(left),
                         args,
-                        mixfix_root: None,
+                        mixfix: None,
                     });
                     left = self.parse_segmented_tail(call, pos)?;
                 }
@@ -2283,7 +2283,7 @@ impl Parser {
                     pos,
                     callee: Box::new(node),
                     args,
-                    mixfix_root: None,
+                    mixfix: None,
                 }),
                 pos,
             )?;
@@ -2313,7 +2313,10 @@ impl Parser {
         };
         let mut full = root_name.clone();
         let mut extra_args: Vec<ast::Expr> = Vec::new();
-        let mut segments = 1usize;
+        // 段结构：首段名即根段名，首段连接词为空串，首段参数为当前调用已有参数。
+        let mut seg_names = vec![root_name.clone()];
+        let mut connectors: Vec<String> = vec![String::new()];
+        let mut group_sizes = vec![node.args.len()];
 
         loop {
             let connector = if self.cur.type_ == TokenType::Member && !self.cur.leading_space {
@@ -2338,15 +2341,17 @@ impl Parser {
             };
             full.push_str(&connector);
             full.push_str(&name);
+            connectors.push(connector);
+            seg_names.push(name);
+            group_sizes.push(args.len());
             extra_args.extend(args);
-            segments += 1;
             // 空参数段只能是末段，其后不再接续
             if !has_paren {
                 break;
             }
         }
 
-        if segments == 1 {
+        if seg_names.len() == 1 {
             return Some(ast::Expr::Call(node));
         }
         let root = root_name.clone();
@@ -2356,8 +2361,13 @@ impl Parser {
             ast::Expr::Member(m) => m.name = full,
             _ => unreachable!("首段名只可能来自标识符或成员"),
         }
-        node.mixfix_root = Some(root);
-        let _ = (pos, segments);
+        node.mixfix = Some(ast::MixfixCallInfo {
+            root,
+            segments: seg_names,
+            connectors,
+            group_sizes,
+        });
+        let _ = pos;
         Some(ast::Expr::Call(node))
     }
 

@@ -1332,7 +1332,8 @@ impl Interpreter {
         }
 
         // 分段函数：先求值实参，再按运行时类型重建签名做重载分派。
-        if let Some(root) = n.mixfix_root.clone() {
+        if let Some(info) = n.mixfix.clone() {
+            let root = info.root.clone();
             let mut args = Vec::with_capacity(n.args.len());
             for a in &n.args {
                 match a {
@@ -1340,10 +1341,9 @@ impl Interpreter {
                     other => args.push(self.eval_expr(other)?.into_value()?),
                 }
             }
-            let signature = {
-                let env_ref = self.env.borrow();
-                build_runtime_mixfix_signature(&root, &args, &env_ref)
-            };
+            // 段名/连接词/分组大小直接取自 parser 在调用 AST 上记录的确定结构，
+            // 不从注册表 HashMap 随机取样，避免同根名重载选错实现。
+            let signature = build_runtime_mixfix_signature(&info, &args);
             let func = {
                 let rt = self.env.borrow().runtime();
                 let rt_ref = rt.borrow();
@@ -1740,25 +1740,18 @@ fn mixfix_type_label(value: &Object) -> String {
 ///
 /// 形如 `修改(整数)的状态为(字符串)`，与 parser 的 `build_mixfix_signature`
 /// 产出同构，只是类型标签来自实参而非声明。
-fn build_runtime_mixfix_signature(root: &str, args: &[Object], env: &Environment) -> String {
-    // 从注册表中取出该 root 下任一已登记函数，借它的分段结构（段名/连接词/分组大小）。
-    let rt = env.runtime();
-    let rt_ref = rt.borrow();
-    let Some((_, sample)) = rt_ref
-        .mixfix_functions
-        .get(root)
-        .and_then(|table| table.iter().next())
-    else {
-        return root.to_string();
-    };
-
+///
+/// 段名、连接词与各段参数个数全部来自 parser 在调用 AST 上记录的确定结构
+/// （`MixfixCallInfo`），不查询运行时注册表，因此同根名重载不会受 HashMap
+/// 随机迭代序影响而选错实现。
+fn build_runtime_mixfix_signature(info: &ast::MixfixCallInfo, args: &[Object]) -> String {
     let mut out = String::new();
     let mut index = 0usize;
-    for (seg_index, segment) in sample.name_segments.iter().enumerate() {
-        out.push_str(&sample.connectors[seg_index]);
+    for (seg_index, segment) in info.segments.iter().enumerate() {
+        out.push_str(&info.connectors[seg_index]);
         out.push_str(segment);
         out.push('(');
-        let group_size = sample.group_sizes[seg_index];
+        let group_size = info.group_sizes[seg_index];
         for offset in 0..group_size {
             if offset > 0 {
                 out.push_str(", ");
@@ -2264,6 +2257,46 @@ mod tests {
              修改(1)的状态为(\"a\")")
         .unwrap_err();
         assert!(err.contains("找不到匹配的分段函数"), "实际：{err}");
+    }
+
+    #[test]
+    fn 同根名分段重载按段名稳定分派() {
+        // 回归：同根名、段结构一致、仅末段名不同的重载，曾因运行时签名重建
+        // 从注册表 HashMap 随机取样而错分派（结果随进程迭代序变化）。
+        for _ in 0..20 {
+            check(
+                "函数 在(整数 时间戳)上加秒(整数 秒数) -> 整数\n\
+                     返回 时间戳 + 秒数\n\
+                 结束\n\
+                 函数 在(整数 时间戳)上加分钟(整数 分钟数) -> 整数\n\
+                     返回 时间戳 + 分钟数 * 60\n\
+                 结束\n\
+                 在(1000000)上加秒(5)",
+                "1000005",
+            );
+            check(
+                "函数 在(整数 时间戳)上加秒(整数 秒数) -> 整数\n\
+                     返回 时间戳 + 秒数\n\
+                 结束\n\
+                 函数 在(整数 时间戳)上加分钟(整数 分钟数) -> 整数\n\
+                     返回 时间戳 + 分钟数 * 60\n\
+                 结束\n\
+                 在(1000000)上加分钟(1)",
+                "1000060",
+            );
+        }
+    }
+
+    #[test]
+    fn 三段式空末段分段调用正确分派() {
+        // 回归：三段式且末段为空参（如 拆分文本(…)按(…)成数组()）的签名重建。
+        check(
+            "函数 拆分文本(字符串 文本)按(字符串 分隔符)成数组() -> 字符串\n\
+                 返回 文本 + \"|\" + 分隔符\n\
+             结束\n\
+             拆分文本(\"a,b\")按(\",\")成数组()",
+            "a,b|,",
+        );
     }
 
     #[test]

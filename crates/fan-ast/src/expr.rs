@@ -361,15 +361,39 @@ impl fmt::Display for MaybeCallExpr {
     }
 }
 
+/// 分段（mixfix）函数调用的段结构，由 parser 在识别到多段调用时填充。
+///
+/// 携带调用本身确定的段名、连接词与各段参数个数，使运行时重建签名无需从
+/// 注册表的 HashMap 中随机取样（同根名重载仅段名不同，随机取样会错分派）。
+/// 与 Go 端 `mixfixCallChain` 携带的信息等价。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MixfixCallInfo {
+    /// 根段名。
+    pub root: String,
+    /// 各段名，`segments[0]` 即根段名。
+    pub segments: Vec<String>,
+    /// 各段连接词，`connectors[0]` 恒为空串。
+    pub connectors: Vec<String>,
+    /// 各段参数个数，长度与 `segments` 一致。
+    pub group_sizes: Vec<usize>,
+}
+
 /// 函数调用 `f(a, b)`。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallExpr {
     pub pos: Position,
     pub callee: Box<Expr>,
     pub args: Vec<Expr>,
-    /// 分段（mixfix）函数调用的根段名，由 parser 在识别到多段调用时填充；
+    /// 分段（mixfix）函数调用的段结构，由 parser 在识别到多段调用时填充；
     /// 普通调用为 `None`。
-    pub mixfix_root: Option<String>,
+    pub mixfix: Option<MixfixCallInfo>,
+}
+
+impl CallExpr {
+    /// 分段调用的根段名；普通调用返回 `None`。
+    pub fn mixfix_root(&self) -> Option<&str> {
+        self.mixfix.as_ref().map(|m| m.root.as_str())
+    }
 }
 
 impl fmt::Display for CallExpr {
@@ -997,7 +1021,7 @@ mod tests {
             pos: pos(),
             callee: Box::new(ident("打印")),
             args: vec![int(1), int(2)],
-            mixfix_root: None,
+            mixfix: None,
         });
         assert_eq!(e.to_string(), "打印(1, 2)");
     }

@@ -166,9 +166,9 @@ pub fn check_mixfix_spacing(prog: &Program) -> Vec<Diagnostic> {
         };
 
         // 紧邻的分段调用在 parser 中被压成扁平 Call（callee 为拼接名 Ident，
-        // 并带 mixfix_root）；此时没有空格问题，只需校验能否匹配到定义。
+        // 并带 mixfix 段信息）；此时没有空格问题，只需校验能否匹配到定义。
         if let Expr::Call(call) = expr {
-            if let Some(root) = &call.mixfix_root {
+            if let Some(root) = call.mixfix_root() {
                 if registry.has_root(root) {
                     if let Expr::Ident(id) = &*call.callee {
                         if !registry.has_full_name(&id.name) {
