@@ -1364,6 +1364,11 @@ impl<'p> Compiler<'p> {
             function_index,
             primitive: m.primitive,
         });
+        // 补发 MakeClosure 让 VM 在模块入口执行期为方法捕获持久 upvalue 并回补到
+        // 共享方法表（跨模块成员访问依赖它解析兄弟顶层名）；方法不是顶层可绑定值，
+        // 随即 Pop 丢弃栈上的闭包对象。
+        self.builder.emit(Opcode::MakeClosure(function_index));
+        self.builder.emit(Opcode::Pop);
         Ok(())
     }
 

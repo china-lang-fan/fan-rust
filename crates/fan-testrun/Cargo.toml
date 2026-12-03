@@ -13,3 +13,5 @@ fan-lexer = { workspace = true }
 fan-object = { workspace = true }
 fan-parser = { workspace = true }
 fan-native = { workspace = true }
+fan-code = { workspace = true }
+fan-vm = { workspace = true }

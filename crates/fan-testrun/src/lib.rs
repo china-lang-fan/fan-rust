@@ -18,6 +18,27 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+mod vm_run;
+
+/// 测试执行引擎：树遍历求值器（默认）或栈式字节码虚拟机。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Engine {
+    #[default]
+    Tree,
+    Vm,
+}
+
+impl Engine {
+    /// 解析引擎名，接受英文与中文取值，与 CLI 的 `--engine` 取值一致。
+    pub fn parse(value: &str) -> Result<Engine, String> {
+        match value {
+            "tree" | "树" => Ok(Engine::Tree),
+            "vm" | "虚拟机" => Ok(Engine::Vm),
+            other => Err(format!("未知引擎：{other}（可选 tree/树 或 vm/虚拟机）")),
+        }
+    }
+}
+
 /// 一个测试用例。
 #[derive(Debug, Clone)]
 pub struct TestCase {
@@ -69,15 +90,23 @@ pub struct Summary {
 pub struct Runner;
 
 impl Runner {
-    /// 在 `target`（文件或目录）下发现并执行测试。
+    /// 在 `target`（文件或目录）下发现并执行测试，使用默认树遍历引擎。
     pub fn run(target: &str) -> Result<Vec<FileResult>, String> {
+        Self::run_with_engine(target, Engine::Tree)
+    }
+
+    /// 在 `target` 下发现并执行测试，显式选择执行引擎。
+    pub fn run_with_engine(target: &str, engine: Engine) -> Result<Vec<FileResult>, String> {
         let root = std::path::absolute(Path::new(target))
             .map_err(|e| format!("路径 {} 无法解析：{}", target, e))?;
         if !root.exists() {
             return Err(format!("目标不存在：{}", target));
         }
         let paths = discover_files(&root);
-        let results: Vec<FileResult> = paths.iter().map(|p| run_file(p)).collect();
+        let results: Vec<FileResult> = paths
+            .iter()
+            .map(|p| run_file_with_engine(p, engine))
+            .collect();
         Ok(results)
     }
 
@@ -141,8 +170,13 @@ pub fn is_test_file(path: &Path) -> bool {
         .any(|suffix| name.ends_with(suffix))
 }
 
-/// 执行单个测试文件。
+/// 执行单个测试文件（默认树遍历引擎）。
 pub fn run_file(path: &Path) -> FileResult {
+    run_file_with_engine(path, Engine::Tree)
+}
+
+/// 以指定引擎执行单个测试文件。
+pub fn run_file_with_engine(path: &Path, engine: Engine) -> FileResult {
     let display = path.to_string_lossy().to_string();
     let source = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -166,6 +200,17 @@ pub fn run_file(path: &Path) -> FileResult {
         };
     }
 
+    // 用例判定是纯语法职责，两引擎共用同一套收集规则。
+    let tests = collect_tests(&program);
+    match engine {
+        Engine::Vm => vm_run::run_file_vm(path, tests),
+        Engine::Tree => run_file_tree(path, &program, tests),
+    }
+}
+
+/// 树遍历引擎的测试执行：整体求值后逐用例无参调用。
+fn run_file_tree(path: &Path, program: &Program, tests: Vec<TestCase>) -> FileResult {
+    let display = path.to_string_lossy().to_string();
     let dir = path
         .parent()
         .map(|p| p.to_string_lossy().to_string())
@@ -175,7 +220,7 @@ pub fn run_file(path: &Path) -> FileResult {
         .set_process_context(display.clone(), Vec::new());
     let mut interp = Interpreter::for_script(rt, default_modules_dirs(&dir), &dir, &display);
 
-    if let Err(e) = interp.run(&program) {
+    if let Err(e) = interp.run(program) {
         return FileResult {
             path: display,
             tests: Vec::new(),
@@ -184,7 +229,6 @@ pub fn run_file(path: &Path) -> FileResult {
         };
     }
 
-    let tests = collect_tests(&program);
     let mut failures = Vec::new();
     for case in &tests {
         if let Err(e) = call_test(&mut interp, case) {
@@ -198,7 +242,7 @@ pub fn run_file(path: &Path) -> FileResult {
     }
     FileResult {
         path: display,
-        tests: tests.clone(),
+        tests,
         failures,
         setup_error: String::new(),
     }
@@ -381,5 +425,68 @@ mod tests {
     fn 目标不存在时报错() {
         let err = Runner::run("绝不存在的目录-凡").unwrap_err();
         assert!(err.contains("目标不存在"), "实际：{}", err);
+    }
+
+    #[test]
+    fn vm引擎通过的函数不计失败() {
+        let dir = temp_dir("vm-pass");
+        let path = write(
+            &dir,
+            "甲_测试.凡",
+            "函数 测试甲()\n    变量 组 = [1, 2]\n    如果 组.长度 不等于 2 那么\n      崩溃了(\"长度不对\")\n    结束\n结束\n",
+        );
+        let result = run_file_with_engine(&path, Engine::Vm);
+        assert_eq!(result.setup_error, "");
+        assert_eq!(result.tests.len(), 1);
+        assert!(result.failures.is_empty(), "{:?}", result.failures);
+        assert!(!result.failed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vm引擎单用例失败被隔离() {
+        let dir = temp_dir("vm-fail");
+        let path = write(
+            &dir,
+            "乙_测试.凡",
+            "函数 测试通过()\n    变量 值 = 1\n结束\n\
+             函数 测试失败()\n    崩溃了(\"故意失败\")\n结束\n",
+        );
+        let result = run_file_with_engine(&path, Engine::Vm);
+        assert_eq!(result.tests.len(), 2);
+        assert_eq!(result.failures.len(), 1, "仅一个用例失败，另一个不受影响");
+        assert_eq!(result.failures[0].name, "测试失败");
+        assert!(
+            result.failures[0].reason.contains("故意失败"),
+            "实际：{}",
+            result.failures[0].reason
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vm引擎解析失败记文件级错误() {
+        let dir = temp_dir("vm-parse");
+        let path = write(&dir, "丙_测试.凡", "变量 = = =\n");
+        let result = run_file_with_engine(&path, Engine::Vm);
+        assert!(!result.setup_error.is_empty(), "应有文件级错误");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 两引擎对同一测试结果一致() {
+        let dir = temp_dir("engines");
+        let path = write(
+            &dir,
+            "丁_测试.凡",
+            "函数 测试数组()\n    变量 组 = [1, 2, 3]\n    如果 组.反转[0] 不等于 3 那么\n      崩溃了(\"反转不对\")\n    结束\n结束\n\
+             函数 测试字典()\n    变量 表 = {\"甲\": 1}\n    如果 表.长度 不等于 1 那么\n      崩溃了(\"字典长度不对\")\n    结束\n结束\n",
+        );
+        let tree = run_file_with_engine(&path, Engine::Tree);
+        let vm = run_file_with_engine(&path, Engine::Vm);
+        assert!(tree.failures.is_empty(), "tree: {:?}", tree.failures);
+        assert!(vm.failures.is_empty(), "vm: {:?}", vm.failures);
+        assert_eq!(tree.tests.len(), vm.tests.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

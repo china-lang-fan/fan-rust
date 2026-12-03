@@ -52,6 +52,37 @@ pub type SharedModules = Rc<RefCell<HashMap<ModuleId, Rc<ModuleChunk>>>>;
 /// 主/子 VM 共享同一张表，使跨模块的分段函数调用也能正确做重载分派。
 pub type SharedMixfixRegistry = Rc<RefCell<HashMap<(String, String), MixfixTarget>>>;
 
+/// 扩展方法（含模型方法）分派目标。
+///
+/// `module_id` + `fn_index` 是链接期即可确定的静态定位（同模块前置引用、入口帧
+/// 仍在栈上时据此回退按帧解析 upvalue）；`closure` 在模块入口执行到该扩展方法的
+/// MakeClosure 时补登，携带已从模块入口帧捕获的持久 upvalue 句柄。跨模块调用时
+/// 被导入模块的入口帧已弹出，只有带上 closure 才能解析方法体里对兄弟顶层名的引用。
+#[derive(Clone)]
+pub struct MethodTarget {
+    pub module_id: ModuleId,
+    pub fn_index: u16,
+    pub closure: Option<Rc<Closure>>,
+}
+
+/// 跨 VM 共享的方法分派表集合。
+///
+/// 三张表原先为 VM 实例私有，子 VM（加载被导入模块）链接的扩展方法主 VM 查不到，
+/// 跨模块成员访问会误报「不支持成员访问」。改为与分段函数表同构的共享结构后，
+/// 主/子 VM 经同一组表解析模型方法、基本类型扩展方法与命名类型扩展方法。
+#[derive(Default)]
+pub struct MethodTables {
+    /// 模型（class）方法表：(类名, 方法名) → 目标。
+    pub method: HashMap<(String, String), MethodTarget>,
+    /// 基本类型扩展方法表：(运行时类型标识, 方法名) → 目标。
+    pub primitive: HashMap<(String, String), MethodTarget>,
+    /// 自定义命名类型扩展方法表：(命名类型名, 方法名) → 目标。
+    pub named: HashMap<(String, String), MethodTarget>,
+}
+
+/// 可共享的方法表句柄。
+pub type SharedMethodTables = Rc<RefCell<MethodTables>>;
+
 /// 已导入模块成员在当前 VM 的裸名回退绑定。
 ///
 /// 多模块导出同名成员时来源累积到 ≥2 即歧义：裸用报错并提示限定访问，
@@ -88,14 +119,9 @@ pub struct Vm<'m> {
     functions: SharedRegistry,
     /// 已创建的模型对象，按类名登记，供 BindClass 解析嵌入模型与构造期查找。
     class_registry: HashMap<String, Rc<fan_object::Class>>,
-    /// 字节码方法表：(类名, 方法名) → (所属模块, 函数表索引)，GetMember 命中时构造绑定闭包。
-    method_registry: HashMap<(String, String), (ModuleId, u16)>,
-    /// 基本类型扩展方法表：(运行时类型标识, 方法名) → (所属模块, 函数表索引)。
-    /// 运行时类型标识取 fan_object::runtime_type_name（如 string/array），命名类型穿透到底层。
-    primitive_method_registry: HashMap<(String, String), (ModuleId, u16)>,
-    /// 自定义命名类型扩展方法表：(命名类型名, 方法名) → (所属模块, 函数表索引)。
-    /// 命名类型方法在成员访问时优先于底层基本类型的同名方法（对齐 tree 查找顺序）。
-    named_method_registry: HashMap<(String, String), (ModuleId, u16)>,
+    /// 跨 VM 共享的方法分派表集合（模型方法 / 基本类型扩展方法 / 命名类型扩展方法）。
+    /// 主/子 VM 共享同一组表，使跨模块成员访问也能解析被导入模块登记的方法。
+    method_tables: SharedMethodTables,
     /// 分段（mixfix）函数分派表：(根段名, 运行时签名) → (所属模块, 函数表索引)。
     /// 链接模块时按各分段函数的声明签名登记，MixfixCall 按实参类型重建签名查表。
     /// 主/子 VM 共享同一张表，支持跨模块分段调用。
@@ -158,9 +184,7 @@ impl<'m> Vm<'m> {
             globals: HashMap::new(),
             functions: VmFunctionRegistry::shared(),
             class_registry: HashMap::new(),
-            method_registry: HashMap::new(),
-            primitive_method_registry: HashMap::new(),
-            named_method_registry: HashMap::new(),
+            method_tables: Rc::new(RefCell::new(MethodTables::default())),
             mixfix_registry: Rc::new(RefCell::new(HashMap::new())),
             imported: HashMap::new(),
             loader: None,
@@ -297,13 +321,18 @@ impl<'m> Vm<'m> {
 
     /// 登记一个模块中全部基本类型扩展方法，按接收者运行时类型标识建索引。
     fn register_primitive_methods(&mut self, id: ModuleId, module: &ModuleChunk) {
+        let mut tables = self.method_tables.borrow_mut();
         for method in &module.methods {
+            let target = MethodTarget {
+                module_id: id,
+                fn_index: method.function_index,
+                closure: None,
+            };
             if method.primitive {
                 if let Some(kind) = fan_object::primitive_kind_from_name(&method.class_name) {
-                    self.primitive_method_registry.insert(
-                        (kind.to_string(), method.method_name.clone()),
-                        (id, method.function_index),
-                    );
+                    tables
+                        .primitive
+                        .insert((kind.to_string(), method.method_name.clone()), target);
                 }
             } else if self
                 .runtime
@@ -312,9 +341,9 @@ impl<'m> Vm<'m> {
                 .is_some()
             {
                 // 自定义命名类型的扩展方法登记在类型自己的名下，成员访问时优先于底层类型。
-                self.named_method_registry.insert(
+                tables.named.insert(
                     (method.class_name.clone(), method.method_name.clone()),
-                    (id, method.function_index),
+                    target,
                 );
             }
         }
@@ -384,6 +413,20 @@ impl<'m> Vm<'m> {
     /// [`Vm::link_main_module`] 把主模块登记到新表。
     pub fn with_shared_mixfix_registry(mut self, registry: SharedMixfixRegistry) -> Self {
         self.mixfix_registry = registry;
+        self
+    }
+
+    /// 暴露共享的方法分派表集合，供加载子模块的子 VM 复用同一组表。
+    pub fn shared_method_tables(&self) -> SharedMethodTables {
+        Rc::clone(&self.method_tables)
+    }
+
+    /// 注入外部共享的方法分派表集合，使子 VM 与主 VM 共享（跨模块方法分派）。
+    ///
+    /// 仅在 `new_unlinked` 装配路径下使用：替换后由调用方执行
+    /// [`Vm::link_main_module`] 把主模块登记到新表。
+    pub fn with_shared_method_tables(mut self, tables: SharedMethodTables) -> Self {
+        self.method_tables = tables;
         self
     }
 
@@ -611,6 +654,56 @@ impl<'m> Vm<'m> {
                         self.mixfix_registry
                             .borrow_mut()
                             .insert((mixfix.root.clone(), mixfix.signature.clone()), target);
+                    }
+                    // 扩展方法：把携带持久 upvalue 的闭包补登到共享方法表，使跨模块
+                    // 成员访问（被导入模块入口帧已弹出）也能解析方法体引用的兄弟顶层名。
+                    let method_entry = self
+                        .module_chunk(module_id)?
+                        .methods
+                        .iter()
+                        .find(|m| m.function_index == index)
+                        .cloned();
+                    if let Some(method) = method_entry {
+                        let closure = Rc::new(Closure {
+                            module_id,
+                            function_index: index,
+                            upvalues: upvalues.clone(),
+                            receiver: None,
+                        });
+                        let target = MethodTarget {
+                            module_id,
+                            fn_index: index,
+                            closure: Some(closure),
+                        };
+                        let mut tables = self.method_tables.borrow_mut();
+                        if method.primitive {
+                            if let Some(kind) =
+                                fan_object::primitive_kind_from_name(&method.class_name)
+                            {
+                                tables
+                                    .primitive
+                                    .insert((kind.to_string(), method.method_name.clone()), target);
+                            }
+                        } else {
+                            // 命名类型扩展方法与模型方法都登记在非 primitive 表：
+                            // 命名类型方法在 named 表，模型自身方法在 method 表。
+                            if self
+                                .runtime
+                                .borrow()
+                                .lookup_named_type(&method.class_name)
+                                .is_some()
+                            {
+                                tables.named.insert(
+                                    (method.class_name.clone(), method.method_name.clone()),
+                                    target,
+                                );
+                            } else {
+                                tables.method.insert(
+                                    (method.class_name.clone(), method.method_name.clone()),
+                                    target,
+                                );
+                            }
+                        }
                     }
                     let value = self
                         .functions
@@ -876,9 +969,13 @@ impl<'m> Vm<'m> {
                     // 基本类型扩展方法在 register_module 链接时另行登记，此处跳过。
                     for method in &module.methods {
                         if method.class_name == class_chunk.name && !method.primitive {
-                            self.method_registry.insert(
+                            self.method_tables.borrow_mut().method.insert(
                                 (method.class_name.clone(), method.method_name.clone()),
-                                (frame_module, method.function_index),
+                                MethodTarget {
+                                    module_id: frame_module,
+                                    fn_index: method.function_index,
+                                    closure: None,
+                                },
                             );
                         }
                     }
@@ -1243,12 +1340,15 @@ impl<'m> Vm<'m> {
         args: Vec<Object>,
     ) -> VmResult<()> {
         let inst = self.new_zero_instance(class)?;
-        if let Some((module_id, fn_index)) = self
-            .method_registry
+        let init_target = self
+            .method_tables
+            .borrow()
+            .method
             .get(&(class.name.clone(), "初始化".to_string()))
-        {
-            let (module_id, fn_index) = (*module_id, *fn_index);
-            let upvalues = self.build_method_upvalues(module_id, fn_index)?;
+            .cloned();
+        if let Some(target) = init_target {
+            let (module_id, fn_index) = (target.module_id, target.fn_index);
+            let upvalues = self.resolve_method_upvalues(&target)?;
             let bound = self.functions.borrow_mut().make_bound_method(
                 module_id,
                 fn_index,
@@ -1438,7 +1538,14 @@ impl<'m> Vm<'m> {
             )));
         }
         self.frames.push(frame);
+        // 同步向 Runtime 压入函数帧，使 `崩溃了` 构造的规范错误能携带调用栈
+        // （对齐树遍历求值器 eval_call 的 push_fn/pop_fn）。位置暂用默认值：
+        // 字节码仅有字节偏移、无偏移→源码行映射，函数名追踪已满足错误栈语义。
+        self.runtime
+            .borrow_mut()
+            .push_fn(name.clone(), fan_ast::Position::default());
         let exec_result = self.execute();
+        self.runtime.borrow_mut().pop_fn();
 
         // 判断是否为 `崩溃了` 触发的栈展开（区别于真实 VM 错误）。
         let is_throw = matches!(&exec_result, Err(e) if e.message == THROW_SENTINEL);
@@ -1520,6 +1627,25 @@ impl<'m> Vm<'m> {
         }
     }
 
+    /// 零参调用一个可调用对象（测试运行器逐用例调用测试函数用），返回其返回值。
+    ///
+    /// 与字节码 `Call 0` 同路径：字节码闭包经闭包身份表解析后以新帧执行，内建函数
+    /// 直接调用。调用结束后从值栈取回返回值，便于调用方断言或仅确认未抛错。
+    pub fn invoke_zero_arg(&mut self, callee: Object) -> VmResult<Object> {
+        let result = self.call_value_zero(callee);
+        let value = self.stack.pop().unwrap_or(Object::Nil);
+        match result {
+            Err(e) if e.message == THROW_SENTINEL => {
+                // 与 run_module 一致：无人 恢复 的崩溃转成对外的规范错误。
+                let thrown = self.pending_throw.clone().unwrap_or(Object::Nil);
+                self.pending_throw = None;
+                Err(VmError::new(format!("未恢复的崩溃：{}", thrown.inspect())))
+            }
+            Err(e) => Err(e),
+            Ok(()) => Ok(value),
+        }
+    }
+
     fn push_call_result(&mut self, values: Vec<Object>) {
         match values.len() {
             0 => self.stack.push(Object::Nil),
@@ -1594,6 +1720,15 @@ impl<'m> Vm<'m> {
     /// 为绑定方法解析 upvalue：方法体引用的模块顶层名最终落到所属模块入口帧的
     /// 局部槽。按编译期描述链，从该入口帧逐个取/建 open 句柄（from_local）或
     /// 透传同帧上一层 upvalue（from_local=false）。
+    /// 解析方法目标的 upvalue：优先用 MakeClosure 时持久化的闭包（跨模块场景，
+    /// 被导入模块入口帧已弹出），缺失时回退按当前栈上模块入口帧解析（同模块前置引用）。
+    fn resolve_method_upvalues(&mut self, target: &MethodTarget) -> VmResult<Vec<Upvalue>> {
+        match &target.closure {
+            Some(closure) => Ok(closure.upvalues.clone()),
+            None => self.build_method_upvalues(target.module_id, target.fn_index),
+        }
+    }
+
     fn build_method_upvalues(
         &mut self,
         module_id: ModuleId,
@@ -1747,11 +1882,9 @@ impl<'m> Vm<'m> {
     /// 沿模型自身与嵌入链查找字节码方法，返回 (模块, 函数索引)。
     /// 与字段提升一致：自身优先，再按嵌入声明顺序深度遍历；命中第一个即返回。
     fn resolve_method(&self, class: &Rc<fan_object::Class>, name: &str) -> Option<(ModuleId, u16)> {
-        if let Some(entry) = self
-            .method_registry
-            .get(&(class.name.clone(), name.to_string()))
-        {
-            return Some(*entry);
+        let tables = self.method_tables.borrow();
+        if let Some(target) = tables.method.get(&(class.name.clone(), name.to_string())) {
+            return Some((target.module_id, target.fn_index));
         }
         for embed in &class.embeds {
             if let Some(entry) = self.resolve_method(embed, name) {
@@ -1827,9 +1960,11 @@ impl<'m> Vm<'m> {
             Object::Instance(inst) => self.resolve_method(&inst.class, name),
             other => {
                 let kind = fan_object::runtime_type_name(other).to_string();
-                self.primitive_method_registry
+                self.method_tables
+                    .borrow()
+                    .primitive
                     .get(&(kind, name.to_string()))
-                    .copied()
+                    .map(|t| (t.module_id, t.fn_index))
             }
         };
         let (module_id, fn_index) = entry?;
@@ -1993,20 +2128,14 @@ impl<'m> Vm<'m> {
     fn get_member(&mut self, object: &Object, name: &str) -> VmResult<Object> {
         // 自定义命名类型的方法优先于底层基本类型同名方法（对齐 tree 查找顺序）。
         if let Object::Named(named) = object {
-            if let Some((module_id, fn_index)) = self
-                .named_method_registry
+            let target = self
+                .method_tables
+                .borrow()
+                .named
                 .get(&(named.type_name.clone(), name.to_string()))
-                .copied()
-            {
-                let upvalues = self.build_method_upvalues(module_id, fn_index)?;
-                let bound = self.functions.borrow_mut().make_bound_method(
-                    module_id,
-                    fn_index,
-                    name,
-                    object.clone(),
-                    upvalues,
-                );
-                return Ok(bound);
+                .cloned();
+            if let Some(target) = target {
+                return self.bind_method_target(object, name, &target);
             }
         }
         match object.unwrap_named() {
@@ -2015,8 +2144,19 @@ impl<'m> Vm<'m> {
                 VmError::new(format!("模块 {} 没有公开成员 {name}", module.borrow().name))
             }),
             Object::Dict(dict) => {
+                // 用户键优先：用户数据不应被内建成员遮蔽（对齐 tree 查找顺序）。
                 if let Some(v) = dict.get(&Object::string(name)) {
                     return Ok(v);
+                }
+                // 键未命中，回退内建成员 长度/键/值。
+                if let Some(builtin) = Self::dict_builtin(&dict, name) {
+                    return Ok(builtin);
+                }
+                // 仍未命中，尝试扩展方法；没有则报与 tree 同构的键错误。
+                if let Some(target) =
+                    self.lookup_primitive_target(&Object::Dict(dict.clone()), name)
+                {
+                    return self.bind_method_target(object, name, &target);
                 }
                 Err(VmError::new(format!("字典不存在键 {name}")))
             }
@@ -2038,42 +2178,88 @@ impl<'m> Vm<'m> {
                 }
                 // 字段未命中，尝试字节码方法：先查自身模型，再沿嵌入链提升查找。
                 if let Some((module_id, fn_index)) = self.resolve_method(&inst.class, name) {
-                    let upvalues = self.build_method_upvalues(module_id, fn_index)?;
-                    let bound = self.functions.borrow_mut().make_bound_method(
+                    let target = MethodTarget {
                         module_id,
                         fn_index,
-                        name,
-                        object.clone(),
-                        upvalues,
-                    );
-                    return Ok(bound);
+                        closure: None,
+                    };
+                    return self.bind_method_target(object, name, &target);
                 }
                 Err(VmError::new(format!(
                     "{} 没有字段或方法 {name}",
                     inst.class.name
                 )))
             }
+            Object::Array(arr) => {
+                // 内建成员优先（长度/反转），未命中再查扩展方法。
+                if let Some(builtin) = Self::array_builtin(&arr, name) {
+                    return Ok(builtin);
+                }
+                let arr_obj = Object::Array(arr.clone());
+                if let Some(target) = self.lookup_primitive_target(&arr_obj, name) {
+                    return self.bind_method_target(object, name, &target);
+                }
+                Err(VmError::new(format!("{} 不支持成员访问", arr_obj.kind())))
+            }
             other => {
-                // 基本类型（字符串/数组等）：内建成员未命中后查扩展方法表，
+                // 基本类型（字符串/整数等）：无内建成员，直接查扩展方法表，
                 // 命中则构造绑定当前接收者的方法闭包。
-                let kind = fan_object::runtime_type_name(&other).to_string();
-                if let Some((module_id, fn_index)) = self
-                    .primitive_method_registry
-                    .get(&(kind, name.to_string()))
-                {
-                    let (module_id, fn_index) = (*module_id, *fn_index);
-                    let upvalues = self.build_method_upvalues(module_id, fn_index)?;
-                    let bound = self.functions.borrow_mut().make_bound_method(
-                        module_id,
-                        fn_index,
-                        name,
-                        object.clone(),
-                        upvalues,
-                    );
-                    return Ok(bound);
+                if let Some(target) = self.lookup_primitive_target(&other, name) {
+                    return self.bind_method_target(object, name, &target);
                 }
                 Err(VmError::new(format!("{} 不支持成员访问", other.kind())))
             }
+        }
+    }
+
+    /// 在基本类型扩展方法表中按运行时类型标识查找目标。
+    fn lookup_primitive_target(&self, value: &Object, name: &str) -> Option<MethodTarget> {
+        let kind = fan_object::runtime_type_name(value).to_string();
+        self.method_tables
+            .borrow()
+            .primitive
+            .get(&(kind, name.to_string()))
+            .cloned()
+    }
+
+    /// 以持久闭包（或按帧回退）解析 upvalue，构造绑定接收者的方法闭包。
+    fn bind_method_target(
+        &mut self,
+        receiver: &Object,
+        name: &str,
+        target: &MethodTarget,
+    ) -> VmResult<Object> {
+        let upvalues = self.resolve_method_upvalues(target)?;
+        let bound = self.functions.borrow_mut().make_bound_method(
+            target.module_id,
+            target.fn_index,
+            name,
+            receiver.clone(),
+            upvalues,
+        );
+        Ok(bound)
+    }
+
+    /// 数组内建成员：`长度` 与 `反转`（倒序后的新数组，不改原数组），对齐 tree `array_builtin`。
+    fn array_builtin(arr: &fan_object::FanArray, name: &str) -> Option<Object> {
+        match name {
+            "长度" => Some(Object::int(arr.len() as i64)),
+            "反转" => Some(Object::array(
+                arr.elements().into_iter().rev().collect::<Vec<_>>(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// 字典内建成员：`长度`/`键`/`值`，对齐 tree `dict_builtin`。
+    fn dict_builtin(dict: &fan_object::FanDict, name: &str) -> Option<Object> {
+        match name {
+            "长度" => Some(Object::int(dict.len() as i64)),
+            "键" => Some(Object::array(dict.keys())),
+            "值" => Some(Object::array(
+                dict.keys().iter().filter_map(|k| dict.get(k)).collect(),
+            )),
+            _ => None,
         }
     }
 

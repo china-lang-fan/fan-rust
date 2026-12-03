@@ -20,8 +20,11 @@ mod vm_function;
 pub use error::{VmError, VmResult};
 pub use loader::ModuleLoader;
 pub use upvalue::ModuleId;
-pub use vm::{SharedMixfixRegistry, SharedModules, Vm, MAIN_MODULE};
-pub use vm_function::SharedRegistry;
+pub use vm::{
+    MethodTables, MethodTarget, SharedMethodTables, SharedMixfixRegistry, SharedModules, Vm,
+    MAIN_MODULE,
+};
+pub use vm_function::{SharedRegistry, VmFunctionRegistry};
 
 #[cfg(test)]
 mod tests {
@@ -1182,5 +1185,219 @@ mod tests {
                    结束\n\
                    在(5)上加(3)";
         assert_eq!(run_source(src).unwrap(), Object::Int(53));
+    }
+
+    #[test]
+    fn 数组内建成员长度与反转() {
+        match run_source("变量 组 = [1, 2, 3]\n[组.长度, 组.反转]").unwrap() {
+            Object::Array(a) => {
+                let got = a.0.borrow().clone();
+                assert_eq!(got[0], Object::Int(3));
+                match &got[1] {
+                    Object::Array(rev) => assert_eq!(
+                        *rev.0.borrow(),
+                        vec![Object::Int(3), Object::Int(2), Object::Int(1)]
+                    ),
+                    other => panic!("期望反转数组，实际 {other:?}"),
+                }
+            }
+            other => panic!("期望数组，实际 {other:?}"),
+        }
+        // 反转不改原数组。
+        assert_eq!(
+            run_source("变量 组 = [1, 2]\n组.反转\n组").unwrap(),
+            Object::array(vec![Object::Int(1), Object::Int(2)])
+        );
+    }
+
+    #[test]
+    fn 字典内建成员长度键值且用户键优先() {
+        let len = run_source("变量 表 = {\"甲\": 1, \"乙\": 2}\n表.长度").unwrap();
+        assert_eq!(len, Object::Int(2));
+        match run_source("变量 表 = {\"甲\": 1, \"乙\": 2}\n表.键").unwrap() {
+            Object::Array(a) => assert_eq!(
+                *a.0.borrow(),
+                vec![Object::string("甲"), Object::string("乙")]
+            ),
+            other => panic!("期望键数组，实际 {other:?}"),
+        }
+        assert_eq!(
+            run_source("变量 表 = {\"甲\": 1, \"乙\": 2}\n表.值").unwrap(),
+            Object::array(vec![Object::Int(1), Object::Int(2)])
+        );
+        // 用户键优先于同名内建成员。
+        assert_eq!(
+            run_source("变量 表 = {\"长度\": 99}\n表.长度").unwrap(),
+            Object::Int(99)
+        );
+        // 无此用户键时回退内建成员。
+        assert_eq!(
+            run_source("变量 表 = {\"甲\": 1}\n表.长度").unwrap(),
+            Object::Int(1)
+        );
+    }
+
+    /// 内存版模块加载器：把路径映射到源码，仿照 fan-cli 的 FsModuleLoader 在
+    /// 主/子 VM 间共享运行时、闭包表、模块表、分段表与方法表，用于跨成员分派测试。
+    struct MemoryLoader {
+        sources: std::collections::HashMap<String, String>,
+        runtime: Rc<RefCell<Runtime>>,
+        registry: SharedRegistry,
+        modules: SharedModules,
+        mixfix: SharedMixfixRegistry,
+        methods: SharedMethodTables,
+        next_id: Rc<RefCell<ModuleId>>,
+    }
+
+    impl MemoryLoader {
+        fn new(
+            sources: std::collections::HashMap<String, String>,
+            runtime: Rc<RefCell<Runtime>>,
+            registry: SharedRegistry,
+            modules: SharedModules,
+            mixfix: SharedMixfixRegistry,
+            methods: SharedMethodTables,
+        ) -> Self {
+            MemoryLoader {
+                sources,
+                runtime,
+                registry,
+                modules,
+                mixfix,
+                methods,
+                next_id: Rc::new(RefCell::new(1)),
+            }
+        }
+
+        fn child(&self) -> Self {
+            MemoryLoader {
+                sources: self.sources.clone(),
+                runtime: Rc::clone(&self.runtime),
+                registry: Rc::clone(&self.registry),
+                modules: Rc::clone(&self.modules),
+                mixfix: Rc::clone(&self.mixfix),
+                methods: Rc::clone(&self.methods),
+                next_id: Rc::clone(&self.next_id),
+            }
+        }
+    }
+
+    impl ModuleLoader for MemoryLoader {
+        fn load(&mut self, path: &str) -> VmResult<Object> {
+            let source = self
+                .sources
+                .get(path)
+                .ok_or_else(|| VmError::new(format!("测试加载器找不到模块 {path}")))?;
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "子模块解析错误：{errors:?}");
+            let chunk = compile_program(&program).expect("子模块编译应成功");
+            let id = {
+                let mut next = self.next_id.borrow_mut();
+                let id = *next;
+                *next += 1;
+                id
+            };
+            self.modules.borrow_mut().insert(id, Rc::new(chunk.clone()));
+            let exports = chunk.exports.clone();
+            let top_slots = chunk.top_slots.clone();
+
+            let mut vm = Vm::new_unlinked(id, &chunk, Rc::clone(&self.runtime))
+                .with_shared_registry(Rc::clone(&self.registry))
+                .with_shared_modules(Rc::clone(&self.modules))
+                .with_shared_mixfix_registry(Rc::clone(&self.mixfix))
+                .with_shared_method_tables(Rc::clone(&self.methods))
+                .with_loader(Box::new(self.child()));
+            vm.link_module(id, &chunk);
+            let base = vm.slots_len();
+            vm.run_module(id)?;
+
+            let mut module = fan_object::ModuleValue::new(path);
+            for export in &exports {
+                if let Some((_, slot)) = top_slots.iter().find(|(n, _)| n == export) {
+                    let value = vm.entry_slot(base, *slot);
+                    module.set(export.clone(), value);
+                }
+            }
+            Ok(Object::Module(Rc::new(RefCell::new(module))))
+        }
+    }
+
+    /// 用内存加载器跑「主模块 + 若干子模块源码」，返回主模块入口结果。
+    fn run_with_modules(
+        main: &str,
+        sources: std::collections::HashMap<String, String>,
+    ) -> Result<Object, VmError> {
+        let (program, errors) = parse_program(main);
+        assert!(errors.is_empty(), "主模块解析错误：{errors:?}");
+        let module = compile_program(&program).expect("主模块编译应成功");
+        let runtime = Rc::new(RefCell::new(Runtime::new()));
+        fan_native::register_natives(&mut runtime.borrow_mut());
+        let vm = Vm::new_unlinked(MAIN_MODULE, &module, runtime.clone());
+        let registry = vm.shared_registry();
+        let modules = vm.shared_modules();
+        let mixfix = vm.shared_mixfix_registry();
+        let methods = vm.shared_method_tables();
+        let loader = MemoryLoader::new(
+            sources,
+            runtime,
+            Rc::clone(&registry),
+            Rc::clone(&modules),
+            Rc::clone(&mixfix),
+            Rc::clone(&methods),
+        );
+        let mut vm = vm
+            .with_shared_registry(registry)
+            .with_shared_modules(modules)
+            .with_shared_mixfix_registry(mixfix)
+            .with_shared_method_tables(methods)
+            .with_loader(Box::new(loader));
+        vm.link_main_module();
+        vm.run()
+    }
+
+    #[test]
+    fn 跨模块基本类型扩展方法可解析且捕获upvalue() {
+        let mut sources = std::collections::HashMap::new();
+        sources.insert(
+            "字符串扩展".to_string(),
+            "变量 前缀 = \"前缀:\"\n\
+             定义 字符串 的 方法 加盖() -> 字符串\n 返回 前缀 加 自己\n结束\n\
+             公开 函数 占位() -> 整数\n 返回 1\n结束\n"
+                .to_string(),
+        );
+        let main = "导入 \"字符串扩展\" 作为 扩\n\"abc\".加盖()";
+        assert_eq!(
+            run_with_modules(main, sources).unwrap(),
+            Object::string("前缀:abc")
+        );
+    }
+
+    #[test]
+    fn 跨模块命名类型扩展方法可解析() {
+        let mut sources = std::collections::HashMap::new();
+        sources.insert(
+            "命名扩展".to_string(),
+            "定义 类型 标识 为 整数\n\
+             定义 标识 的 方法 翻倍() -> 整数\n 返回 自己 乘 2\n结束\n\
+             公开 函数 造(整数 x) -> 标识\n 返回 标识(x)\n结束\n"
+                .to_string(),
+        );
+        let main = "导入 \"命名扩展\" 作为 扩\n变量 标 = 扩.造(21)\n标.翻倍()";
+        assert_eq!(run_with_modules(main, sources).unwrap(), Object::Int(42));
+    }
+
+    #[test]
+    fn 崩溃恢复后规范错误携带非空调用栈() {
+        // 回归：VM 调用字节码函数时未向 Runtime 压函数帧，导致 崩溃了 的错误
+        // 调用栈恒为空，与树遍历求值器不一致。
+        let src = "变量 恢复到 = 空\n\
+                   函数 执行()\n\
+                   稍后 函数()\n 恢复到 = 恢复()\n 结束\n\
+                   崩溃了(\"磁盘满\")\n结束\n\
+                   执行()\n 恢复到.调用栈";
+        match run_source(src).unwrap() {
+            Object::Array(frames) => assert!(!frames.0.borrow().is_empty(), "调用栈不应为空"),
+            other => panic!("期望调用栈数组，实际 {other:?}"),
+        }
     }
 }

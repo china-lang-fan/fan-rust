@@ -96,8 +96,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
             run_file(path, &script_args, engine)
         }
         "测试" | "test" => {
-            let target = args.get(1).map(|s| s.as_str()).unwrap_or(".");
-            run_tests(target)
+            let (engine, positional) = split_engine_args(&args[1..])?;
+            let target = positional.first().map(|s| s.as_str()).unwrap_or(".");
+            run_tests(target, engine)
         }
         "检查" | "check" => {
             let target = args.get(1).map(|s| s.as_str()).unwrap_or(".");
@@ -128,7 +129,7 @@ fn usage_text() -> String {
          \n\
           用法：\n\
           \x20 fan 运行 <脚本.凡> [--engine=tree|vm] [参数...]   执行脚本（默认 tree 引擎，vm 为字节码虚拟机）\n\
-          \x20 fan 测试 [目录或文件]          执行 *_测试.凡 中的测试函数\n\
+          \x20 fan 测试 [目录或文件] [--engine=tree|vm]  执行 *_测试.凡 中的测试函数（默认 tree 引擎）\n\
           \x20 fan 检查 [目录或文件]          静态检查（不运行），报告未定义名、坏导入等\n\
           \x20 fan 交互                      进入交互式求值（REPL）\n\
           \x20 fan 模块 <动作> [参数]         管理 git 源依赖（init/add/install/remove/tidy）\n\
@@ -188,17 +189,20 @@ fn run_vm(
     let registry = vm.shared_registry();
     let modules = vm.shared_modules();
     let mixfix = vm.shared_mixfix_registry();
+    let methods = vm.shared_method_tables();
     let loader = FsModuleLoader::new(
         script_dir,
         Rc::clone(&rt),
         Rc::clone(&registry),
         Rc::clone(&modules),
         Rc::clone(&mixfix),
+        Rc::clone(&methods),
     );
     let mut vm = vm
         .with_shared_registry(registry)
         .with_shared_modules(modules)
         .with_shared_mixfix_registry(mixfix)
+        .with_shared_method_tables(methods)
         .with_loader(Box::new(loader));
     vm.link_main_module();
     vm.run().map_err(|e| e.to_string())?;
@@ -206,8 +210,12 @@ fn run_vm(
 }
 
 /// 执行目录下的测试文件。
-fn run_tests(target: &str) -> Result<(), String> {
-    let results = fan_testrun::Runner::run(target)?;
+fn run_tests(target: &str, engine: Engine) -> Result<(), String> {
+    let test_engine = match engine {
+        Engine::Tree => fan_testrun::Engine::Tree,
+        Engine::Vm => fan_testrun::Engine::Vm,
+    };
+    let results = fan_testrun::Runner::run_with_engine(target, test_engine)?;
     for r in &results {
         println!("{}", r.path);
         if !r.setup_error.is_empty() {

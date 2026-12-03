@@ -37,7 +37,7 @@ pub fn apply_binary(op: &str, left: Object, right: Object) -> VmResult<Object> {
         "-" | "减" => arithmetic(op, left, right),
         "*" | "乘" => arithmetic(op, left, right),
         "/" | "除" => arithmetic(op, left, right),
-        "%" | "模" => arithmetic(op, left, right),
+        "%" | "模" | "取余" => arithmetic(op, left, right),
         "==" | "等于" => Ok(Object::Bool(objects_equal(&left, &right))),
         "!=" | "不等于" => Ok(Object::Bool(!objects_equal(&left, &right))),
         "<" | "小于" | ">" | "大于" | "<=" | "小于等于" | ">=" | "大于等于" => {
@@ -208,7 +208,7 @@ fn arithmetic(op: &str, left: Object, right: Object) -> VmResult<Object> {
                 }
                 a.wrapping_div(b)
             }
-            "%" | "模" => {
+            "%" | "模" | "取余" => {
                 if b == 0 {
                     return Err(VmError::new("整数模零"));
                 }
@@ -224,7 +224,7 @@ fn arithmetic(op: &str, left: Object, right: Object) -> VmResult<Object> {
         "-" | "减" => a - b,
         "*" | "乘" => a * b,
         "/" | "除" => a / b,
-        "%" | "模" => a % b,
+        "%" | "模" | "取余" => a % b,
         _ => unreachable!("算术运算分支已限定"),
     };
     Ok(Object::Float(value))
@@ -256,8 +256,51 @@ fn compare(op: &str, left: Object, right: Object) -> VmResult<Object> {
     Ok(Object::Bool(result))
 }
 
+/// 相等判定，对齐树遍历求值器 `operators::eq`：
+/// - 命名类型先解包；
+/// - 空值只与空值相等（与非空值比较返回不相等而非报错）；
+/// - 整数族（整数/字节）按数值跨类型相等，整数族与字符按码点相等；
+/// - 其余同类型按结构相等，不同类型不相等。
 fn objects_equal(left: &Object, right: &Object) -> bool {
-    left == right
+    let l = left.unwrap_named();
+    let r = right.unwrap_named();
+
+    if matches!(l, Object::Nil) || matches!(r, Object::Nil) {
+        return matches!(l, Object::Nil) && matches!(r, Object::Nil);
+    }
+
+    // 整数族（整数/字节）按数值比较。
+    if let (Some(lv), Some(rv)) = (int_family(&l), int_family(&r)) {
+        return lv == rv;
+    }
+    // 整数族与字符按码点比较。
+    if let Some(lv) = int_family(&l) {
+        if let Object::Char(c) = &r {
+            return lv == *c as i64;
+        }
+        return false;
+    }
+    if let Object::Char(c) = &l {
+        if let Some(rv) = int_family(&r) {
+            return *c as i64 == rv;
+        }
+    }
+
+    // 类型不同即不相等（tree 对异类比较报错；布尔上下文 `!=` 下 VM 统一返回不相等，
+    // 避免在断言等场景因类型差异抛错，保持与同类型结构相等分支一致的布尔语义）。
+    if l.kind() != r.kind() {
+        return false;
+    }
+    l == r
+}
+
+/// 整数族取值：整数与字节（命名类型已由调用方解包）。
+fn int_family(value: &Object) -> Option<i64> {
+    match value {
+        Object::Int(v) => Some(*v),
+        Object::Byte(v) => Some(*v as i64),
+        _ => None,
+    }
 }
 
 fn is_truthy(value: &Object) -> bool {
@@ -294,6 +337,52 @@ mod tests {
     fn 除零与非数值报错() {
         assert!(apply_binary("/", Object::int(1), Object::int(0)).is_err());
         assert!(apply_unary("负", Object::string("x")).is_err());
+    }
+
+    #[test]
+    fn 中文取余运算符与百分号等价() {
+        // 回归：VM 原先只识别 `%`/`模`，标准库使用的中文 `取余` 落到「不支持的运算符」。
+        assert_eq!(
+            apply_binary("取余", Object::int(7), Object::int(3)).unwrap(),
+            Object::Int(1)
+        );
+        assert_eq!(
+            apply_binary("%", Object::int(7), Object::int(3)).unwrap(),
+            Object::Int(1)
+        );
+        assert!(apply_binary("取余", Object::int(1), Object::int(0)).is_err());
+    }
+
+    #[test]
+    fn 整数族跨类型按数值相等且空值规则对齐tree() {
+        // 字节与整数按码点数值相等（对齐 tree operators::eq）。
+        assert_eq!(
+            apply_binary("==", Object::Byte(200), Object::int(200)).unwrap(),
+            Object::Bool(true)
+        );
+        assert_eq!(
+            apply_binary("!=", Object::Byte(200), Object::int(200)).unwrap(),
+            Object::Bool(false)
+        );
+        // 字符与整数按码点相等。
+        assert_eq!(
+            apply_binary("==", Object::Char('A'), Object::int(65)).unwrap(),
+            Object::Bool(true)
+        );
+        // 空值只与空值相等；与非空值比较为不相等而非报错。
+        assert_eq!(
+            apply_binary("!=", Object::Nil, Object::int(1)).unwrap(),
+            Object::Bool(true)
+        );
+        assert_eq!(
+            apply_binary("==", Object::Nil, Object::Nil).unwrap(),
+            Object::Bool(true)
+        );
+        // 不同类型（非整数族）不相等。
+        assert_eq!(
+            apply_binary("==", Object::string("1"), Object::int(1)).unwrap(),
+            Object::Bool(false)
+        );
     }
 
     #[test]
