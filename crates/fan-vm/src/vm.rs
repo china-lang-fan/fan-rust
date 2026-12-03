@@ -139,6 +139,11 @@ pub struct Vm<'m> {
     /// 函数帧 `返回` 使帧深度回落到该边界时，本次嵌套驱动即收口；正常 `execute`
     /// 顶层运行时此值为 0，入口帧只由 `Halt` 终止、不会走 `返回` 分支。
     drive_floor: usize,
+    /// 协程/管道等并发资源的线程私有登记表：句柄 id → 真实管道/fiber。
+    /// 阶段 A 单线程，不引入 Send/Sync；object 层句柄仅存种类与 id。
+    /// 任务组 3/4 的 Spawn 与管道原生接入后开始读写，此前允许未读。
+    #[allow(dead_code)]
+    resources: crate::scheduler::ResourceTable,
     /// 主模块借用的生命周期标记（兼容既有 `Vm::new(&module, ..)` 签名）。
     _marker: std::marker::PhantomData<&'m ()>,
 }
@@ -195,6 +200,7 @@ impl<'m> Vm<'m> {
             loader: None,
             pending_throw: None,
             drive_floor: 0,
+            resources: crate::scheduler::ResourceTable::new(),
             _marker: std::marker::PhantomData,
         }
     }

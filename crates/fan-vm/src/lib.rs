@@ -12,6 +12,7 @@ mod error;
 mod frame;
 mod loader;
 mod ops;
+mod scheduler;
 mod upvalue;
 mod value;
 mod vm;

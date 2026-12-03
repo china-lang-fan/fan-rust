@@ -261,6 +261,8 @@ pub fn eq(pos: Position, left: &Object, right: &Object) -> Result<Object, FanErr
         (Object::Error(a), Object::Error(b)) => {
             Ok(Object::Bool(a.borrow().message == b.borrow().message))
         }
+        // 句柄按 id 判等（与 Object 的 PartialEq 语义一致），支撑管道/任务句柄比较。
+        (Object::Handle(a), Object::Handle(b)) => Ok(Object::Bool(a.id() == b.id())),
         _ => Err(FanError::at(format!("不支持 {} 比较", l.kind()), pos)),
     }
 }
@@ -605,6 +607,17 @@ mod tests {
     fn 不同类型比较报错() {
         let err = eq(P, &i(1), &Object::Str(std::rc::Rc::from("x"))).unwrap_err();
         assert_eq!(err.message, "不同类型不可比较：整数 与 字符串");
+    }
+
+    #[test]
+    fn 句柄按编号判等() {
+        use fan_object::{HandleKind, HandleValue};
+        use std::rc::Rc;
+        let a = Object::Handle(Rc::new(HandleValue::new(HandleKind::Channel)));
+        let same = a.clone();
+        let b = Object::Handle(Rc::new(HandleValue::new(HandleKind::Task)));
+        assert_eq!(eq(P, &a, &same).unwrap(), Object::Bool(true));
+        assert_eq!(eq(P, &a, &b).unwrap(), Object::Bool(false));
     }
 
     #[test]

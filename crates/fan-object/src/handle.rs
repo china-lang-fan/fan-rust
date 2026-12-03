@@ -27,6 +27,10 @@ pub enum HandleKind {
     Memory,
     /// 结构体 C ABI 布局描述（不含任何原生内存，仅字段偏移/大小元数据）。
     Layout,
+    /// 协程间通信的管道（channel），真实缓冲由 fan-vm 调度器按 id 登记。
+    Channel,
+    /// 一个被 `启动` 派生的协程任务（fiber），其执行态由 fan-vm 调度器按 id 登记。
+    Task,
 }
 
 impl HandleKind {
@@ -37,6 +41,8 @@ impl HandleKind {
             HandleKind::Symbol => "符号",
             HandleKind::Memory => "内存",
             HandleKind::Layout => "布局",
+            HandleKind::Channel => "管道",
+            HandleKind::Task => "任务",
         }
     }
 }
@@ -118,6 +124,20 @@ mod tests {
         assert_eq!(HandleKind::Symbol.label(), "符号");
         assert_eq!(HandleKind::Memory.label(), "内存");
         assert_eq!(HandleKind::Layout.label(), "布局");
+        assert_eq!(HandleKind::Channel.label(), "管道");
+        assert_eq!(HandleKind::Task.label(), "任务");
+    }
+
+    #[test]
+    fn 管道与任务句柄按编号判等() {
+        let ch = HandleValue::new(HandleKind::Channel);
+        let task = HandleValue::new(HandleKind::Task);
+        assert_eq!(ch.kind(), HandleKind::Channel);
+        assert_eq!(task.kind(), HandleKind::Task);
+        assert_ne!(ch, task);
+        assert_eq!(ch.clone(), ch);
+        assert!(ch.to_string().starts_with("句柄(管道#"));
+        assert!(task.to_string().starts_with("句柄(任务#"));
     }
 
     #[test]
