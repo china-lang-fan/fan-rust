@@ -14,8 +14,8 @@ use fan_object::{Builtin, Object, Runtime, TagContextValue};
 
 use crate::error::{VmError, VmResult};
 
-/// 函数调用帧最大嵌套深度。`invoke_bytecode_function` 会嵌套调用 `execute`，
-/// 每层凡函数调用对应一帧原生栈，超过上限即报 VM 错误而不是栈溢出 abort。
+/// 函数调用帧最大嵌套深度。`enter_call_frame` 建帧前检查当前帧深度，
+/// 超过上限即报 VM 错误而不是栈溢出 abort。
 /// 与 tree 引擎的 MAX_CALL_DEPTH 保持一致。
 pub const MAX_FRAME_DEPTH: usize = 40;
 use crate::frame::Frame;
@@ -134,6 +134,11 @@ pub struct Vm<'m> {
     /// 当前沿调用栈传播的崩溃值（`崩溃了` 抛出的规范错误对象）。
     /// 栈展开期间一直保留，直到某帧 `稍后` 中的 `恢复()` 取走（置回 None）。
     pending_throw: Option<Object>,
+    /// 当前驱动循环（[`Vm::run_to_depth`]）允许下探的最低帧深度边界。
+    ///
+    /// 函数帧 `返回` 使帧深度回落到该边界时，本次嵌套驱动即收口；正常 `execute`
+    /// 顶层运行时此值为 0，入口帧只由 `Halt` 终止、不会走 `返回` 分支。
+    drive_floor: usize,
     /// 主模块借用的生命周期标记（兼容既有 `Vm::new(&module, ..)` 签名）。
     _marker: std::marker::PhantomData<&'m ()>,
 }
@@ -189,6 +194,7 @@ impl<'m> Vm<'m> {
             imported: HashMap::new(),
             loader: None,
             pending_throw: None,
+            drive_floor: 0,
             _marker: std::marker::PhantomData,
         }
     }
@@ -501,680 +507,701 @@ impl<'m> Vm<'m> {
         None
     }
 
+    /// 顶层执行入口：持续取指直到入口帧遇到 `Halt`，返回值栈顶结果。
+    ///
+    /// 帧循环化后函数调用不再递归本方法：调用指令只 `enter_call_frame` 建帧，
+    /// 由本循环的后续迭代驱动新帧；`返回` 经 `handle_frame_return` 就地弹帧。
     fn execute(&mut self) -> VmResult<Object> {
         loop {
-            let chunk = self.current_chunk().clone();
-            let offset = self.frames.last().expect("帧存在").ip;
-            let byte = *chunk
-                .code
-                .get(offset)
-                .ok_or_else(|| VmError::new("指令流意外结束，缺少 Halt/Return"))?;
-            let template = Opcode::from_code(byte)
-                .ok_or_else(|| VmError::new(format!("未知操作码 {byte}")).at(offset, None))?;
-            self.frames.last_mut().expect("帧存在").ip += 1;
+            // 入口帧的 Halt 终结整次执行；其余控制流（含调用/返回/抛出）都在 steps 内消化。
+            let is_halt = {
+                let chunk = self.current_chunk().clone();
+                let frame = self.frames.last().expect("帧存在");
+                matches!(
+                    chunk.code.get(frame.ip).and_then(|b| Opcode::from_code(*b)),
+                    Some(Opcode::Halt)
+                )
+            };
+            if is_halt {
+                // 消费掉 Halt 指令，保持 ip 语义与旧实现一致。
+                self.frames.last_mut().expect("帧存在").ip += 1;
+                return Ok(self.stack.last().cloned().unwrap_or(Object::Nil));
+            }
+            self.execute_steps()?;
+        }
+    }
 
-            match template {
-                Opcode::Halt => {
-                    return Ok(self.stack.last().cloned().unwrap_or(Object::Nil));
-                }
-                Opcode::Const(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let value = chunk
-                        .constants
-                        .get(idx)
-                        .map(const_to_object)
-                        .ok_or_else(|| VmError::new(format!("常量索引 {idx} 越界")))?;
+    /// 执行单条指令（取指-译码-分派）。函数调用在此建帧并由外层循环驱动，
+    /// `返回`/抛出在此就地弹帧或展开，不再沿 Rust 调用栈递归。
+    fn execute_steps(&mut self) -> VmResult<()> {
+        let chunk = self.current_chunk().clone();
+        let offset = self.frames.last().expect("帧存在").ip;
+        let byte = *chunk
+            .code
+            .get(offset)
+            .ok_or_else(|| VmError::new("指令流意外结束，缺少 Halt/Return"))?;
+        let template = Opcode::from_code(byte)
+            .ok_or_else(|| VmError::new(format!("未知操作码 {byte}")).at(offset, None))?;
+        self.frames.last_mut().expect("帧存在").ip += 1;
+
+        match template {
+            Opcode::Halt => {
+                // Halt 由顶层 execute 预判处理；走到这里说明在嵌套驱动中遇到，
+                // 直接返回，交由调用方按帧深度判定收口。
+                return Ok(());
+            }
+            Opcode::Const(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let value = chunk
+                    .constants
+                    .get(idx)
+                    .map(const_to_object)
+                    .ok_or_else(|| VmError::new(format!("常量索引 {idx} 越界")))?;
+                self.stack.push(value);
+            }
+            Opcode::Pop => {
+                self.stack
+                    .pop()
+                    .ok_or_else(|| VmError::new("Pop 时值栈为空"))?;
+            }
+            Opcode::Dup => {
+                let top = self
+                    .stack
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| VmError::new("Dup 时值栈为空"))?;
+                self.stack.push(top);
+            }
+            Opcode::LoadLocal(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let base = self.frames.last().expect("帧存在").slot_base;
+                let value = self.slots.get(base + idx).cloned().unwrap_or(Object::Nil);
+                self.stack.push(value);
+            }
+            Opcode::StoreLocal(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let value = self
+                    .stack
+                    .pop()
+                    .ok_or_else(|| VmError::new("StoreLocal 时值栈为空"))?;
+                let base = self.frames.last().expect("帧存在").slot_base;
+                self.set_slot(base, idx, value);
+            }
+            Opcode::LoadGlobal(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let name = self.string_const(&chunk, idx)?;
+                if let Some(value) = self.globals.get(&name).cloned() {
                     self.stack.push(value);
-                }
-                Opcode::Pop => {
-                    self.stack
-                        .pop()
-                        .ok_or_else(|| VmError::new("Pop 时值栈为空"))?;
-                }
-                Opcode::Dup => {
-                    let top = self
-                        .stack
-                        .last()
-                        .cloned()
-                        .ok_or_else(|| VmError::new("Dup 时值栈为空"))?;
-                    self.stack.push(top);
-                }
-                Opcode::LoadLocal(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let base = self.frames.last().expect("帧存在").slot_base;
-                    let value = self.slots.get(base + idx).cloned().unwrap_or(Object::Nil);
-                    self.stack.push(value);
-                }
-                Opcode::StoreLocal(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let value = self
-                        .stack
-                        .pop()
-                        .ok_or_else(|| VmError::new("StoreLocal 时值栈为空"))?;
-                    let base = self.frames.last().expect("帧存在").slot_base;
-                    self.set_slot(base, idx, value);
-                }
-                Opcode::LoadGlobal(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let name = self.string_const(&chunk, idx)?;
-                    if let Some(value) = self.globals.get(&name).cloned() {
-                        self.stack.push(value);
-                    } else if let Some(entry) = self.imported.get(&name) {
-                        // 导入模块成员回退层：歧义裸用时报错，提示限定访问。
-                        if entry.is_ambiguous() {
-                            return Err(VmError::new(format!(
-                                "名字 {} 在模块 [{}] 中冲突，请用 模块名.{} 限定访问",
-                                name,
-                                entry.sources.join("、"),
-                                name
-                            )));
-                        }
-                        self.stack.push(entry.value.clone());
-                    } else if let Some(builtin) = self.resolve_native(&name) {
-                        self.stack.push(Object::Builtin(builtin));
-                    } else {
-                        return Err(VmError::new(format!("未定义的名字：{name}")));
+                } else if let Some(entry) = self.imported.get(&name) {
+                    // 导入模块成员回退层：歧义裸用时报错，提示限定访问。
+                    if entry.is_ambiguous() {
+                        return Err(VmError::new(format!(
+                            "名字 {} 在模块 [{}] 中冲突，请用 模块名.{} 限定访问",
+                            name,
+                            entry.sources.join("、"),
+                            name
+                        )));
                     }
+                    self.stack.push(entry.value.clone());
+                } else if let Some(builtin) = self.resolve_native(&name) {
+                    self.stack.push(Object::Builtin(builtin));
+                } else {
+                    return Err(VmError::new(format!("未定义的名字：{name}")));
                 }
-                Opcode::StoreGlobal(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let name = self.string_const(&chunk, idx)?;
-                    let value = self
-                        .stack
-                        .pop()
-                        .ok_or_else(|| VmError::new("StoreGlobal 时值栈为空"))?;
-                    self.globals.insert(name, value);
-                }
-                Opcode::Jump(_) => {
-                    let target = self.read_u32(&chunk)? as usize;
+            }
+            Opcode::StoreGlobal(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let name = self.string_const(&chunk, idx)?;
+                let value = self
+                    .stack
+                    .pop()
+                    .ok_or_else(|| VmError::new("StoreGlobal 时值栈为空"))?;
+                self.globals.insert(name, value);
+            }
+            Opcode::Jump(_) => {
+                let target = self.read_u32(&chunk)? as usize;
+                self.frames.last_mut().expect("帧存在").ip = target;
+            }
+            Opcode::JumpIfFalse(_) | Opcode::JumpIfTrue(_) => {
+                let target = self.read_u32(&chunk)? as usize;
+                let cond = self
+                    .stack
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| VmError::new("条件跳转时值栈为空"))?;
+                let truthy = is_truthy(&cond);
+                let take = matches!(template, Opcode::JumpIfTrue(_)) == truthy
+                    || matches!(template, Opcode::JumpIfFalse(_)) && !truthy;
+                if take {
                     self.frames.last_mut().expect("帧存在").ip = target;
                 }
-                Opcode::JumpIfFalse(_) | Opcode::JumpIfTrue(_) => {
-                    let target = self.read_u32(&chunk)? as usize;
-                    let cond = self
-                        .stack
-                        .last()
-                        .cloned()
-                        .ok_or_else(|| VmError::new("条件跳转时值栈为空"))?;
-                    let truthy = is_truthy(&cond);
-                    let take = matches!(template, Opcode::JumpIfTrue(_)) == truthy
-                        || matches!(template, Opcode::JumpIfFalse(_)) && !truthy;
-                    if take {
-                        self.frames.last_mut().expect("帧存在").ip = target;
-                    }
+            }
+            Opcode::Return => {
+                let result = self.stack.last().cloned().unwrap_or(Object::Nil);
+                self.handle_frame_return(result, false)?;
+            }
+            Opcode::ReturnLocal(_) => {
+                let slot = self.read_u16(&chunk)? as usize;
+                let frame = self.frames.last().ok_or_else(|| VmError::new("无调用帧"))?;
+                let abs = frame.slot_base + slot;
+                // 记录返回值来源槽：帧退出执行完 稍后 后据此重读，纳入 defer 改写。
+                self.frames.last_mut().expect("帧存在").return_slot = Some(abs);
+                let result = self.slots.get(abs).cloned().unwrap_or(Object::Nil);
+                self.handle_frame_return(result, false)?;
+            }
+            Opcode::MakeClosure(_) => {
+                let index = self.read_u16(&chunk)?;
+                let module_id = self
+                    .frames
+                    .last()
+                    .map(|f| f.module_id)
+                    .unwrap_or(MAIN_MODULE);
+                let func = self
+                    .module_chunk(module_id)?
+                    .functions
+                    .get(index as usize)
+                    .cloned()
+                    .ok_or_else(|| VmError::new(format!("函数表索引 {index} 越界")))?;
+                // 按编译期描述逐个解析 upvalue：来自外层局部槽则取/建 open 句柄，
+                // 来自外层 upvalue 则直接复用同一句柄，保证跨层共享同一存储。
+                let mut upvalues: Vec<Upvalue> = Vec::with_capacity(func.upvalues.len());
+                for desc in &func.upvalues {
+                    let upvalue = if desc.from_local {
+                        self.capture_local(desc.index)?
+                    } else {
+                        self.capture_upvalue(desc.index)?
+                    };
+                    upvalues.push(upvalue);
                 }
-                Opcode::Return => {
-                    return Ok(self.stack.last().cloned().unwrap_or(Object::Nil));
-                }
-                Opcode::ReturnLocal(_) => {
-                    let slot = self.read_u16(&chunk)? as usize;
-                    let frame = self.frames.last().ok_or_else(|| VmError::new("无调用帧"))?;
-                    let abs = frame.slot_base + slot;
-                    // 记录返回值来源槽：帧退出执行完 稍后 后据此重读，纳入 defer 改写。
-                    self.frames.last_mut().expect("帧存在").return_slot = Some(abs);
-                    return Ok(self.slots.get(abs).cloned().unwrap_or(Object::Nil));
-                }
-                Opcode::MakeClosure(_) => {
-                    let index = self.read_u16(&chunk)?;
-                    let module_id = self
-                        .frames
-                        .last()
-                        .map(|f| f.module_id)
-                        .unwrap_or(MAIN_MODULE);
-                    let func = self
-                        .module_chunk(module_id)?
-                        .functions
-                        .get(index as usize)
-                        .cloned()
-                        .ok_or_else(|| VmError::new(format!("函数表索引 {index} 越界")))?;
-                    // 按编译期描述逐个解析 upvalue：来自外层局部槽则取/建 open 句柄，
-                    // 来自外层 upvalue 则直接复用同一句柄，保证跨层共享同一存储。
-                    let mut upvalues: Vec<Upvalue> = Vec::with_capacity(func.upvalues.len());
-                    for desc in &func.upvalues {
-                        let upvalue = if desc.from_local {
-                            self.capture_local(desc.index)?
-                        } else {
-                            self.capture_upvalue(desc.index)?
-                        };
-                        upvalues.push(upvalue);
-                    }
-                    // 分段函数：把携带持久 upvalue 的闭包补登到共享分派表，使跨模块
-                    // 调用（被导入模块入口帧已弹出）也能解析函数体引用的兄弟顶层名。
-                    if let Some(mixfix) = &func.mixfix {
-                        let target = MixfixTarget {
-                            module_id,
-                            fn_index: index,
-                            closure: Some(Rc::new(Closure {
-                                module_id,
-                                function_index: index,
-                                upvalues: upvalues.clone(),
-                                receiver: None,
-                            })),
-                        };
-                        self.mixfix_registry
-                            .borrow_mut()
-                            .insert((mixfix.root.clone(), mixfix.signature.clone()), target);
-                    }
-                    // 扩展方法：把携带持久 upvalue 的闭包补登到共享方法表，使跨模块
-                    // 成员访问（被导入模块入口帧已弹出）也能解析方法体引用的兄弟顶层名。
-                    let method_entry = self
-                        .module_chunk(module_id)?
-                        .methods
-                        .iter()
-                        .find(|m| m.function_index == index)
-                        .cloned();
-                    if let Some(method) = method_entry {
-                        let closure = Rc::new(Closure {
+                // 分段函数：把携带持久 upvalue 的闭包补登到共享分派表，使跨模块
+                // 调用（被导入模块入口帧已弹出）也能解析函数体引用的兄弟顶层名。
+                if let Some(mixfix) = &func.mixfix {
+                    let target = MixfixTarget {
+                        module_id,
+                        fn_index: index,
+                        closure: Some(Rc::new(Closure {
                             module_id,
                             function_index: index,
                             upvalues: upvalues.clone(),
                             receiver: None,
-                        });
-                        let target = MethodTarget {
-                            module_id,
-                            fn_index: index,
-                            closure: Some(closure),
-                        };
-                        let mut tables = self.method_tables.borrow_mut();
-                        if method.primitive {
-                            if let Some(kind) =
-                                fan_object::primitive_kind_from_name(&method.class_name)
-                            {
-                                tables
-                                    .primitive
-                                    .insert((kind.to_string(), method.method_name.clone()), target);
-                            }
-                        } else {
-                            // 命名类型扩展方法与模型方法都登记在非 primitive 表：
-                            // 命名类型方法在 named 表，模型自身方法在 method 表。
-                            if self
-                                .runtime
-                                .borrow()
-                                .lookup_named_type(&method.class_name)
-                                .is_some()
-                            {
-                                tables.named.insert(
-                                    (method.class_name.clone(), method.method_name.clone()),
-                                    target,
-                                );
-                            } else {
-                                tables.method.insert(
-                                    (method.class_name.clone(), method.method_name.clone()),
-                                    target,
-                                );
-                            }
-                        }
-                    }
-                    let value = self
-                        .functions
+                        })),
+                    };
+                    self.mixfix_registry
                         .borrow_mut()
-                        .make_closure(module_id, index, &func.name, upvalues);
-                    self.stack.push(value);
+                        .insert((mixfix.root.clone(), mixfix.signature.clone()), target);
                 }
-                Opcode::LoadUpvalue(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let cell = self.frame_upvalue(idx)?;
-                    self.stack.push(cell.borrow().clone());
-                }
-                Opcode::StoreUpvalue(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let value = self
-                        .stack
-                        .pop()
-                        .ok_or_else(|| VmError::new("StoreUpvalue 时值栈为空"))?;
-                    let cell = self.frame_upvalue(idx)?;
-                    *cell.borrow_mut() = value.clone();
-                    // 写穿透：该 cell 若同时是某外层帧的 open upvalue，则同步回
-                    // 其源头局部槽，使外层函数直接读局部变量（如 返回 数）能看到
-                    // 嵌套闭包经 upvalue 的写入；帧退出时槽→cell 回写也不再覆盖。
-                    let cell_ptr = Rc::as_ptr(&cell) as usize;
-                    for frame in self.frames.iter() {
-                        if let Some((abs_pos, _)) = frame.open_upvalues.iter().find(|(pos, up)| {
-                            *pos != usize::MAX && Rc::as_ptr(up) as usize == cell_ptr
-                        }) {
-                            if let Some(slot) = self.slots.get_mut(*abs_pos) {
-                                *slot = value.clone();
-                            }
+                // 扩展方法：把携带持久 upvalue 的闭包补登到共享方法表，使跨模块
+                // 成员访问（被导入模块入口帧已弹出）也能解析方法体引用的兄弟顶层名。
+                let method_entry = self
+                    .module_chunk(module_id)?
+                    .methods
+                    .iter()
+                    .find(|m| m.function_index == index)
+                    .cloned();
+                if let Some(method) = method_entry {
+                    let closure = Rc::new(Closure {
+                        module_id,
+                        function_index: index,
+                        upvalues: upvalues.clone(),
+                        receiver: None,
+                    });
+                    let target = MethodTarget {
+                        module_id,
+                        fn_index: index,
+                        closure: Some(closure),
+                    };
+                    let mut tables = self.method_tables.borrow_mut();
+                    if method.primitive {
+                        if let Some(kind) = fan_object::primitive_kind_from_name(&method.class_name)
+                        {
+                            tables
+                                .primitive
+                                .insert((kind.to_string(), method.method_name.clone()), target);
+                        }
+                    } else {
+                        // 命名类型扩展方法与模型方法都登记在非 primitive 表：
+                        // 命名类型方法在 named 表，模型自身方法在 method 表。
+                        if self
+                            .runtime
+                            .borrow()
+                            .lookup_named_type(&method.class_name)
+                            .is_some()
+                        {
+                            tables.named.insert(
+                                (method.class_name.clone(), method.method_name.clone()),
+                                target,
+                            );
+                        } else {
+                            tables.method.insert(
+                                (method.class_name.clone(), method.method_name.clone()),
+                                target,
+                            );
                         }
                     }
                 }
-                Opcode::Call(_) => {
-                    let argc = self.read_u8(&chunk)? as usize;
-                    self.call_value(argc)?;
-                }
-                Opcode::MixfixCall(_, _) => {
-                    let info_index = self.read_u16(&chunk)? as usize;
-                    let argc = self.read_u8(&chunk)? as usize;
-                    let module_id = self
-                        .frames
-                        .last()
-                        .map(|f| f.module_id)
-                        .unwrap_or(MAIN_MODULE);
-                    self.call_mixfix(module_id, info_index, argc)?;
-                }
-                Opcode::CallIfFunc => {
-                    let callee = self
-                        .stack
-                        .last()
-                        .cloned()
-                        .ok_or_else(|| VmError::new("CallIfFunc 时值栈为空"))?;
-                    if is_callable(&callee) {
-                        // 弹出再以零参调用，结果压栈。
-                        self.stack.pop();
-                        self.call_value(0)?;
+                let value = self
+                    .functions
+                    .borrow_mut()
+                    .make_closure(module_id, index, &func.name, upvalues);
+                self.stack.push(value);
+            }
+            Opcode::LoadUpvalue(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let cell = self.frame_upvalue(idx)?;
+                self.stack.push(cell.borrow().clone());
+            }
+            Opcode::StoreUpvalue(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let value = self
+                    .stack
+                    .pop()
+                    .ok_or_else(|| VmError::new("StoreUpvalue 时值栈为空"))?;
+                let cell = self.frame_upvalue(idx)?;
+                *cell.borrow_mut() = value.clone();
+                // 写穿透：该 cell 若同时是某外层帧的 open upvalue，则同步回
+                // 其源头局部槽，使外层函数直接读局部变量（如 返回 数）能看到
+                // 嵌套闭包经 upvalue 的写入；帧退出时槽→cell 回写也不再覆盖。
+                let cell_ptr = Rc::as_ptr(&cell) as usize;
+                for frame in self.frames.iter() {
+                    if let Some((abs_pos, _)) = frame
+                        .open_upvalues
+                        .iter()
+                        .find(|(pos, up)| *pos != usize::MAX && Rc::as_ptr(up) as usize == cell_ptr)
+                    {
+                        if let Some(slot) = self.slots.get_mut(*abs_pos) {
+                            *slot = value.clone();
+                        }
                     }
                 }
-                Opcode::UnpackTuple(_) => {
-                    let count = self.read_u16(&chunk)? as usize;
-                    let value = self
-                        .stack
-                        .pop()
-                        .ok_or_else(|| VmError::new("UnpackTuple 时值栈为空"))?;
-                    let elements = match value {
-                        Object::Tuple(items) => items,
+            }
+            Opcode::Call(_) => {
+                let argc = self.read_u8(&chunk)? as usize;
+                self.call_value(argc)?;
+            }
+            Opcode::MixfixCall(_, _) => {
+                let info_index = self.read_u16(&chunk)? as usize;
+                let argc = self.read_u8(&chunk)? as usize;
+                let module_id = self
+                    .frames
+                    .last()
+                    .map(|f| f.module_id)
+                    .unwrap_or(MAIN_MODULE);
+                self.call_mixfix(module_id, info_index, argc)?;
+            }
+            Opcode::CallIfFunc => {
+                let callee = self
+                    .stack
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| VmError::new("CallIfFunc 时值栈为空"))?;
+                if is_callable(&callee) {
+                    // 弹出再以零参调用，结果压栈。
+                    self.stack.pop();
+                    self.call_value(0)?;
+                }
+            }
+            Opcode::UnpackTuple(_) => {
+                let count = self.read_u16(&chunk)? as usize;
+                let value = self
+                    .stack
+                    .pop()
+                    .ok_or_else(|| VmError::new("UnpackTuple 时值栈为空"))?;
+                let elements = match value {
+                    Object::Tuple(items) => items,
+                    other => {
+                        return Err(VmError::new(format!(
+                            "多目标解构要求元组，实际为 {}",
+                            other.kind()
+                        )))
+                    }
+                };
+                if elements.len() < count {
+                    return Err(VmError::new(format!(
+                        "元组元素 {} 个，不足以解构 {count} 个目标",
+                        elements.len()
+                    )));
+                }
+                for element in elements.iter().take(count) {
+                    self.stack.push(element.clone());
+                }
+            }
+            Opcode::BuildTuple(_) => {
+                let count = self.read_u16(&chunk)? as usize;
+                let elements = self.pop_args(count)?;
+                self.stack.push(Object::tuple(elements));
+            }
+            Opcode::ArgCount => {
+                let argc = self.frames.last().expect("帧存在").argc;
+                self.stack.push(Object::Int(argc as i64));
+            }
+            Opcode::BuildArray(_) => {
+                let count = self.read_u16(&chunk)? as usize;
+                let elements = self.pop_args(count)?;
+                self.stack.push(Object::array(elements));
+            }
+            Opcode::BuildDict(_) => {
+                let pairs = self.read_u16(&chunk)? as usize;
+                // 栈上依次为 key0, value0, key1, value1 …，pop_args 保持顺序。
+                let entries = self.pop_args(pairs * 2)?;
+                let mut dict = fan_object::FanDict::new();
+                let mut i = 0;
+                while i < entries.len() {
+                    let key = entries[i].clone();
+                    let value = entries[i + 1].clone();
+                    if !key.is_dict_key() {
+                        return Err(VmError::new(format!("不支持的字典键类型：{}", key.kind())));
+                    }
+                    dict.set(key, value);
+                    i += 2;
+                }
+                self.stack.push(Object::Dict(dict));
+            }
+            Opcode::GetIndex => {
+                let index = self.pop_operand()?;
+                let target = self.pop_operand()?;
+                let value = self.get_index(&target, &index)?;
+                self.stack.push(value);
+            }
+            Opcode::SetIndex => {
+                let value = self.pop_operand()?;
+                let index = self.pop_operand()?;
+                let target = self.pop_operand()?;
+                self.set_index(&target, &index, value)?;
+            }
+            Opcode::GetSlice => {
+                let high = self.pop_operand()?;
+                let low = self.pop_operand()?;
+                let target = self.pop_operand()?;
+                let result = self.get_slice(&target, &low, &high)?;
+                self.stack.push(result);
+            }
+            Opcode::ToStr => {
+                let value = self.pop_operand()?;
+                self.stack.push(Object::string(value.inspect()));
+            }
+            Opcode::PushMark => {
+                self.marks.push(self.stack.len());
+            }
+            Opcode::Spread => {
+                let value = self.pop_operand()?;
+                let Object::Array(arr) = value else {
+                    return Err(VmError::new(format!(
+                        "展开 ... 仅支持数组，实际是 {}",
+                        value.kind()
+                    )));
+                };
+                for element in arr.elements() {
+                    self.stack.push(element);
+                }
+            }
+            Opcode::SpreadDict => {
+                let value = self.pop_operand()?;
+                let Object::Dict(dict) = value else {
+                    return Err(VmError::new(format!(
+                        "字典展开 ... 仅支持字典，实际是 {}",
+                        value.kind()
+                    )));
+                };
+                // 按 key、value 顺序压回，供 BuildDictMarked 成对消费。
+                for key in dict.keys() {
+                    let val = dict.get(&key).unwrap_or(Object::Nil);
+                    self.stack.push(key);
+                    self.stack.push(val);
+                }
+            }
+            Opcode::BuildArrayMarked => {
+                let Some(mark) = self.marks.pop() else {
+                    return Err(VmError::new("BuildArrayMarked 缺少配对的压入标记"));
+                };
+                if mark > self.stack.len() {
+                    return Err(VmError::new("数组构建标记超出值栈深度"));
+                }
+                let elements = self.stack.split_off(mark);
+                self.stack.push(Object::array(elements));
+            }
+            Opcode::BuildDictMarked => {
+                let Some(mark) = self.marks.pop() else {
+                    return Err(VmError::new("BuildDictMarked 缺少配对的压入标记"));
+                };
+                if mark > self.stack.len() {
+                    return Err(VmError::new("字典构建标记超出值栈深度"));
+                }
+                let entries = self.stack.split_off(mark);
+                if !entries.len().is_multiple_of(2) {
+                    return Err(VmError::new("字典构建的键值必须成对出现"));
+                }
+                let mut dict = fan_object::FanDict::new();
+                let mut i = 0;
+                while i < entries.len() {
+                    let key = entries[i].clone();
+                    let value = entries[i + 1].clone();
+                    if !key.is_dict_key() {
+                        return Err(VmError::new(format!("不支持的字典键类型：{}", key.kind())));
+                    }
+                    dict.set(key, value);
+                    i += 2;
+                }
+                self.stack.push(Object::Dict(dict));
+            }
+            Opcode::CallMarked => {
+                // 标记在 callee 压栈前记录，栈布局为 [实参…, callee]，故实参数 = 标记后槽位 - 1。
+                let argc = self.take_marked_count()? - 1;
+                self.call_value(argc)?;
+            }
+            Opcode::CallNativeMarked(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let name = self.string_const(&chunk, idx)?;
+                let argc = self.take_marked_count()?;
+                self.call_native(&name, argc)?;
+            }
+            Opcode::BindClass(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let frame_module = self
+                    .frames
+                    .last()
+                    .map(|f| f.module_id)
+                    .unwrap_or(MAIN_MODULE);
+                let module = self.module_chunk(frame_module)?;
+                let class_chunk = module
+                    .classes
+                    .get(idx)
+                    .ok_or_else(|| VmError::new(format!("类表索引 {idx} 越界")))?;
+                let mut class = fan_object::Class::new(class_chunk.name.clone());
+                class.native_name = class_chunk.native_name.clone();
+                // 用字段声明构造零值字段元数据（类型信息不参与运行期，复用 any）。
+                for (i, field_name) in class_chunk.fields.iter().enumerate() {
+                    class.fields.push(fan_ast::FieldDecl {
+                        pos: fan_ast::Position::default(),
+                        name: field_name.clone(),
+                        type_: fan_ast::DeclType::any(),
+                        visibility: fan_ast::Visibility::File,
+                        native_alias: class_chunk.field_aliases.get(i).cloned().flatten(),
+                    });
+                }
+                // 解析嵌入模型：嵌入类必须已在同模块更早定义并登记。
+                for embed_name in &class_chunk.embeds {
+                    let embed_class =
+                        self.class_registry
+                            .get(embed_name)
+                            .cloned()
+                            .ok_or_else(|| {
+                                VmError::new(format!(
+                                    "模型 {} 嵌入的模型 {} 未定义",
+                                    class_chunk.name, embed_name
+                                ))
+                            })?;
+                    class.embeds.push(embed_class);
+                }
+                let class_rc = Rc::new(class);
+                self.class_registry
+                    .insert(class_chunk.name.clone(), Rc::clone(&class_rc));
+                // 登记本模块中属于该模型的字节码方法，供 GetMember 构造绑定闭包。
+                // 基本类型扩展方法在 register_module 链接时另行登记，此处跳过。
+                for method in &module.methods {
+                    if method.class_name == class_chunk.name && !method.primitive {
+                        self.method_tables.borrow_mut().method.insert(
+                            (method.class_name.clone(), method.method_name.clone()),
+                            MethodTarget {
+                                module_id: frame_module,
+                                fn_index: method.function_index,
+                                closure: None,
+                            },
+                        );
+                    }
+                }
+                self.stack.push(Object::Class(class_rc));
+            }
+            Opcode::NewInstance(_, _) => {
+                let name_idx = self.read_u16(&chunk)? as usize;
+                let pair_count = self.read_u8(&chunk)? as usize;
+                let class_name = self.string_const(&chunk, name_idx)?;
+                let class_obj = self.pop_operand()?;
+                let Object::Class(class) = class_obj else {
+                    return Err(VmError::new(format!(
+                        "复合字面量目标不是模型，实际是 {}",
+                        class_obj.kind()
+                    )));
+                };
+                if class.name != class_name {
+                    return Err(VmError::new(format!(
+                        "复合字面量模型不匹配：期望 {class_name}，实际 {}",
+                        class.name
+                    )));
+                }
+                // 栈上自下而上为 字段名、字段值 交替，先整体弹出再恢复顺序。
+                let mut raw = self.pop_args(pair_count * 2)?;
+                let mut provided: HashMap<String, Object> = HashMap::new();
+                let mut i = 0;
+                while i < raw.len() {
+                    let value = raw[i + 1].clone();
+                    let name = match &raw[i] {
+                        Object::Str(s) => s.to_string(),
                         other => {
                             return Err(VmError::new(format!(
-                                "多目标解构要求元组，实际为 {}",
+                                "复合字面量字段名必须是字符串，实际是 {}",
                                 other.kind()
                             )))
                         }
                     };
-                    if elements.len() < count {
-                        return Err(VmError::new(format!(
-                            "元组元素 {} 个，不足以解构 {count} 个目标",
-                            elements.len()
-                        )));
-                    }
-                    for element in elements.iter().take(count) {
-                        self.stack.push(element.clone());
-                    }
+                    provided.insert(name, value);
+                    i += 2;
                 }
-                Opcode::BuildTuple(_) => {
-                    let count = self.read_u16(&chunk)? as usize;
-                    let elements = self.pop_args(count)?;
-                    self.stack.push(Object::tuple(elements));
+                let inst = self.new_zero_instance(&class)?;
+                // 按复合字面量给出的字段名写入：自身字段直接写，嵌入字段经
+                // set_field_value 沿嵌入链提升解析，嵌入实例则整体替换。
+                for (name, value) in provided.drain() {
+                    inst.set_field_value(&name, value).map_err(VmError::new)?;
                 }
-                Opcode::ArgCount => {
-                    let argc = self.frames.last().expect("帧存在").argc;
-                    self.stack.push(Object::Int(argc as i64));
+                let _ = raw.drain(..);
+                self.stack.push(Object::Instance(inst));
+            }
+            Opcode::LoadModule(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let path = self.string_const(&chunk, idx)?;
+                let module = match self.loader.as_mut() {
+                    Some(loader) => loader.load(&path)?,
+                    None => return Err(VmError::new(format!("未注入模块加载器，无法导入 {path}"))),
+                };
+                self.stack.push(module);
+            }
+            Opcode::ImportNames(..) => {
+                let path_idx = self.read_u16(&chunk)? as usize;
+                let alias_idx = self.read_u16(&chunk)? as usize;
+                let path = self.string_const(&chunk, path_idx)?;
+                let alias = self.string_const(&chunk, alias_idx)?;
+                let module = match self.loader.as_mut() {
+                    Some(loader) => loader.load(&path)?,
+                    None => return Err(VmError::new(format!("未注入模块加载器，无法导入 {path}"))),
+                };
+                if let Object::Module(m) = &module {
+                    self.register_imported(&alias, &m.borrow());
                 }
-                Opcode::BuildArray(_) => {
-                    let count = self.read_u16(&chunk)? as usize;
-                    let elements = self.pop_args(count)?;
-                    self.stack.push(Object::array(elements));
+                self.stack.push(module);
+            }
+            Opcode::GetMember(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let name = self.string_const(&chunk, idx)?;
+                let object = self.pop_operand()?;
+                let value = self.get_member(&object, &name)?;
+                self.stack.push(value);
+            }
+            Opcode::SetMember(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let name = self.string_const(&chunk, idx)?;
+                let value = self.pop_operand()?;
+                let object = self.pop_operand()?;
+                self.set_member(&object, &name, value)?;
+            }
+            Opcode::ForStep(..) => {
+                let tag = self.read_u8(&chunk)?;
+                let iter_slot = self.read_u16(&chunk)? as usize;
+                let counter_slot = self.read_u16(&chunk)? as usize;
+                let elem_slot = self.read_u16(&chunk)? as usize;
+                let index_slot = self.read_u16(&chunk)? as usize;
+                self.for_step(tag, iter_slot, counter_slot, elem_slot, index_slot)?;
+            }
+            Opcode::CallNative(_, _) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let argc = self.read_u8(&chunk)? as usize;
+                let name = self.string_const(&chunk, idx)?;
+                self.call_native(&name, argc)?;
+            }
+            Opcode::BinOp(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let op = self.string_const(&chunk, idx)?;
+                let right = self.pop_operand()?;
+                let left = self.pop_operand()?;
+                let result = crate::ops::apply_binary(&op, left, right)
+                    .map_err(|e| self.decorate(&chunk, e))?;
+                self.stack.push(result);
+            }
+            Opcode::UnaryOp(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let op = self.string_const(&chunk, idx)?;
+                let operand = self.pop_operand()?;
+                let result =
+                    crate::ops::apply_unary(&op, operand).map_err(|e| self.decorate(&chunk, e))?;
+                self.stack.push(result);
+            }
+            Opcode::Throw => {
+                // `崩溃了(描述)`：弹出描述值，构造携带调用栈的规范错误对象，
+                // 记入 pending_throw 并以哨兵错误触发栈展开。
+                let raw = self
+                    .stack
+                    .pop()
+                    .ok_or_else(|| VmError::new("崩溃了 缺少错误描述"))?;
+                let message = match &raw {
+                    Object::Str(s) => s.to_string(),
+                    other => other.inspect(),
+                };
+                let mut value = fan_object::ErrorValue::new(message);
+                let stack = self.runtime.borrow().stack();
+                if !stack.is_empty() {
+                    value.stack = stack;
                 }
-                Opcode::BuildDict(_) => {
-                    let pairs = self.read_u16(&chunk)? as usize;
-                    // 栈上依次为 key0, value0, key1, value1 …，pop_args 保持顺序。
-                    let entries = self.pop_args(pairs * 2)?;
-                    let mut dict = fan_object::FanDict::new();
-                    let mut i = 0;
-                    while i < entries.len() {
-                        let key = entries[i].clone();
-                        let value = entries[i + 1].clone();
-                        if !key.is_dict_key() {
-                            return Err(VmError::new(format!(
-                                "不支持的字典键类型：{}",
-                                key.kind()
-                            )));
-                        }
-                        dict.set(key, value);
-                        i += 2;
-                    }
-                    self.stack.push(Object::Dict(dict));
-                }
-                Opcode::GetIndex => {
-                    let index = self.pop_operand()?;
-                    let target = self.pop_operand()?;
-                    let value = self.get_index(&target, &index)?;
-                    self.stack.push(value);
-                }
-                Opcode::SetIndex => {
-                    let value = self.pop_operand()?;
-                    let index = self.pop_operand()?;
-                    let target = self.pop_operand()?;
-                    self.set_index(&target, &index, value)?;
-                }
-                Opcode::GetSlice => {
-                    let high = self.pop_operand()?;
-                    let low = self.pop_operand()?;
-                    let target = self.pop_operand()?;
-                    let result = self.get_slice(&target, &low, &high)?;
-                    self.stack.push(result);
-                }
-                Opcode::ToStr => {
-                    let value = self.pop_operand()?;
-                    self.stack.push(Object::string(value.inspect()));
-                }
-                Opcode::PushMark => {
-                    self.marks.push(self.stack.len());
-                }
-                Opcode::Spread => {
-                    let value = self.pop_operand()?;
-                    let Object::Array(arr) = value else {
-                        return Err(VmError::new(format!(
-                            "展开 ... 仅支持数组，实际是 {}",
-                            value.kind()
-                        )));
-                    };
-                    for element in arr.elements() {
-                        self.stack.push(element);
-                    }
-                }
-                Opcode::SpreadDict => {
-                    let value = self.pop_operand()?;
-                    let Object::Dict(dict) = value else {
-                        return Err(VmError::new(format!(
-                            "字典展开 ... 仅支持字典，实际是 {}",
-                            value.kind()
-                        )));
-                    };
-                    // 按 key、value 顺序压回，供 BuildDictMarked 成对消费。
-                    for key in dict.keys() {
-                        let val = dict.get(&key).unwrap_or(Object::Nil);
-                        self.stack.push(key);
-                        self.stack.push(val);
-                    }
-                }
-                Opcode::BuildArrayMarked => {
-                    let Some(mark) = self.marks.pop() else {
-                        return Err(VmError::new("BuildArrayMarked 缺少配对的压入标记"));
-                    };
-                    if mark > self.stack.len() {
-                        return Err(VmError::new("数组构建标记超出值栈深度"));
-                    }
-                    let elements = self.stack.split_off(mark);
-                    self.stack.push(Object::array(elements));
-                }
-                Opcode::BuildDictMarked => {
-                    let Some(mark) = self.marks.pop() else {
-                        return Err(VmError::new("BuildDictMarked 缺少配对的压入标记"));
-                    };
-                    if mark > self.stack.len() {
-                        return Err(VmError::new("字典构建标记超出值栈深度"));
-                    }
-                    let entries = self.stack.split_off(mark);
-                    if !entries.len().is_multiple_of(2) {
-                        return Err(VmError::new("字典构建的键值必须成对出现"));
-                    }
-                    let mut dict = fan_object::FanDict::new();
-                    let mut i = 0;
-                    while i < entries.len() {
-                        let key = entries[i].clone();
-                        let value = entries[i + 1].clone();
-                        if !key.is_dict_key() {
-                            return Err(VmError::new(format!(
-                                "不支持的字典键类型：{}",
-                                key.kind()
-                            )));
-                        }
-                        dict.set(key, value);
-                        i += 2;
-                    }
-                    self.stack.push(Object::Dict(dict));
-                }
-                Opcode::CallMarked => {
-                    // 标记在 callee 压栈前记录，栈布局为 [实参…, callee]，故实参数 = 标记后槽位 - 1。
-                    let argc = self.take_marked_count()? - 1;
-                    self.call_value(argc)?;
-                }
-                Opcode::CallNativeMarked(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let name = self.string_const(&chunk, idx)?;
-                    let argc = self.take_marked_count()?;
-                    self.call_native(&name, argc)?;
-                }
-                Opcode::BindClass(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let frame_module = self
-                        .frames
-                        .last()
-                        .map(|f| f.module_id)
-                        .unwrap_or(MAIN_MODULE);
-                    let module = self.module_chunk(frame_module)?;
-                    let class_chunk = module
-                        .classes
-                        .get(idx)
-                        .ok_or_else(|| VmError::new(format!("类表索引 {idx} 越界")))?;
-                    let mut class = fan_object::Class::new(class_chunk.name.clone());
-                    class.native_name = class_chunk.native_name.clone();
-                    // 用字段声明构造零值字段元数据（类型信息不参与运行期，复用 any）。
-                    for (i, field_name) in class_chunk.fields.iter().enumerate() {
-                        class.fields.push(fan_ast::FieldDecl {
-                            pos: fan_ast::Position::default(),
-                            name: field_name.clone(),
-                            type_: fan_ast::DeclType::any(),
-                            visibility: fan_ast::Visibility::File,
-                            native_alias: class_chunk.field_aliases.get(i).cloned().flatten(),
-                        });
-                    }
-                    // 解析嵌入模型：嵌入类必须已在同模块更早定义并登记。
-                    for embed_name in &class_chunk.embeds {
-                        let embed_class =
-                            self.class_registry
-                                .get(embed_name)
-                                .cloned()
-                                .ok_or_else(|| {
-                                    VmError::new(format!(
-                                        "模型 {} 嵌入的模型 {} 未定义",
-                                        class_chunk.name, embed_name
-                                    ))
-                                })?;
-                        class.embeds.push(embed_class);
-                    }
-                    let class_rc = Rc::new(class);
-                    self.class_registry
-                        .insert(class_chunk.name.clone(), Rc::clone(&class_rc));
-                    // 登记本模块中属于该模型的字节码方法，供 GetMember 构造绑定闭包。
-                    // 基本类型扩展方法在 register_module 链接时另行登记，此处跳过。
-                    for method in &module.methods {
-                        if method.class_name == class_chunk.name && !method.primitive {
-                            self.method_tables.borrow_mut().method.insert(
-                                (method.class_name.clone(), method.method_name.clone()),
-                                MethodTarget {
-                                    module_id: frame_module,
-                                    fn_index: method.function_index,
-                                    closure: None,
-                                },
-                            );
-                        }
-                    }
-                    self.stack.push(Object::Class(class_rc));
-                }
-                Opcode::NewInstance(_, _) => {
-                    let name_idx = self.read_u16(&chunk)? as usize;
-                    let pair_count = self.read_u8(&chunk)? as usize;
-                    let class_name = self.string_const(&chunk, name_idx)?;
-                    let class_obj = self.pop_operand()?;
-                    let Object::Class(class) = class_obj else {
-                        return Err(VmError::new(format!(
-                            "复合字面量目标不是模型，实际是 {}",
-                            class_obj.kind()
-                        )));
-                    };
-                    if class.name != class_name {
-                        return Err(VmError::new(format!(
-                            "复合字面量模型不匹配：期望 {class_name}，实际 {}",
-                            class.name
-                        )));
-                    }
-                    // 栈上自下而上为 字段名、字段值 交替，先整体弹出再恢复顺序。
-                    let mut raw = self.pop_args(pair_count * 2)?;
-                    let mut provided: HashMap<String, Object> = HashMap::new();
-                    let mut i = 0;
-                    while i < raw.len() {
-                        let value = raw[i + 1].clone();
-                        let name = match &raw[i] {
-                            Object::Str(s) => s.to_string(),
-                            other => {
-                                return Err(VmError::new(format!(
-                                    "复合字面量字段名必须是字符串，实际是 {}",
-                                    other.kind()
-                                )))
-                            }
-                        };
-                        provided.insert(name, value);
-                        i += 2;
-                    }
-                    let inst = self.new_zero_instance(&class)?;
-                    // 按复合字面量给出的字段名写入：自身字段直接写，嵌入字段经
-                    // set_field_value 沿嵌入链提升解析，嵌入实例则整体替换。
-                    for (name, value) in provided.drain() {
-                        inst.set_field_value(&name, value).map_err(VmError::new)?;
-                    }
-                    let _ = raw.drain(..);
-                    self.stack.push(Object::Instance(inst));
-                }
-                Opcode::LoadModule(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let path = self.string_const(&chunk, idx)?;
-                    let module = match self.loader.as_mut() {
-                        Some(loader) => loader.load(&path)?,
-                        None => {
-                            return Err(VmError::new(format!("未注入模块加载器，无法导入 {path}")))
-                        }
-                    };
-                    self.stack.push(module);
-                }
-                Opcode::ImportNames(..) => {
-                    let path_idx = self.read_u16(&chunk)? as usize;
-                    let alias_idx = self.read_u16(&chunk)? as usize;
-                    let path = self.string_const(&chunk, path_idx)?;
-                    let alias = self.string_const(&chunk, alias_idx)?;
-                    let module = match self.loader.as_mut() {
-                        Some(loader) => loader.load(&path)?,
-                        None => {
-                            return Err(VmError::new(format!("未注入模块加载器，无法导入 {path}")))
-                        }
-                    };
-                    if let Object::Module(m) = &module {
-                        self.register_imported(&alias, &m.borrow());
-                    }
-                    self.stack.push(module);
-                }
-                Opcode::GetMember(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let name = self.string_const(&chunk, idx)?;
-                    let object = self.pop_operand()?;
-                    let value = self.get_member(&object, &name)?;
-                    self.stack.push(value);
-                }
-                Opcode::SetMember(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let name = self.string_const(&chunk, idx)?;
-                    let value = self.pop_operand()?;
-                    let object = self.pop_operand()?;
-                    self.set_member(&object, &name, value)?;
-                }
-                Opcode::ForStep(..) => {
-                    let tag = self.read_u8(&chunk)?;
-                    let iter_slot = self.read_u16(&chunk)? as usize;
-                    let counter_slot = self.read_u16(&chunk)? as usize;
-                    let elem_slot = self.read_u16(&chunk)? as usize;
-                    let index_slot = self.read_u16(&chunk)? as usize;
-                    self.for_step(tag, iter_slot, counter_slot, elem_slot, index_slot)?;
-                }
-                Opcode::CallNative(_, _) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let argc = self.read_u8(&chunk)? as usize;
-                    let name = self.string_const(&chunk, idx)?;
-                    self.call_native(&name, argc)?;
-                }
-                Opcode::BinOp(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let op = self.string_const(&chunk, idx)?;
-                    let right = self.pop_operand()?;
-                    let left = self.pop_operand()?;
-                    let result = crate::ops::apply_binary(&op, left, right)
-                        .map_err(|e| self.decorate(&chunk, e))?;
-                    self.stack.push(result);
-                }
-                Opcode::UnaryOp(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let op = self.string_const(&chunk, idx)?;
-                    let operand = self.pop_operand()?;
-                    let result = crate::ops::apply_unary(&op, operand)
-                        .map_err(|e| self.decorate(&chunk, e))?;
-                    self.stack.push(result);
-                }
-                Opcode::Throw => {
-                    // `崩溃了(描述)`：弹出描述值，构造携带调用栈的规范错误对象，
-                    // 记入 pending_throw 并以哨兵错误触发栈展开。
-                    let raw = self
-                        .stack
-                        .pop()
-                        .ok_or_else(|| VmError::new("崩溃了 缺少错误描述"))?;
-                    let message = match &raw {
-                        Object::Str(s) => s.to_string(),
-                        other => other.inspect(),
-                    };
-                    let mut value = fan_object::ErrorValue::new(message);
-                    let stack = self.runtime.borrow().stack();
-                    if !stack.is_empty() {
-                        value.stack = stack;
-                    }
-                    self.pending_throw = Some(Object::Error(Rc::new(RefCell::new(value))));
-                    return Err(VmError::new(THROW_SENTINEL));
-                }
-                Opcode::Recover => {
-                    // `恢复()`：取走当前待恢复的崩溃值（取走即视为已处理，停止传播）。
-                    let value = self.pending_throw.clone().unwrap_or(Object::Nil);
-                    self.pending_throw = None;
-                    self.stack.push(value);
-                }
-                Opcode::RegisterDefer => {
-                    // 弹出栈顶零参延迟闭包，登记到当前函数帧的 稍后 队列。
-                    let closure = self
-                        .stack
-                        .pop()
-                        .ok_or_else(|| VmError::new("RegisterDefer 时缺少延迟闭包"))?;
-                    let frame = self
-                        .frames
-                        .last_mut()
-                        .ok_or_else(|| VmError::new("稍后 只能在函数内使用"))?;
-                    frame.defers.push(crate::frame::Deferred { closure });
-                }
-                Opcode::TypeTest(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let type_name = self.string_const(&chunk, idx)?;
-                    let value = self.pop_operand()?;
-                    let ok = self.value_is_type(&value, &type_name);
-                    self.stack.push(Object::Bool(ok));
-                }
-                Opcode::TypeCast(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let type_name = self.string_const(&chunk, idx)?;
-                    let value = self.pop_operand()?;
-                    let (result, ok) = self.type_cast(&value, &type_name);
-                    self.stack
-                        .push(Object::tuple(vec![result, Object::Bool(ok)]));
-                }
-                Opcode::NewNamed(_) => {
-                    let idx = self.read_u16(&chunk)? as usize;
-                    let type_name = self.string_const(&chunk, idx)?;
-                    let value = self.pop_operand()?;
-                    let wrapped = self.wrap_named(&type_name, &value)?;
-                    self.stack.push(wrapped);
-                }
-                Opcode::ApplyTag(..) => {
-                    let tag_idx = self.read_u16(&chunk)? as usize;
-                    let slot = self.read_u16(&chunk)?;
-                    let argc = self.read_u8(&chunk)? as usize;
-                    let frame_module = self
-                        .frames
-                        .last()
-                        .map(|f| f.module_id)
-                        .unwrap_or(MAIN_MODULE);
-                    self.apply_tag(frame_module, tag_idx, slot, argc)?;
-                }
-                other => {
-                    let line = self.line_at(&chunk, self.frames.last().expect("帧存在"));
-                    return Err(
-                        VmError::new(format!("指令 {other:?} 尚未在 VM 中实现")).at(offset, line)
-                    );
-                }
+                self.pending_throw = Some(Object::Error(Rc::new(RefCell::new(value))));
+                // 帧循环化后不靠 Rust 栈展开：显式逐帧退出，给每帧 稍后/恢复 接管机会。
+                self.unwind_throw()?;
+            }
+            Opcode::Recover => {
+                // `恢复()`：取走当前待恢复的崩溃值（取走即视为已处理，停止传播）。
+                let value = self.pending_throw.clone().unwrap_or(Object::Nil);
+                self.pending_throw = None;
+                self.stack.push(value);
+            }
+            Opcode::RegisterDefer => {
+                // 弹出栈顶零参延迟闭包，登记到当前函数帧的 稍后 队列。
+                let closure = self
+                    .stack
+                    .pop()
+                    .ok_or_else(|| VmError::new("RegisterDefer 时缺少延迟闭包"))?;
+                let frame = self
+                    .frames
+                    .last_mut()
+                    .ok_or_else(|| VmError::new("稍后 只能在函数内使用"))?;
+                frame.defers.push(crate::frame::Deferred { closure });
+            }
+            Opcode::TypeTest(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let type_name = self.string_const(&chunk, idx)?;
+                let value = self.pop_operand()?;
+                let ok = self.value_is_type(&value, &type_name);
+                self.stack.push(Object::Bool(ok));
+            }
+            Opcode::TypeCast(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let type_name = self.string_const(&chunk, idx)?;
+                let value = self.pop_operand()?;
+                let (result, ok) = self.type_cast(&value, &type_name);
+                self.stack
+                    .push(Object::tuple(vec![result, Object::Bool(ok)]));
+            }
+            Opcode::NewNamed(_) => {
+                let idx = self.read_u16(&chunk)? as usize;
+                let type_name = self.string_const(&chunk, idx)?;
+                let value = self.pop_operand()?;
+                let wrapped = self.wrap_named(&type_name, &value)?;
+                self.stack.push(wrapped);
+            }
+            Opcode::ApplyTag(..) => {
+                let tag_idx = self.read_u16(&chunk)? as usize;
+                let slot = self.read_u16(&chunk)?;
+                let argc = self.read_u8(&chunk)? as usize;
+                let frame_module = self
+                    .frames
+                    .last()
+                    .map(|f| f.module_id)
+                    .unwrap_or(MAIN_MODULE);
+                self.apply_tag(frame_module, tag_idx, slot, argc)?;
+            }
+            other => {
+                let line = self.line_at(&chunk, self.frames.last().expect("帧存在"));
+                return Err(
+                    VmError::new(format!("指令 {other:?} 尚未在 VM 中实现")).at(offset, line)
+                );
             }
         }
+        Ok(())
     }
 
     /// 应用一个标签到刚绑定到 `slot` 的函数：构造标签模型实例，查 Runtime 中已注册的
@@ -1261,7 +1288,11 @@ impl<'m> Vm<'m> {
             let index = closure.function_index;
             let upvalues = closure.upvalues.clone();
             drop(closure);
-            self.invoke_bytecode_function(module_id, index, upvalues, args)?;
+            // 建帧后同步驱动到帧深度回落，保证处理器整体执行完再返回（帧循环化后
+            // 不再递归 execute，改用 run_to_depth 跑完这个嵌套子调用）。
+            let target = self.frames.len();
+            self.enter_call_frame(module_id, index, upvalues, args)?;
+            self.run_to_depth(target)?;
             // 调用把返回值压在值栈上，处理器的返回值无意义，弹出丢弃。
             self.stack.pop();
             return Ok(());
@@ -1323,7 +1354,8 @@ impl<'m> Vm<'m> {
                 None => args,
             };
             drop(closure);
-            self.invoke_bytecode_function(module_id, index, upvalues, args)?;
+            // 建帧后由 execute 主循环的后续迭代驱动，不递归执行。
+            self.enter_call_frame(module_id, index, upvalues, args)?;
             return Ok(());
         }
         match callee {
@@ -1364,12 +1396,15 @@ impl<'m> Vm<'m> {
                 .expect("刚登记的构造绑定闭包可查");
             let upvalues = closure.upvalues.clone();
             drop(closure);
-            self.invoke_bytecode_function(module_id, fn_index, upvalues, {
+            // 建帧后同步驱动到帧深度回落：初始化方法必须整体跑完，再由函数末尾压入实例。
+            let target = self.frames.len();
+            self.enter_call_frame(module_id, fn_index, upvalues, {
                 let mut full = Vec::with_capacity(args.len() + 1);
                 full.push(Object::Instance(Rc::clone(&inst)));
                 full.extend(args);
                 full
             })?;
+            self.run_to_depth(target)?;
         } else if !args.is_empty() {
             return Err(VmError::new(format!(
                 "模型 {} 没有 初始化 方法，不应传参",
@@ -1441,7 +1476,8 @@ impl<'m> Vm<'m> {
             Some(closure) => closure.upvalues.clone(),
             None => self.build_method_upvalues(target_module, fn_index)?,
         };
-        self.invoke_bytecode_function(target_module, fn_index, upvalues, args)?;
+        // 主调用路径：建帧后由 execute 主循环的后续迭代驱动，不递归执行。
+        self.enter_call_frame(target_module, fn_index, upvalues, args)?;
         Ok(())
     }
 
@@ -1484,7 +1520,13 @@ impl<'m> Vm<'m> {
         }
     }
 
-    fn invoke_bytecode_function(
+    /// 建立一个字节码函数调用帧（不执行）。
+    ///
+    /// 帧循环化改造后，调用不再递归进入 [`Vm::execute`]：本函数只完成实参校验、
+    /// 局部槽与操作数栈基址登记、帧压栈与 Runtime 函数帧追踪，真正的函数体由
+    /// `execute` 单层循环在后续迭代中取指执行；帧退出统一走 [`Vm::exit_call_frame`]。
+    /// 返回值为 `(局部槽基址, 函数名)`，供帧退出时核对。
+    fn enter_call_frame(
         &mut self,
         module_id: ModuleId,
         index: u16,
@@ -1533,6 +1575,8 @@ impl<'m> Vm<'m> {
         // 这些句柄来自外层，abs_pos 用哨兵标记，帧退出时不做关闭处理。
         frame.open_upvalues = upvalues.into_iter().map(|up| (usize::MAX, up)).collect();
         if self.frames.len() >= MAX_FRAME_DEPTH {
+            // 已压入的局部槽回滚，保持栈平衡。
+            self.slots.truncate(base);
             return Err(VmError::new(format!(
                 "函数调用嵌套超过最大深度 {MAX_FRAME_DEPTH}"
             )));
@@ -1543,12 +1587,18 @@ impl<'m> Vm<'m> {
         // 字节码仅有字节偏移、无偏移→源码行映射，函数名追踪已满足错误栈语义。
         self.runtime
             .borrow_mut()
-            .push_fn(name.clone(), fan_ast::Position::default());
-        let exec_result = self.execute();
-        self.runtime.borrow_mut().pop_fn();
+            .push_fn(name, fan_ast::Position::default());
+        Ok(())
+    }
 
-        // 判断是否为 `崩溃了` 触发的栈展开（区别于真实 VM 错误）。
-        let is_throw = matches!(&exec_result, Err(e) if e.message == THROW_SENTINEL);
+    /// 退出当前（最内层）字节码函数帧并做完整清理。
+    ///
+    /// `normal_result` 为 `Return`/`ReturnLocal` 已求出的正常返回值；`is_throw` 标明
+    /// 本次退出是否由 `崩溃了` 哨兵触发的栈展开。清理顺序与原递归实现严格一致：
+    /// 先 LIFO 跑 `稍后`（其中 `恢复()` 可接管抛出）、再取 return_slot 最新值、
+    /// 弹帧并关闭本帧 open upvalue、回收局部槽与操作数栈、最后压入返回值。
+    /// 返回 `Ok(true)` 表示抛出已被本帧 `恢复()` 接管（应停止上抛、按正常返回继续）。
+    fn exit_call_frame(&mut self, mut normal_result: Object, is_throw: bool) -> VmResult<bool> {
         // 后进先出执行本帧登记的 稍后 闭包；仅在有抛出时才可能出现 恢复()。
         // 必须在弹出本帧之前执行：defer 闭包经 upvalue 写本帧局部槽时，写穿透
         // 逻辑要在帧栈中找到本帧的 open upvalue，提前 pop 会让更新丢失。
@@ -1560,9 +1610,17 @@ impl<'m> Vm<'m> {
             .unwrap_or(false)
         {
             let before = self.pending_throw.clone();
-            while let Some(deferred) = self.frames.last_mut().expect("函数帧存在").defers.pop()
-            {
-                self.call_value_zero(deferred.closure)?;
+            let deferred: Vec<Object> = self
+                .frames
+                .last_mut()
+                .expect("函数帧存在")
+                .defers
+                .drain(..)
+                .rev()
+                .map(|d| d.closure)
+                .collect();
+            for closure in deferred {
+                self.call_value_zero(closure)?;
             }
             // 恢复() 会把 pending_throw 取走：取走即本帧已接管，停止继续上抛。
             if is_throw && before.is_some() && self.pending_throw.is_none() {
@@ -1578,7 +1636,10 @@ impl<'m> Vm<'m> {
             .and_then(|f| f.return_slot)
             .and_then(|abs| self.slots.get(abs).cloned());
 
+        let base = self.frames.last().expect("函数帧存在").slot_base;
+        let stack_base = self.frames.last().expect("函数帧存在").stack_base;
         let mut finished = self.frames.pop().expect("函数帧存在");
+        self.runtime.borrow_mut().pop_fn();
         // 关闭本帧创建的 open upvalue（abs_pos 非哨兵）：把对应局部槽当前值搬进
         // cell，使闭包在槽位回收后仍持有该变量；来自外层的入参 upvalue 原样保留。
         for (abs_pos, upvalue) in finished.open_upvalues.drain(..) {
@@ -1591,23 +1652,83 @@ impl<'m> Vm<'m> {
         // 回收本帧槽位。
         self.slots.truncate(base);
         // 回收本帧操作数栈：截断到进入本帧时记录的基址，丢弃函数体执行期间压入的
-        // 所有临时操作数，再由下面的 match 把返回值压在调用方栈顶，保证嵌套调用互不污染。
-        self.stack.truncate(finished.stack_base);
+        // 所有临时操作数，再把返回值压在调用方栈顶，保证嵌套调用互不污染。
+        self.stack.truncate(stack_base);
 
-        match exec_result {
-            Ok(mut result) => {
-                if let Some(updated) = return_slot_value {
-                    result = updated;
-                }
-                self.stack.push(result);
-                Ok(())
+        if is_throw && !caught {
+            // 抛出未被接管：不压返回值，交由上层帧继续栈展开。
+            return Ok(false);
+        }
+        if let Some(updated) = return_slot_value {
+            normal_result = updated;
+        }
+        self.stack.push(normal_result);
+        Ok(caught)
+    }
+
+    /// 处理函数帧的正常 `返回`：清理当前帧并把返回值压回调用方栈。
+    ///
+    /// 帧循环化后 `返回` 不再沿 Rust 栈 `return`，而是就地退出最内层函数帧，
+    /// 由 `execute` 主循环的下一次迭代继续执行调用方。入口帧只由 `Halt` 终止，
+    /// 不会走到这里；若仅剩入口帧却遇到 `返回`，按 VM 内部错误上报。
+    fn handle_frame_return(&mut self, result: Object, is_throw: bool) -> VmResult<()> {
+        // 本次驱动的最底帧判定：帧深度（去掉当前帧后）等于驱动下限，说明这是
+        // run_to_depth/独立调用的收口帧，退出即合法返回；顶层 execute（floor=0）中
+        // 入口帧只由 Halt 终止，函数帧下面必有调用方帧，不会命中此条件。
+        let is_drive_bottom = self.frames.len().saturating_sub(1) <= self.drive_floor;
+        if self.frames.is_empty() {
+            return Err(VmError::new("函数返回到达入口帧，缺少调用帧"));
+        }
+        let caught = self.exit_call_frame(result, is_throw)?;
+        if is_throw && !caught {
+            if is_drive_bottom {
+                // 已展开到本次驱动边界：把哨兵透出给外层 run_module/invoke_zero_arg 收口。
+                return Err(VmError::new(THROW_SENTINEL));
             }
-            Err(_) if is_throw && caught => {
-                // 抛出已被本帧 稍后 中的 恢复() 接管：函数正常返回空值，不再上抛。
-                self.stack.push(Object::Nil);
-                Ok(())
+            // 抛出未被本帧接管：继续向上展开调用方帧，直到被某帧 恢复() 接管或到驱动边界。
+            self.unwind_throw()?;
+        }
+        Ok(())
+    }
+
+    /// `崩溃了` 触发的栈展开：从当前帧起逐帧退出，执行每帧 `稍后` 并给 `恢复()` 接管机会。
+    ///
+    /// 某帧的 `稍后` 中调用 `恢复()` 取走 pending_throw 后即停止展开（该帧已压入空返回值，
+    /// 控制流回到正常取指）；否则一路展开到入口帧，由 `run_module`/`invoke_zero_arg`
+    /// 把哨兵转成对外的「未恢复的崩溃」错误。
+    fn unwind_throw(&mut self) -> VmResult<()> {
+        // 展开到驱动边界即停：顶层 execute 的 floor=0 会展开到入口帧之上；
+        // run_to_depth 嵌套驱动在其目标深度停下，把哨兵透出给外层收口。
+        while self.frames.len() > self.drive_floor {
+            let caught = self.exit_call_frame(Object::Nil, true)?;
+            if caught {
+                return Ok(());
             }
-            Err(e) => Err(e),
+        }
+        // 已展开到驱动边界：重新抛出哨兵，由最外层 run_module/invoke_zero_arg 转规范错误。
+        Err(VmError::new(THROW_SENTINEL))
+    }
+
+    /// 驱动取指执行，直到帧深度回落至 `target_depth`（用于标签处理器、`稍后` 等
+    /// 需要在指令处理过程中同步跑完一个完整子调用的场景）。
+    ///
+    /// 子调用通过 `enter_call_frame` 建帧后调用本方法：内层 `execute_steps` 持续取指，
+    /// 子函数帧 `返回` 时帧深度回到 `target_depth` 即返回，其返回值已压在值栈上。
+    fn run_to_depth(&mut self, target_depth: usize) -> VmResult<()> {
+        // 记录外层驱动下限，使目标帧在 `返回` 弹到该深度时正常收口而非误报缺帧。
+        let prev_floor = self.drive_floor;
+        self.drive_floor = target_depth;
+        let outcome = self.run_to_depth_inner(target_depth);
+        self.drive_floor = prev_floor;
+        outcome
+    }
+
+    fn run_to_depth_inner(&mut self, target_depth: usize) -> VmResult<()> {
+        loop {
+            if self.frames.len() <= target_depth {
+                return Ok(());
+            }
+            self.execute_steps()?;
         }
     }
 
@@ -1619,7 +1740,10 @@ impl<'m> Vm<'m> {
             let index = closure.function_index;
             let upvalues = closure.upvalues.clone();
             drop(closure);
-            return self.invoke_bytecode_function(module_id, index, upvalues, Vec::new());
+            // 稍后 项需在当前帧退出清理中同步跑完：建帧后驱动到帧深度回落。
+            let target = self.frames.len();
+            self.enter_call_frame(module_id, index, upvalues, Vec::new())?;
+            return self.run_to_depth(target);
         }
         match callee {
             Object::Builtin(builtin) => self.invoke_builtin(&builtin, Vec::new()),
