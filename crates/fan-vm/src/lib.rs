@@ -1411,7 +1411,8 @@ mod tests {
 定义 原生(\"goChanRecv\") 函数 读取(任意 管)\n 返回 空\n结束\n\
 定义 原生(\"goChanClose\") 函数 关闭(任意 管)\n 返回 空\n结束\n\
 定义 原生(\"goTaskWait\") 函数 等待(任意 任务)\n 返回 空\n结束\n\
-定义 原生(\"goTaskWaitAll\") 函数 等待全部(任意 任务组)\n 返回 空\n结束\n";
+定义 原生(\"goTaskWaitAll\") 函数 等待全部(任意 任务组)\n 返回 空\n结束\n\
+ 定义 原生(\"goSelect\") 函数 选择原生(任意 分支, 任意 有否则)\n 返回 空\n结束\n";
 
     #[test]
     fn 协程派生并等待取返回值() {
@@ -1641,6 +1642,152 @@ mod tests {
                 Object::Int(9),
                 Object::Int(16)
             ])
+        );
+    }
+
+    #[test]
+    fn 选择多就绪按声明序选第一个() {
+        // 确定性：两个管道都有值时，恒选源码中靠前的分支，多次运行一致。
+        let src = format!(
+            "{并发原语前缀}\n\
+             变量 a = 创建管道(1)\n 变量 b = 创建管道(1)\n\
+             发送(a, \"甲\")\n 发送(b, \"乙\")\n\
+             变量 序号, 值, ok = 选择原生([\
+               {{\"op\": \"recv\", \"chan\": a}}, \
+               {{\"op\": \"recv\", \"chan\": b}}\
+             ], 假)\n\
+             [序号, 值, ok]"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![
+                Object::Int(0),
+                Object::Str("甲".into()),
+                Object::Bool(true)
+            ])
+        );
+    }
+
+    #[test]
+    fn 选择否则分支非阻塞不挂起() {
+        // 所有分支不可操作且提供否则：立即返回 (-1, 空, 假)，fiber 不挂起。
+        let src = format!(
+            "{并发原语前缀}\n\
+             变量 c = 创建管道(1)\n\
+             变量 序号, 值, ok = 选择原生([\
+               {{\"op\": \"recv\", \"chan\": c}}\
+             ], 真)\n\
+             [序号, ok]"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![Object::Int(-1), Object::Bool(false)])
+        );
+    }
+
+    #[test]
+    fn 选择挂起后被另一协程唤醒命中并交付() {
+        // 无否则、分支暂不可操作 → 多路登记挂起；生产者发送后信号唤醒，重入提交读取结果。
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 生产者(任意 管)\n 发送(管, \"迟到的值\")\n结束\n\
+             变量 d = 创建管道(0)\n\
+             变量 t = 启动 生产者(d)\n\
+             变量 序号, 值, ok = 选择原生([\
+               {{\"op\": \"recv\", \"chan\": d}}\
+             ], 假)\n\
+             等待(t)\n\
+             [序号, 值, ok]"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![
+                Object::Int(0),
+                Object::Str("迟到的值".into()),
+                Object::Bool(true)
+            ])
+        );
+    }
+
+    #[test]
+    fn 选择多路挂起命中先就绪的非首分支() {
+        // 两个无缓冲读取分支都挂起，第二个通道先被满足 → 唤醒记录分支 1，重入不重扫。
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 晚生产者(任意 管)\n 发送(管, 99)\n结束\n\
+             变量 f = 创建管道(0)\n 变量 g = 创建管道(0)\n\
+             变量 t = 启动 晚生产者(g)\n\
+             变量 序号, 值, ok = 选择原生([\
+               {{\"op\": \"recv\", \"chan\": f}}, \
+               {{\"op\": \"recv\", \"chan\": g}}\
+             ], 假)\n\
+             等待(t)\n\
+             [序号, 值]"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![Object::Int(1), Object::Int(99)])
+        );
+    }
+
+    #[test]
+    fn 选择发送分支就绪立即入队() {
+        // 有缓冲未满的发送分支立即可操作：命中序号 0，随后可从管道回读该值。
+        let src = format!(
+            "{并发原语前缀}\n\
+             变量 e = 创建管道(1)\n\
+             变量 序号, 值, ok = 选择原生([\
+               {{\"op\": \"send\", \"chan\": e, \"value\": \"发出\"}}\
+             ], 假)\n\
+             变量 回读, rok = 读取(e)\n\
+             [序号, ok, 回读]"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![
+                Object::Int(0),
+                Object::Bool(true),
+                Object::Str("发出".into())
+            ])
+        );
+    }
+
+    #[test]
+    fn 选择挂起等待时管道关闭返回关闭态() {
+        // select 读取挂起期间管道被关闭：唤醒走关闭分支，返回 (序号, 空, 假) 而非死锁。
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 延迟关闭(任意 管)\n 关闭(管)\n结束\n\
+             变量 h = 创建管道(0)\n\
+             变量 t = 启动 延迟关闭(h)\n\
+             变量 序号, 值, ok = 选择原生([\
+               {{\"op\": \"recv\", \"chan\": h}}\
+             ], 假)\n\
+             等待(t)\n\
+             [序号, ok]"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![Object::Int(0), Object::Bool(false)])
+        );
+    }
+
+    #[test]
+    fn 选择无否则全阻塞报死锁规范错误() {
+        // 无否则、所有分支永久不可操作 → 既有死锁检测捕获，报规范错误而非静默挂起。
+        let src = format!(
+            "{并发原语前缀}\n\
+             变量 a = 创建管道(0)\n 变量 b = 创建管道(1)\n\
+             选择原生([\
+               {{\"op\": \"recv\", \"chan\": a}}, \
+               {{\"op\": \"recv\", \"chan\": b}}\
+             ], 假)"
+        );
+        let err = run_source(&src).expect_err("全部分支阻塞应触发死锁检测");
+        assert!(
+            err.message.contains("所有协程均阻塞"),
+            "实际：{}",
+            err.message
         );
     }
 }

@@ -68,6 +68,8 @@ pub struct Fiber {
     pub resume: Option<PendingResume>,
     /// `等待全部` 跨多次挂起/唤醒保留的任务组状态（随 fiber 整体 swap 搬运）。
     pub wait_all: Option<WaitAllState>,
+    /// `选择` 跨挂起/唤醒保留的多路选择状态（随 fiber 整体 swap 搬运）。
+    pub select: Option<SelectState>,
 }
 
 /// `等待全部` 的进行态：按句柄顺序排列的任务 id 列表。
@@ -78,6 +80,46 @@ pub struct Fiber {
 pub struct WaitAllState {
     /// 按调用方句柄顺序排列的任务 fiber id（结果也按此顺序汇聚）。
     pub task_ids: Vec<u64>,
+}
+
+/// 选择分支的操作种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectOp {
+    /// 管道读取分支。
+    Recv,
+    /// 管道发送分支。
+    Send,
+}
+
+/// 一个选择分支的静态描述（从凡语描述符字典解析而来，随 fiber 搬运）。
+#[derive(Debug, Clone)]
+pub struct SelectBranch {
+    /// 分支在源码中的声明序号（决定多就绪时的确定性优先级，越小越优先）。
+    pub index: usize,
+    /// 读或写。
+    pub op: SelectOp,
+    /// 目标管道句柄 id。
+    pub chan_id: u64,
+    /// 发送分支携带的待发送值；读取分支为 None。
+    pub value: Option<Object>,
+}
+
+/// `选择` 的进行态：已解析的分支列表 + 是否提供了非阻塞的 `否则` 分支。
+///
+/// 与等待全部同理，描述符数组仅在首次进入 goSelect 时从值栈解析一次，之后随 fiber
+/// 搬运；每次被某通道唤醒后整条原生重入、按声明序重新扫描。
+#[derive(Debug, Clone)]
+pub struct SelectState {
+    /// 按声明顺序排列的分支。
+    pub branches: Vec<SelectBranch>,
+    /// 是否提供 `否则`（提供时全不可操作应立即返回而非挂起）。
+    pub has_else: bool,
+    /// 挂起期间被某通道唤醒时，由唤醒路径写入命中的分支序号；重入后直接提交该分支，
+    /// 不再重新扫描（握手已在唤醒方完成，重扫会因通道恢复空态而误判为不可操作）。
+    pub woken_branch: Option<usize>,
+    /// 唤醒命中分支的交付结果：读取为 `(值, ok)`，发送/关闭为 `(Nil, 真/假)`，
+    /// 由唤醒路径在登记命中分支时一并写入，重入后直接作为 goSelect 的返回三元组。
+    pub woken_outcome: Option<(Object, bool)>,
 }
 
 /// 阻塞原生挂起后的恢复点：恢复指令偏移 + 唤醒时的交付。
@@ -111,6 +153,7 @@ impl Fiber {
             error: None,
             resume: None,
             wait_all: None,
+            select: None,
         }
     }
 }
@@ -127,6 +170,10 @@ pub enum WaitCause {
     /// 任务组 `等待全部` 挂起：仅作为「重新扫描」信号唤醒，唤醒不做任何值栈交付，
     /// 由 goTaskWaitAll 重入后自行重新扫描并在全部终结时压入唯一一个汇聚结果。
     TaskGroup(u64),
+    /// `选择` 挂起：一个 select fiber 同时登记到多个通道（每个通道的 waiter 表里各有
+    /// 其 id），任一通道可操作即唤醒；唤醒后由 goSelect 重入重扫，并撤销其余通道登记。
+    /// 参数仅用于诊断，实际多路登记保存在各 ChanInner 的 waiter 队列中。
+    Select,
 }
 
 /// 一个挂起登记：fiber 句柄 id + 等待条件。
@@ -326,7 +373,11 @@ pub enum Resource {
     /// 管道真实状态。
     Chan(ChanInner),
     /// 协程 fiber 的完整执行态。
-    Fiber(Fiber),
+    ///
+    /// 装箱持有：Fiber 携带帧/栈/槽等大体积 Vec，明显大于管道变体；装箱让 `Resource`
+    /// 本身保持指针大小，避免枚举按最大变体整体扩容（clippy large_enum_variant），
+    /// 也让资源表里每个句柄位的内存占用稳定。阶段 A 单线程，`Box` 不引入 Send/Sync 约束。
+    Fiber(Box<Fiber>),
 }
 
 impl Resource {
@@ -349,7 +400,7 @@ impl Resource {
     /// 以可变借用取出 fiber；句柄种类不符返回规范错误。
     pub fn as_fiber_mut(&mut self) -> Result<&mut Fiber, String> {
         match self {
-            Resource::Fiber(f) => Ok(f),
+            Resource::Fiber(f) => Ok(f.as_mut()),
             Resource::Chan(_) => Err("句柄指向的是管道而非任务".to_string()),
         }
     }
@@ -358,10 +409,10 @@ impl Resource {
 /// 从资源位取出 Fiber 所有权，原位留下一个空 Fiber 占位（调用方随后会写回真实状态）。
 ///
 /// 仅用于调度器在 VM 与资源表之间交换执行态；占位 Fiber 不会被调度，因其句柄 id
-/// 不在就绪/等待队列中。
-pub fn take_fiber(f: &mut Fiber) -> Fiber {
+/// 不在就绪/等待队列中。入参为装箱 fiber，返回拆箱后的真实态，原位重新装入空占位。
+pub fn take_fiber(f: &mut Box<Fiber>) -> Fiber {
     std::mem::replace(
-        f,
+        f.as_mut(),
         Fiber::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()),
     )
 }
@@ -389,7 +440,7 @@ impl ResourceTable {
 
     /// 登记一个协程 fiber（其完整执行态随资源挂载，按句柄 id 取用）。
     pub fn insert_fiber(&mut self, id: u64, fiber: Fiber) {
-        self.resources.insert(id, Resource::Fiber(fiber));
+        self.resources.insert(id, Resource::Fiber(Box::new(fiber)));
     }
 
     /// 可变借用某 id 的资源；id 未登记返回错误。
@@ -404,6 +455,17 @@ impl ResourceTable {
         self.resources
             .get(&id)
             .ok_or_else(|| format!("句柄 #{id} 未登记或已释放"))
+    }
+
+    /// 该 fiber 是否正以 `选择` 多路等待挂起（其 select_state 仍在）。
+    ///
+    /// 通道唤醒据此分流：select fiber 走信号唤醒（重入重扫，不做值交付），
+    /// 普通单通道等待者走值/错误交付。
+    pub fn is_select_waiter(&self, fiber_id: u64) -> bool {
+        matches!(
+            self.resources.get(&fiber_id),
+            Some(Resource::Fiber(f)) if f.select.is_some()
+        )
     }
 
     /// 取出并移除某 id 的资源（显式释放/任务终结回收）。

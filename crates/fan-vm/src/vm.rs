@@ -187,6 +187,8 @@ pub struct Vm<'m> {
     main_finished: bool,
     /// 当前 fiber 的 `等待全部` 进行态，snapshot/load 时随 fiber 整体搬运。
     wait_all_state: Option<crate::scheduler::WaitAllState>,
+    /// 当前 fiber 的 `选择` 进行态，snapshot/load 时随 fiber 整体搬运。
+    select_state: Option<crate::scheduler::SelectState>,
     /// 主模块借用的生命周期标记（兼容既有 `Vm::new(&module, ..)` 签名）。
     _marker: std::marker::PhantomData<&'m ()>,
 }
@@ -250,6 +252,7 @@ impl<'m> Vm<'m> {
             in_fiber_event_loop: false,
             main_finished: false,
             wait_all_state: None,
+            select_state: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -1018,11 +1021,11 @@ impl<'m> Vm<'m> {
                 let idx = self.read_u16(&chunk)? as usize;
                 let name = self.string_const(&chunk, idx)?;
                 let argc = self.take_marked_count()?;
-                // 展开实参路径的标记在首跑即被消费，无法安全重入；任务组等待只接收单个
-                // 数组实参、编译为非标记的 CallNative，故这里不应出现 goTaskWaitAll。
-                debug_assert_ne!(
-                    name, "goTaskWaitAll",
-                    "等待全部 不支持展开实参（CallNativeMarked 无法重入）"
+                // 展开实参路径的标记在首跑即被消费，无法安全重入；等待全部/选择 只接收
+                // 固定实参、编译为非标记的 CallNative，故这里不应出现重入型原生。
+                debug_assert!(
+                    !Self::is_reenter_native(&name),
+                    "重入型并发原生不支持展开实参（CallNativeMarked 无法重入）"
                 );
                 let resume_ip = self.frames.last().expect("帧存在").ip;
                 self.call_native_resumable(&name, argc, resume_ip, false)?;
@@ -1178,10 +1181,10 @@ impl<'m> Vm<'m> {
                 let argc = self.read_u8(&chunk)? as usize;
                 let name = self.string_const(&chunk, idx)?;
                 // 此时 ip 已越过整条 CallNative。一次性原语用 after_ip 作恢复点；
-                // 重入型 等待全部 需回到指令起点重跑。指令总长 = 1 字节操作码 + operand_size
-                //（u16 常量索引 + u8 实参数 = 3 字节操作数），即 after_ip - 4。
+                // 重入型原语（等待全部/选择）需回到指令起点重跑。指令总长 = 1 字节操作码
+                // + operand_size（u16 常量索引 + u8 实参数 = 3 字节操作数），即 after_ip - 4。
                 let after_ip = self.frames.last().expect("帧存在").ip;
-                let reenter = name == "goTaskWaitAll";
+                let reenter = Self::is_reenter_native(&name);
                 let resume_ip = if reenter {
                     after_ip - (1 + template.operand_size())
                 } else {
@@ -1824,6 +1827,7 @@ impl<'m> Vm<'m> {
             error: None,
             resume: self.pending_resume.take(),
             wait_all: self.wait_all_state.take(),
+            select: self.select_state.take(),
         }
     }
 
@@ -1849,6 +1853,7 @@ impl<'m> Vm<'m> {
         self.pending_throw = fiber.pending_throw.take();
         self.drive_floor = fiber.drive_floor;
         self.wait_all_state = fiber.wait_all.take();
+        self.select_state = fiber.select.take();
         resume_error
     }
 
@@ -2101,6 +2106,12 @@ impl<'m> Vm<'m> {
         Ok(())
     }
 
+    /// 重入型并发原生：挂起后恢复点指回调用指令、续体不做值栈交付，唤醒后整条原生带
+    /// 实参从头重扫。用于需要「检查→挂起→被信号唤醒→再检查」循环的多路/汇聚原语。
+    fn is_reenter_native(name: &str) -> bool {
+        matches!(name, "goTaskWaitAll" | "goSelect")
+    }
+
     /// 分派 `go*` 并发原生。返回 true 表示已处理；false 表示不是并发契约（交回常规内建）。
     ///
     /// 命名分层：凡语表层经 SDK 用中文函数包装，括号内英文契约名固定走这里，
@@ -2115,6 +2126,7 @@ impl<'m> Vm<'m> {
             "goChanCap" => self.go_chan_cap(argc).map(|_| true),
             "goTaskWait" => self.go_task_wait(argc).map(|_| true),
             "goTaskWaitAll" => self.go_task_wait_all(argc).map(|_| true),
+            "goSelect" => self.go_select(argc).map(|_| true),
             _ => Ok(false),
         }
     }
@@ -2202,6 +2214,66 @@ impl<'m> Vm<'m> {
         Ok(())
     }
 
+    /// 通道可操作时唤醒一个等待 fiber，自动区分普通单通道等待与 `选择` 多路等待。
+    ///
+    /// `chan_id`/`op` 指明由哪个通道的读或写触发；`delivery` 是普通等待者的交付值
+    ///（读取为 `(值, 真)` 元组、发送为 Nil；关闭路径为 Nil）。
+    ///
+    /// - 普通等待者：按既有约定把交付值写入恢复续体。
+    /// - select 等待者：该 fiber 同时登记在多个通道。先据 `(chan_id, op)` 在其 select
+    ///   状态里定位命中分支并记录结果，再撤销它在**所有**分支通道的 waiter 登记（避免
+    ///   幽灵唤醒/重复触发），最后以纯信号唤醒；goSelect 重入后直接提交记录好的分支结果，
+    ///   不再重扫（握手已在本唤醒路径完成，通道可能已恢复空态）。
+    fn wake_channel_waiter(
+        &mut self,
+        fiber_id: u64,
+        chan_id: u64,
+        op: crate::scheduler::SelectOp,
+        delivery: Object,
+    ) -> VmResult<()> {
+        if !self.resources.is_select_waiter(fiber_id) {
+            return self.wake_fiber(fiber_id, delivery);
+        }
+        // 1) 定位命中分支并记录结果（读取出交付元组里的值/ok；发送/关闭为 Nil）。
+        let outcome = match op {
+            crate::scheduler::SelectOp::Recv => match delivery {
+                Object::Tuple(items) if items.len() == 2 => {
+                    let ok = matches!(items.get(1), Some(Object::Bool(true)));
+                    (items.first().cloned().unwrap_or(Object::Nil), ok)
+                }
+                // 关闭广播等无显式元组的读取唤醒：返回关闭态 (Nil, 假)。
+                _ => (Object::Nil, false),
+            },
+            crate::scheduler::SelectOp::Send => (Object::Nil, true),
+        };
+        let branch_index = {
+            let res = self.resources.get_mut(fiber_id).map_err(VmError::new)?;
+            let fiber = res.as_fiber_mut().map_err(VmError::new)?;
+            let state = fiber
+                .select
+                .as_mut()
+                .ok_or_else(|| VmError::new("select 等待者缺少选择状态"))?;
+            let found = state
+                .branches
+                .iter()
+                .position(|b| b.chan_id == chan_id && b.op == op);
+            let index =
+                found.ok_or_else(|| VmError::new("select 唤醒的通道/操作不在其分支列表中"))?;
+            state.woken_branch = Some(index);
+            state.woken_outcome = Some(outcome);
+            let all_ids: Vec<u64> = state.branches.iter().map(|b| b.chan_id).collect();
+            all_ids
+        };
+        // 2) 撤销该 fiber 在所有分支通道的 waiter 登记。
+        for id in branch_index {
+            if let Ok(crate::scheduler::Resource::Chan(ch)) = self.resources.get_mut(id) {
+                ch.remove_waiter(fiber_id);
+            }
+        }
+        // 3) 纯信号唤醒（重入 goSelect 读 select_state 里记录的结果）。
+        self.wake_fiber_signal(fiber_id)
+    }
+
     /// `goChanNew(capacity)`：创建管道，压入 Channel 句柄。
     fn go_chan_new(&mut self, argc: usize) -> VmResult<()> {
         let args = self.pop_args(argc)?;
@@ -2266,9 +2338,14 @@ impl<'m> Vm<'m> {
                 chan.take_recv_waiter()
             };
             if let Some(reader_id) = reader_id {
-                // 读取方恢复时压入 (值, 真)，与其多返回值绑定一致。
+                // 读取方恢复时压入 (值, 真)，与其多返回值绑定一致；select 等待者按信号分流。
                 let delivered = Object::tuple(vec![value, Object::Bool(true)]);
-                self.wake_fiber(reader_id, delivered)?;
+                self.wake_channel_waiter(
+                    reader_id,
+                    chan_id,
+                    crate::scheduler::SelectOp::Recv,
+                    delivered,
+                )?;
                 // 发送原语无返回值：压 Nil 供语句位的 Pop 消费，保持值栈平衡。
                 self.stack.push(Object::Nil);
                 return Ok(());
@@ -2305,9 +2382,14 @@ impl<'m> Vm<'m> {
                     }
                 };
                 if let Some((reader_id, popped)) = delivered_value {
-                    // 读取方恢复时压入 (值, 真)，与其多返回值绑定一致。
+                    // 读取方恢复时压入 (值, 真)；select 等待者按信号分流。
                     let delivered = Object::tuple(vec![popped, Object::Bool(true)]);
-                    self.wake_fiber(reader_id, delivered)?;
+                    self.wake_channel_waiter(
+                        reader_id,
+                        chan_id,
+                        crate::scheduler::SelectOp::Recv,
+                        delivered,
+                    )?;
                 }
                 // 发送原语无返回值：压 Nil 供语句位的 Pop 消费，保持值栈平衡。
                 self.stack.push(Object::Nil);
@@ -2384,8 +2466,13 @@ impl<'m> Vm<'m> {
             chan.take_send_waiter()
         };
         if let Some((sender_id, parked_value)) = send_waiter {
-            // 发送方原语无返回值，唤醒时交付 Nil 维持其栈平衡。
-            self.wake_fiber(sender_id, Object::Nil)?;
+            // 发送方原语无返回值，唤醒时交付 Nil；select 等待者按信号分流。
+            self.wake_channel_waiter(
+                sender_id,
+                chan_id,
+                crate::scheduler::SelectOp::Send,
+                Object::Nil,
+            )?;
             self.push_call_result(vec![parked_value, Object::Bool(true)]);
             return Ok(());
         }
@@ -2439,7 +2526,13 @@ impl<'m> Vm<'m> {
             }
         };
         if let Some(sender_id) = waiter {
-            self.wake_fiber(sender_id, Object::Nil)?;
+            // 发送方唤醒交付 Nil；select 等待者按信号分流。
+            self.wake_channel_waiter(
+                sender_id,
+                chan_id,
+                crate::scheduler::SelectOp::Send,
+                Object::Nil,
+            )?;
         }
         Ok(())
     }
@@ -2458,10 +2551,16 @@ impl<'m> Vm<'m> {
             .as_channel_mut()
             .map_err(VmError::new)?;
         chan.close().map_err(VmError::new)?;
-        // 关闭广播：唤醒所有等待读取的 fiber（它们将读到关闭态）。
-        while let Some(reader_id) = chan.take_recv_waiter() {
-            self.scheduler.remove_waiting(reader_id);
-            self.scheduler.enqueue_ready(reader_id);
+        // 关闭广播：先收集全部等待读取的 fiber id 再释放通道借用，随后统一唤醒
+        //（普通读取者读到关闭态；select 读取者按信号分流并撤销其在其它通道的登记）。
+        let readers: Vec<u64> = std::iter::from_fn(|| chan.take_recv_waiter()).collect();
+        for reader_id in readers {
+            self.wake_channel_waiter(
+                reader_id,
+                chan_id,
+                crate::scheduler::SelectOp::Recv,
+                Object::Nil,
+            )?;
         }
         self.stack.push(Object::Nil);
         Ok(())
@@ -2653,6 +2752,314 @@ impl<'m> Vm<'m> {
         self.wait_all_state = None;
         self.stack.push(Object::array(results));
         Ok(())
+    }
+
+    /// 从描述符字典取字符串键对应的值（缺失返回 Nil）。
+    fn dict_field(dict: &fan_object::FanDict, key: &str) -> Object {
+        dict.get(&Object::Str(key.into())).unwrap_or(Object::Nil)
+    }
+
+    /// 首次进入 goSelect 时把凡语描述符解析为随 fiber 搬运的 SelectState。
+    ///
+    /// 入参约定（命名分层：与宿主通信的字段键用英文）：
+    /// - 分支数组：`[{"op":"recv","chan":句柄}, {"op":"send","chan":句柄,"value":值}, ...]`
+    /// - 第二参数 has_else：布尔，提供 `否则` 为真。
+    fn parse_select_args(&mut self, argc: usize) -> VmResult<crate::scheduler::SelectState> {
+        let args = self.pop_args(argc)?;
+        let branch_array = match args.first() {
+            Some(Object::Array(a)) => a.0.borrow().clone(),
+            other => {
+                return Err(VmError::new(format!(
+                    "选择 期望分支描述符数组作为首参，实际为 {}",
+                    other
+                        .map(|o| o.kind().to_string())
+                        .unwrap_or_else(|| "空".to_string())
+                )))
+            }
+        };
+        let has_else = matches!(args.get(1), Some(Object::Bool(true)));
+        let mut branches = Vec::with_capacity(branch_array.len());
+        for (index, item) in branch_array.iter().enumerate() {
+            let Object::Dict(dict) = item else {
+                return Err(VmError::new(format!(
+                    "选择 的第 {index} 个分支必须是字典描述符，实际为 {}",
+                    item.kind()
+                )));
+            };
+            let op_str = match Self::dict_field(dict, "op") {
+                Object::Str(s) => s.to_string(),
+                other => {
+                    return Err(VmError::new(format!(
+                        "选择 分支 {index} 的 op 必须是字符串 recv/send，实际为 {}",
+                        other.kind()
+                    )))
+                }
+            };
+            let chan_id = Self::channel_id_of(&Self::dict_field(dict, "chan"))?;
+            let (op, value) = match op_str.as_str() {
+                "recv" => (crate::scheduler::SelectOp::Recv, None),
+                "send" => (
+                    crate::scheduler::SelectOp::Send,
+                    Some(Self::dict_field(dict, "value")),
+                ),
+                other => {
+                    return Err(VmError::new(format!(
+                        "选择 分支 {index} 的 op 非法：{other}（仅支持 recv/send）"
+                    )))
+                }
+            };
+            branches.push(crate::scheduler::SelectBranch {
+                index,
+                op,
+                chan_id,
+                value,
+            });
+        }
+        Ok(crate::scheduler::SelectState {
+            branches,
+            has_else,
+            woken_branch: None,
+            woken_outcome: None,
+        })
+    }
+
+    /// `goSelect(branches, has_else)`：多路复用管道收发。
+    ///
+    /// 采用与 等待全部 相同的**重入扫描模型**：首次解析描述符并缓存到 select_state；
+    /// 每次进入按声明序扫描，第一个可立即操作的分支即执行其收发并返回结果；多就绪时
+    /// 声明序保证确定性。全不可操作时：有 `否则` 立即返回 else 标记（不挂起）；否则把
+    /// 当前 fiber 登记到所有分支通道的 waiter 队列后挂起，任一通道可操作即信号唤醒、
+    /// 重入重扫，并先撤销该 fiber 在其余通道的登记，避免重复触发/幽灵唤醒。
+    ///
+    /// 返回值（凡侧 SDK 据此分派回调）：
+    /// - 命中读取分支：`(分支序号, 收到值, 真)`；关闭耗尽：`(分支序号, 空, 假)`。
+    /// - 命中发送分支：`(分支序号, 空, 真)`。
+    /// - 走了否则：`(-1, 空, 假)`。
+    fn go_select(&mut self, argc: usize) -> VmResult<()> {
+        if self.select_state.is_none() {
+            self.select_state = Some(self.parse_select_args(argc)?);
+        }
+        let fiber_id = self.require_fiber_id()?;
+
+        // 0) 重入路径：挂起期间已被某通道唤醒，唤醒路径已把命中分支序号与交付结果
+        //    写入 select_state。直接提交记录结果，不再重扫——握手在唤醒方已完成，
+        //    通道此刻可能已恢复空态，重扫会误判为不可操作而再次挂起（死锁）。
+        if let Some(branch_index) = self
+            .select_state
+            .as_ref()
+            .expect("选择 状态存在")
+            .woken_branch
+        {
+            let (value, ok) = self
+                .select_state
+                .as_ref()
+                .expect("选择 状态存在")
+                .woken_outcome
+                .clone()
+                .unwrap_or((Object::Nil, false));
+            self.select_state = None;
+            self.push_call_result(vec![
+                Object::Int(branch_index as i64),
+                value,
+                Object::Bool(ok),
+            ]);
+            return Ok(());
+        }
+
+        // 取出本轮分支快照（select_state 仍保留，直到本原生最终返回才清空）。
+        let branches = self
+            .select_state
+            .as_ref()
+            .expect("选择 状态存在")
+            .branches
+            .clone();
+        let has_else = self.select_state.as_ref().expect("选择 状态存在").has_else;
+
+        // 1) 按声明序扫描可立即操作的分支，命中即执行并返回；多就绪时声明序保证确定性。
+        for branch in &branches {
+            let ready = self.select_branch_ready(branch)?;
+            if !ready {
+                continue;
+            }
+            let result = self.commit_select_branch(branch, fiber_id)?;
+            self.select_state = None;
+            self.push_call_result(result);
+            return Ok(());
+        }
+
+        // 2) 全不可操作：有否则则非阻塞返回 else 标记（不挂起）。
+        if has_else {
+            self.select_state = None;
+            self.push_call_result(vec![Object::Int(-1), Object::Nil, Object::Bool(false)]);
+            return Ok(());
+        }
+
+        // 3) 无否则：登记到所有分支通道的 waiter 队列，多路等待后挂起。
+        //    同一 fiber 在多个通道各登记一次；唤醒路径会撤销其余通道的幽灵登记。
+        for branch in &branches {
+            let chan = self
+                .resources
+                .get_mut(branch.chan_id)
+                .map_err(VmError::new)?
+                .as_channel_mut()
+                .map_err(VmError::new)?;
+            match branch.op {
+                crate::scheduler::SelectOp::Recv => chan.add_recv_waiter(fiber_id),
+                crate::scheduler::SelectOp::Send => {
+                    // 发送分支的值随等待登记存通道侧（fiber 挂起后私有态会被换出）。
+                    let value = branch.value.clone().unwrap_or(Object::Nil);
+                    chan.add_send_waiter(fiber_id, value);
+                }
+            }
+        }
+        // 调度器等待集只记一条（死锁判定用），多路细节在各通道 waiter 表里。
+        self.scheduler.add_waiting(fiber_id, WaitCause::Select);
+        Err(VmError::new(YIELD_SENTINEL))
+    }
+
+    /// 判定某选择分支此刻是否可立即操作（只判定不改状态）。
+    fn select_branch_ready(&self, branch: &crate::scheduler::SelectBranch) -> VmResult<bool> {
+        let chan = self
+            .resources
+            .get(branch.chan_id)
+            .map_err(VmError::new)?
+            .as_channel()
+            .map_err(VmError::new)?;
+        Ok(match branch.op {
+            // 读取：缓冲有值、已关闭（耗尽也立即返回关闭态）、或有发送方等待会合。
+            crate::scheduler::SelectOp::Recv => {
+                !chan.is_empty() || chan.is_closed() || chan.send_waiter_count() > 0
+            }
+            // 发送：关闭属编程错误（在 commit 阶段报）；可入队或有读取方会合即就绪。
+            crate::scheduler::SelectOp::Send => {
+                matches!(chan.try_send(), crate::scheduler::TrySend::Enqueued)
+            }
+        })
+    }
+
+    /// 执行一个已判定就绪的选择分支，返回压栈用的三元组结果。
+    fn commit_select_branch(
+        &mut self,
+        branch: &crate::scheduler::SelectBranch,
+        fiber_id: u64,
+    ) -> VmResult<Vec<Object>> {
+        let idx = Object::Int(branch.index as i64);
+        match branch.op {
+            crate::scheduler::SelectOp::Recv => {
+                // 复用既有读取的三段优先级：缓冲 → 发送方会合 → 关闭态。
+                let verdict = {
+                    let chan = self
+                        .resources
+                        .get(branch.chan_id)
+                        .map_err(VmError::new)?
+                        .as_channel()
+                        .map_err(VmError::new)?;
+                    chan.try_recv()
+                };
+                if let crate::scheduler::TryRecv::Value = verdict {
+                    let value = {
+                        let chan = self
+                            .resources
+                            .get_mut(branch.chan_id)
+                            .map_err(VmError::new)?
+                            .as_channel_mut()
+                            .map_err(VmError::new)?;
+                        chan.pop().unwrap_or(Object::Nil)
+                    };
+                    self.pump_one_send_waiter(branch.chan_id)?;
+                    return Ok(vec![idx, value, Object::Bool(true)]);
+                }
+                if let crate::scheduler::TryRecv::Closed = verdict {
+                    return Ok(vec![idx, Object::Nil, Object::Bool(false)]);
+                }
+                // Pending：与等待中的发送方会合。
+                let send_waiter = {
+                    let chan = self
+                        .resources
+                        .get_mut(branch.chan_id)
+                        .map_err(VmError::new)?
+                        .as_channel_mut()
+                        .map_err(VmError::new)?;
+                    chan.take_send_waiter()
+                };
+                if let Some((sender_id, parked)) = send_waiter {
+                    self.wake_channel_waiter(
+                        sender_id,
+                        branch.chan_id,
+                        crate::scheduler::SelectOp::Send,
+                        Object::Nil,
+                    )?;
+                    return Ok(vec![idx, parked, Object::Bool(true)]);
+                }
+                // 关闭竞态兜底：判定后被关闭。
+                Ok(vec![idx, Object::Nil, Object::Bool(false)])
+            }
+            crate::scheduler::SelectOp::Send => {
+                let value = branch.value.clone().unwrap_or(Object::Nil);
+                let (capacity, has_recv_waiter) = {
+                    let chan = self
+                        .resources
+                        .get(branch.chan_id)
+                        .map_err(VmError::new)?
+                        .as_channel()
+                        .map_err(VmError::new)?;
+                    (chan.capacity(), chan.recv_waiter_count() > 0)
+                };
+                if capacity == Some(0) && has_recv_waiter {
+                    // 无缓冲会合：把值交给读取方并唤醒。
+                    let reader_id = {
+                        let chan = self
+                            .resources
+                            .get_mut(branch.chan_id)
+                            .map_err(VmError::new)?
+                            .as_channel_mut()
+                            .map_err(VmError::new)?;
+                        chan.take_recv_waiter()
+                    };
+                    if let Some(reader_id) = reader_id {
+                        let delivered = Object::tuple(vec![value, Object::Bool(true)]);
+                        self.wake_channel_waiter(
+                            reader_id,
+                            branch.chan_id,
+                            crate::scheduler::SelectOp::Recv,
+                            delivered,
+                        )?;
+                    }
+                } else {
+                    // 有缓冲且未满：入队并可能满足一个等待读取方。
+                    let delivered_value = {
+                        let chan = self
+                            .resources
+                            .get_mut(branch.chan_id)
+                            .map_err(VmError::new)?
+                            .as_channel_mut()
+                            .map_err(VmError::new)?;
+                        if chan.is_closed() {
+                            return Err(VmError::new("向已关闭的管道发送数据"));
+                        }
+                        chan.push(value);
+                        match chan.take_recv_waiter() {
+                            Some(reader_id) => {
+                                let popped = chan.pop().unwrap_or(Object::Nil);
+                                Some((reader_id, popped))
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some((reader_id, popped)) = delivered_value {
+                        let delivered = Object::tuple(vec![popped, Object::Bool(true)]);
+                        self.wake_channel_waiter(
+                            reader_id,
+                            branch.chan_id,
+                            crate::scheduler::SelectOp::Recv,
+                            delivered,
+                        )?;
+                    }
+                }
+                let _ = fiber_id;
+                Ok(vec![idx, Object::Nil, Object::Bool(true)])
+            }
+        }
     }
 
     /// 退出当前（最内层）字节码函数帧并做完整清理。
