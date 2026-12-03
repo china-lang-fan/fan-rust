@@ -66,6 +66,18 @@ pub struct Fiber {
     /// 唤醒方在入队就绪前写入待交付值，fiber 被换回 VM 时压栈并从该 ip 继续，
     /// 整条原生调用不重复执行、实参也无需手工压回。
     pub resume: Option<PendingResume>,
+    /// `等待全部` 跨多次挂起/唤醒保留的任务组状态（随 fiber 整体 swap 搬运）。
+    pub wait_all: Option<WaitAllState>,
+}
+
+/// `等待全部` 的进行态：按句柄顺序排列的任务 id 列表。
+///
+/// 任务组等待是「检查→挂起→被某任务唤醒→再检查」的循环；任务数组仅在首次调用时
+/// 从值栈取得，之后存于此随 fiber 搬运，避免每次唤醒都重新压入实参。
+#[derive(Debug, Clone)]
+pub struct WaitAllState {
+    /// 按调用方句柄顺序排列的任务 fiber id（结果也按此顺序汇聚）。
+    pub task_ids: Vec<u64>,
 }
 
 /// 阻塞原生挂起后的恢复点：恢复指令偏移 + 唤醒时的交付。
@@ -98,6 +110,7 @@ impl Fiber {
             result: None,
             error: None,
             resume: None,
+            wait_all: None,
         }
     }
 }
@@ -109,8 +122,11 @@ pub enum WaitCause {
     Recv(u64),
     /// 等待向指定管道发送（值由发送方在握手时另存，见 Scheduler 注释）。
     Send(u64),
-    /// 等待指定任务 fiber 结束。
+    /// 等待指定任务 fiber 结束（单任务 `等待`：唤醒时由 finisher 交付该任务的结果/错误）。
     Task(u64),
+    /// 任务组 `等待全部` 挂起：仅作为「重新扫描」信号唤醒，唤醒不做任何值栈交付，
+    /// 由 goTaskWaitAll 重入后自行重新扫描并在全部终结时压入唯一一个汇聚结果。
+    TaskGroup(u64),
 }
 
 /// 一个挂起登记：fiber 句柄 id + 等待条件。

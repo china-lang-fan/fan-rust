@@ -179,6 +179,14 @@ pub struct Vm<'m> {
     /// 仅在此模式下，单函数帧的 `返回` 才代表一个独立 fiber 的结束（透出 FIBER_DONE
     /// 哨兵）；测试运行器等经 run_to_depth 的嵌套驱动里，单帧返回是普通子调用收口。
     in_fiber_event_loop: bool,
+    /// 主 fiber 是否已在入口帧 Halt 终结。
+    ///
+    /// 主 fiber 终结后其执行态只留在 VM（不进资源表），资源位 MAIN_FIBER_ID 不再持有
+    /// 可恢复的帧链。此后派生 fiber 再终结时，不得 `take_fiber(MAIN_FIBER_ID)` 重载主态
+    /// （会取到空占位 fiber、帧深为 0 而 panic）；改为清空 current，交由事件循环收尾。
+    main_finished: bool,
+    /// 当前 fiber 的 `等待全部` 进行态，snapshot/load 时随 fiber 整体搬运。
+    wait_all_state: Option<crate::scheduler::WaitAllState>,
     /// 主模块借用的生命周期标记（兼容既有 `Vm::new(&module, ..)` 签名）。
     _marker: std::marker::PhantomData<&'m ()>,
 }
@@ -240,6 +248,8 @@ impl<'m> Vm<'m> {
             fiber_result: None,
             pending_resume: None,
             in_fiber_event_loop: false,
+            main_finished: false,
+            wait_all_state: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -1008,8 +1018,14 @@ impl<'m> Vm<'m> {
                 let idx = self.read_u16(&chunk)? as usize;
                 let name = self.string_const(&chunk, idx)?;
                 let argc = self.take_marked_count()?;
+                // 展开实参路径的标记在首跑即被消费，无法安全重入；任务组等待只接收单个
+                // 数组实参、编译为非标记的 CallNative，故这里不应出现 goTaskWaitAll。
+                debug_assert_ne!(
+                    name, "goTaskWaitAll",
+                    "等待全部 不支持展开实参（CallNativeMarked 无法重入）"
+                );
                 let resume_ip = self.frames.last().expect("帧存在").ip;
-                self.call_native_resumable(&name, argc, resume_ip)?;
+                self.call_native_resumable(&name, argc, resume_ip, false)?;
             }
             Opcode::BindClass(_) => {
                 let idx = self.read_u16(&chunk)? as usize;
@@ -1161,10 +1177,17 @@ impl<'m> Vm<'m> {
                 let idx = self.read_u16(&chunk)? as usize;
                 let argc = self.read_u8(&chunk)? as usize;
                 let name = self.string_const(&chunk, idx)?;
-                // 此时 ip 已越过整条 CallNative（含操作数），正是阻塞挂起后的恢复点；
-                // call_native 在捕获 YIELD 时把它写入恢复续体。
-                let resume_ip = self.frames.last().expect("帧存在").ip;
-                self.call_native_resumable(&name, argc, resume_ip)?;
+                // 此时 ip 已越过整条 CallNative。一次性原语用 after_ip 作恢复点；
+                // 重入型 等待全部 需回到指令起点重跑。指令总长 = 1 字节操作码 + operand_size
+                //（u16 常量索引 + u8 实参数 = 3 字节操作数），即 after_ip - 4。
+                let after_ip = self.frames.last().expect("帧存在").ip;
+                let reenter = name == "goTaskWaitAll";
+                let resume_ip = if reenter {
+                    after_ip - (1 + template.operand_size())
+                } else {
+                    after_ip
+                };
+                self.call_native_resumable(&name, argc, resume_ip, reenter)?;
             }
             Opcode::BinOp(_) => {
                 let idx = self.read_u16(&chunk)? as usize;
@@ -1477,20 +1500,38 @@ impl<'m> Vm<'m> {
 
     /// 执行原生调用，并在并发原生返回 YIELD 哨兵时建立恢复续体。
     ///
-    /// `resume_ip` 是整条原生调用指令（含操作数）之后的偏移，fiber 被唤醒后从这里继续。
     /// 集中在此处建立续体，使 `CallNative` 与 `CallNativeMarked`（展开实参）两条路径
-    /// 都能正确挂起/恢复，且无需回退 ip 重取操作数、无需手工压回实参。
-    fn call_native_resumable(&mut self, name: &str, argc: usize, resume_ip: usize) -> VmResult<()> {
+    /// 都能正确挂起/恢复。两种恢复模型：
+    ///
+    /// - **一次性交付**（`reenter=false`，发送/读取/单任务等待等）：`resume_ip` 指向整条
+    ///   调用指令之后，唤醒方把最终结果/错误写入续体，恢复时压值并跳过原生、不重跑。
+    /// - **重入扫描**（`reenter=true`，仅任务组 `等待全部`）：`call_ip` 指向 CallNative
+    ///   指令本身，续体不携带任何值栈交付；唤醒仅为「重新扫描」信号，恢复时把 ip 移回
+    ///   指令起点重新执行原生（实参仍在值栈上），由其自行重扫并在全部终结时压入唯一结果。
+    fn call_native_resumable(
+        &mut self,
+        name: &str,
+        argc: usize,
+        resume_ip: usize,
+        reenter: bool,
+    ) -> VmResult<()> {
         match self.call_native(name, argc) {
             Err(e) if e.message == YIELD_SENTINEL => {
-                // 默认交付 Nil：与 push_call_result 对零返回值原生的约定一致，
-                // 保证无返回值的阻塞原语（发送/等待全部）唤醒后栈平衡；
-                // 有返回值的原语由唤醒方（wake_fiber）覆写为真实结果/元组。
-                self.pending_resume = Some(crate::scheduler::PendingResume {
-                    resume_ip,
-                    value: Some(Object::Nil),
-                    error: None,
-                });
+                if reenter {
+                    // 重入模型：ip 回到调用指令起点，无值/错误交付，唤醒后整体重跑原生。
+                    self.pending_resume = Some(crate::scheduler::PendingResume {
+                        resume_ip,
+                        value: None,
+                        error: None,
+                    });
+                } else {
+                    // 一次性交付：默认 Nil 维持零返回值原语的栈平衡；有返回值者由唤醒方覆写。
+                    self.pending_resume = Some(crate::scheduler::PendingResume {
+                        resume_ip,
+                        value: Some(Object::Nil),
+                        error: None,
+                    });
+                }
                 Err(e)
             }
             other => other,
@@ -1782,6 +1823,7 @@ impl<'m> Vm<'m> {
             result: None,
             error: None,
             resume: self.pending_resume.take(),
+            wait_all: self.wait_all_state.take(),
         }
     }
 
@@ -1806,6 +1848,7 @@ impl<'m> Vm<'m> {
         self.marks = std::mem::take(&mut fiber.marks);
         self.pending_throw = fiber.pending_throw.take();
         self.drive_floor = fiber.drive_floor;
+        self.wait_all_state = fiber.wait_all.take();
         resume_error
     }
 
@@ -1978,6 +2021,8 @@ impl<'m> Vm<'m> {
             // 主 fiber：态直接载回 VM（含 pending_throw），不进资源表。
             // 主 fiber 不会作为任务被等待，其恢复续体不应带错误交付；忽略返回项即可。
             let _ = self.load_fiber(fiber);
+            // 标记主 fiber 已终结：此后任何派生 fiber 收尾都不得再重载主态（资源位无有效帧链）。
+            self.main_finished = true;
             // 主 fiber 句柄不对外，直接结束调度。
             self.scheduler.clear_current();
             return Ok(());
@@ -1987,6 +2032,9 @@ impl<'m> Vm<'m> {
         self.resources.insert_fiber(current_id, fiber);
         self.scheduler.remove_waiting(current_id);
         // 经恢复续体把结果/错误交付给每个 Task 等待者（FIFO）。
+        // - 单任务 等待（Task）：由 finisher 直接交付结果或错误。
+        // - 任务组 等待全部（TaskGroup）：仅信号唤醒、不做值栈交付；等待全部 重入后自行
+        //   重新扫描全部任务，失败任务会在汇聚阶段被检出并在此处统一传播（不静默吞错）。
         while let Some(waker) = self.scheduler.take_waiter(WaitCause::Task(current_id)) {
             match &state {
                 FiberState::Done => {
@@ -1998,6 +2046,9 @@ impl<'m> Vm<'m> {
                     self.wake_fiber_with_error(waker, err)?;
                 }
             }
+        }
+        while let Some(waker) = self.scheduler.take_waiter(WaitCause::TaskGroup(current_id)) {
+            self.wake_fiber_signal(waker)?;
         }
 
         // 切入下一个就绪 fiber；若无则换回主 fiber（主态存于 MAIN_FIBER_ID 资源位）。
@@ -2021,7 +2072,14 @@ impl<'m> Vm<'m> {
                 }
             }
             None => {
-                // 换回主 fiber 态。
+                if self.main_finished {
+                    // 主 fiber 已在入口帧 Halt 终结（其态只留在 VM、资源位无有效帧链）。
+                    // 此时本派生 fiber 是最后一个就绪者：清空 current，由事件循环的
+                    // post-match 收尾逻辑判定是否退出/死锁，绝不能再 take_fiber(主) 重载空帧。
+                    self.scheduler.clear_current();
+                    return Ok(());
+                }
+                // 主 fiber 仍在运行（此前 park 换出）：换回主 fiber 态继续驱动主模块剩余语句。
                 let main_in = {
                     let res = self
                         .resources
@@ -2056,6 +2114,7 @@ impl<'m> Vm<'m> {
             "goChanLen" => self.go_chan_len(argc).map(|_| true),
             "goChanCap" => self.go_chan_cap(argc).map(|_| true),
             "goTaskWait" => self.go_task_wait(argc).map(|_| true),
+            "goTaskWaitAll" => self.go_task_wait_all(argc).map(|_| true),
             _ => Ok(false),
         }
     }
@@ -2088,6 +2147,9 @@ impl<'m> Vm<'m> {
     fn park_current(&mut self, cause: WaitCause) -> VmResult<()> {
         let fiber_id = self.require_fiber_id()?;
         self.scheduler.add_waiting(fiber_id, cause);
+        // wait_all 进行态无需手工清理：context_switch 随后调用 snapshot_current，其内部
+        // wait_all_state.take() 会把状态移入被换出的 Fiber、VM 字段留空。唤醒时 load_fiber
+        // 再装回，故「字段为 Some ⇔ 唤醒重入」，全新调用必见到 None 并重新解析实参。
         Err(VmError::new(YIELD_SENTINEL))
     }
 
@@ -2100,6 +2162,24 @@ impl<'m> Vm<'m> {
             match fiber.resume.as_mut() {
                 Some(resume) => resume.value = Some(value),
                 None => return Err(VmError::new("唤醒的协程缺少恢复续体")),
+            }
+        }
+        self.scheduler.remove_waiting(fiber_id);
+        self.scheduler.enqueue_ready(fiber_id);
+        Ok(())
+    }
+
+    /// 仅作「重新扫描」信号唤醒一个挂起 fiber，不写入任何值栈交付（也不抛错）。
+    ///
+    /// 用于任务组 `等待全部`：其恢复续体的 value/error 均保持 None，load_fiber 不压栈、
+    /// 不改抛，fiber 从恢复点重入 goTaskWaitAll 自行重新扫描，最终由它压入唯一一个汇聚
+    /// 结果，避免每次唤醒都在值栈泄漏交付值。续体必须已存在（park 时即建好）。
+    fn wake_fiber_signal(&mut self, fiber_id: u64) -> VmResult<()> {
+        {
+            let res = self.resources.get_mut(fiber_id).map_err(VmError::new)?;
+            let fiber = res.as_fiber_mut().map_err(VmError::new)?;
+            if fiber.resume.is_none() {
+                return Err(VmError::new("唤醒的协程缺少恢复续体"));
             }
         }
         self.scheduler.remove_waiting(fiber_id);
@@ -2478,6 +2558,103 @@ impl<'m> Vm<'m> {
         }
     }
 
+    /// `goTaskWaitAll(tasks)`：等待任务数组全部终结，按句柄顺序汇聚结果；任一任务
+    /// 未恢复的错误在此传播。任务组期间不遗留未结算 fiber。
+    ///
+    /// **重入扫描模型**：单次调用只扫描一遍，发现未终结任务即挂起并立即返回（一次原生
+    /// 调用至多挂起一次）。挂起点的恢复续体把 ip 指回 CallNative 指令起点且不携带任何值栈
+    /// 交付（见 [`Vm::call_native_resumable`] 的 `reenter`），故每次被任务结束信号唤醒后，
+    /// 整条原生带着仍在值栈上的实参从头重跑、重新扫描，直到全部任务终结才压入唯一一个
+    /// 汇聚结果。这避免了在同一次原生调用内循环挂起造成的上下文切换时序错乱，也不会在
+    /// 多次挂起/唤醒间泄漏交付值。
+    ///
+    /// `wait_all_state` 缓存已解析的任务 id 列表并随 fiber 整体 swap（snapshot 用 `take`
+    /// 搬出、load 装回），使重入无需反复解包句柄数组；一次全新调用因上轮结束时已置 None
+    /// 而不会串用旧列表。
+    fn go_task_wait_all(&mut self, argc: usize) -> VmResult<()> {
+        // 重入模型：挂起时恢复点指回 CallNative 指令起点、续体不做值栈交付；每次被任务
+        // 结束信号唤醒后，整条原生从实参开始重新执行（实参仍在值栈上），重新扫描全部任务。
+        //
+        // wait_all_state 仅用于把「已解析的任务 id 列表」随 fiber 搬运，避免重入时反复解包
+        // 句柄数组；字段为 Some ⇔ 本次是唤醒后的重入（首跑为 None，见 snapshot/load 的 take
+        // 语义），全新调用因上一次结束时已置 None 而不会串用旧列表。
+        //
+        // 栈平衡：重入续体不压任何交付值，本函数无论经历多少次挂起/唤醒，最终只在汇聚完成
+        // 后压入唯一一个结果数组，与 CallNative 语句位/初值位的单次消费严格对齐。
+        if self.wait_all_state.is_none() {
+            let args = self.pop_args(argc)?;
+            let handle_array = match args.first() {
+                Some(Object::Array(a)) => a.0.borrow().clone(),
+                other => {
+                    return Err(VmError::new(format!(
+                        "等待全部 期望任务句柄数组，实际为 {}",
+                        other
+                            .map(|o| o.kind().to_string())
+                            .unwrap_or_else(|| "空".to_string())
+                    )))
+                }
+            };
+            let mut task_ids = Vec::with_capacity(handle_array.len());
+            for item in &handle_array {
+                match item {
+                    Object::Handle(h) if h.kind() == HandleKind::Task => task_ids.push(h.id()),
+                    other => {
+                        return Err(VmError::new(format!(
+                            "等待全部 的数组元素必须是任务句柄，实际为 {}",
+                            other.kind()
+                        )))
+                    }
+                }
+            }
+            self.wait_all_state = Some(crate::scheduler::WaitAllState { task_ids });
+        }
+
+        let task_ids = self
+            .wait_all_state
+            .as_ref()
+            .expect("等待全部 状态存在")
+            .task_ids
+            .clone();
+
+        // 单次扫描：找到第一个未终结任务就挂起（一次调用至多挂起一次，唤醒后重入再扫）。
+        for &id in &task_ids {
+            let state = match self.resources.get(id) {
+                Ok(crate::scheduler::Resource::Fiber(f)) => f.state,
+                Ok(crate::scheduler::Resource::Chan(_)) => {
+                    return Err(VmError::new("等待全部 的句柄是管道而非任务"))
+                }
+                Err(e) => return Err(VmError::new(e)),
+            };
+            if !matches!(state, FiberState::Done | FiberState::Failed) {
+                // 挂起当前 fiber（TaskGroup 信号唤醒，不做值栈交付），由
+                // finish_current_fiber_with 在该任务结束时唤醒后重入再扫。
+                return self.park_current(WaitCause::TaskGroup(id));
+            }
+        }
+
+        // 全部终结：按句柄顺序汇聚结果，遇首个失败任务即传播其错误（结构化保证）。
+        let mut results = Vec::with_capacity(task_ids.len());
+        for id in task_ids {
+            match self.resources.get(id) {
+                Ok(crate::scheduler::Resource::Fiber(f)) => match f.state {
+                    FiberState::Done => results.push(f.result.clone().unwrap_or(Object::Nil)),
+                    _ => {
+                        let err = f.error.clone().unwrap_or(Object::Nil);
+                        self.wait_all_state = None;
+                        return Err(VmError::new(format!(
+                            "协程以未恢复的错误结束：{}",
+                            err.inspect()
+                        )));
+                    }
+                },
+                _ => return Err(VmError::new("等待全部 读取任务结果时资源类型错误")),
+            }
+        }
+        self.wait_all_state = None;
+        self.stack.push(Object::array(results));
+        Ok(())
+    }
+
     /// 退出当前（最内层）字节码函数帧并做完整清理。
     ///
     /// `normal_result` 为 `Return`/`ReturnLocal` 已求出的正常返回值；`is_throw` 标明
@@ -2606,9 +2783,15 @@ impl<'m> Vm<'m> {
     /// 控制流回到正常取指）；否则一路展开到入口帧，由 `run_module`/`invoke_zero_arg`
     /// 把哨兵转成对外的「未恢复的崩溃」错误。
     fn unwind_throw(&mut self) -> VmResult<()> {
-        // 展开到驱动边界即停：顶层 execute 的 floor=0 会展开到入口帧之上；
-        // run_to_depth 嵌套驱动在其目标深度停下，把哨兵透出给外层收口。
-        while self.frames.len() > self.drive_floor {
+        // 事件循环模式下，fiber 的最底帧是其入口帧：展开到它为止（保留入口帧），
+        // 由事件循环按 THROW 哨兵终结该 fiber，避免把帧链清空导致后续取指 panic。
+        // run_to_depth 嵌套驱动有 drive_floor 边界，测试运行器等非事件循环路径不受影响。
+        let floor = if self.in_fiber_event_loop && self.drive_floor == 0 {
+            1
+        } else {
+            self.drive_floor
+        };
+        while self.frames.len() > floor {
             let caught = self.exit_call_frame(Object::Nil, true)?;
             if caught {
                 return Ok(());

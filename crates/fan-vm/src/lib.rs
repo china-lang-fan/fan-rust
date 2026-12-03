@@ -1410,7 +1410,8 @@ mod tests {
 定义 原生(\"goChanSend\") 函数 发送(任意 管, 任意 值)\n 返回 空\n结束\n\
 定义 原生(\"goChanRecv\") 函数 读取(任意 管)\n 返回 空\n结束\n\
 定义 原生(\"goChanClose\") 函数 关闭(任意 管)\n 返回 空\n结束\n\
-定义 原生(\"goTaskWait\") 函数 等待(任意 任务)\n 返回 空\n结束\n";
+定义 原生(\"goTaskWait\") 函数 等待(任意 任务)\n 返回 空\n结束\n\
+定义 原生(\"goTaskWaitAll\") 函数 等待全部(任意 任务组)\n 返回 空\n结束\n";
 
     #[test]
     fn 协程派生并等待取返回值() {
@@ -1539,6 +1540,107 @@ mod tests {
         assert_eq!(
             run_source(&src).unwrap(),
             Object::array(vec![Object::Int(1), Object::Int(101)])
+        );
+    }
+
+    #[test]
+    fn 等待全部汇聚多任务且按句柄顺序() {
+        // 三个任务各从无缓冲管道读一个值再加工。管道读取按 FIFO：先发送的值被最先调度
+        // 运行的任务取走；但无论每个任务拿到哪个值，等待全部 的结果都严格按句柄声明顺序
+        // （t1、t2、t3）汇聚，而不是按任务完成先后。
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 加工(任意 管, 任意 基数)\n\
+               变量 v, ok = 读取(管)\n 返回 v 加 基数\n结束\n\
+             变量 管 = 创建管道(0)\n\
+             变量 t1 = 启动 加工(管, 1000)\n\
+             变量 t2 = 启动 加工(管, 2000)\n\
+             变量 t3 = 启动 加工(管, 3000)\n\
+             发送(管, 3)\n发送(管, 2)\n发送(管, 1)\n\
+             等待全部([t1, t2, t3])"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![
+                Object::Int(1003),
+                Object::Int(2002),
+                Object::Int(3001)
+            ])
+        );
+    }
+
+    #[test]
+    fn 等待全部空组与单任务边界() {
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 答()\n 返回 7\n结束\n\
+             变量 空组 = 等待全部([])\n\
+             变量 单组 = 等待全部([启动 答()])\n\
+             [空组, 单组]"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![
+                Object::array(vec![]),
+                Object::array(vec![Object::Int(7)])
+            ])
+        );
+    }
+
+    #[test]
+    fn 等待全部遇失败任务传播首个错误() {
+        // 结构化保证：组内任一任务未恢复的错误在等待全部处冒泡，不静默吞错。
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 好的()\n 返回 1\n结束\n\
+             函数 坏的()\n 崩溃了(\"组内失败\")\n结束\n\
+             等待全部([启动 好的(), 启动 坏的()])"
+        );
+        let err = run_source(&src).expect_err("失败任务的错误应在等待全部处传播");
+        assert!(err.message.contains("组内失败"), "实际：{}", err.message);
+    }
+
+    #[test]
+    fn 连续两次等待全部不泄漏栈状态() {
+        // 回归：任务组等待采用重入续体（不做值栈交付），连续两次调用各自独立汇聚，
+        // 不复用上次的任务列表、也不在值栈残留交付值。
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 甲()\n 返回 1\n结束\n\
+             函数 乙()\n 返回 2\n结束\n\
+             变量 r1 = 等待全部([启动 甲()])\n\
+             变量 r2 = 等待全部([启动 乙()])\n\
+             [r1, r2]"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![
+                Object::array(vec![Object::Int(1)]),
+                Object::array(vec![Object::Int(2)])
+            ])
+        );
+    }
+
+    #[test]
+    fn 等待全部多轮挂起唤醒后仍正确汇聚() {
+        // 回归：任务组分多次挂起/信号唤醒（重入），最终全部终结才返回且无残留 fiber。
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 平方(任意 管)\n\
+               变量 v, ok = 读取(管)\n 返回 v 乘 v\n结束\n\
+             变量 管 = 创建管道(0)\n\
+             变量 任务组 = [启动 平方(管), 启动 平方(管), 启动 平方(管), 启动 平方(管)]\n\
+             发送(管, 1)\n发送(管, 2)\n发送(管, 3)\n发送(管, 4)\n\
+             等待全部(任务组)"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![
+                Object::Int(1),
+                Object::Int(4),
+                Object::Int(9),
+                Object::Int(16)
+            ])
         );
     }
 }
