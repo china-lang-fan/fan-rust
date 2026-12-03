@@ -42,6 +42,8 @@ pub enum Expr {
     Check(CheckExpr),
     Through(ThroughExpr),
     Tag(TagExpr),
+    /// `启动 调用(...)`：派生协程并求值为任务句柄（既可作语句，也可作变量初值）。
+    Spawn(Box<Expr>),
 }
 
 impl Expr {
@@ -77,6 +79,7 @@ impl Expr {
             Expr::Check(n) => n.pos,
             Expr::Through(n) => n.pos,
             Expr::Tag(n) => n.pos,
+            Expr::Spawn(n) => n.pos(),
         }
     }
 
@@ -125,6 +128,7 @@ impl fmt::Display for Expr {
             Expr::Check(n) => n.fmt(f),
             Expr::Through(n) => n.fmt(f),
             Expr::Tag(n) => n.fmt(f),
+            Expr::Spawn(n) => write!(f, "启动 {n}"),
         }
     }
 }

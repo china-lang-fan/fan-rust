@@ -9,7 +9,9 @@ use crate::opcode::Opcode;
 /// 魔数：凡语言编译产物（`.fanc` / `.凡码`）的文件头标识。
 pub const MAGIC: [u8; 4] = *b"FANC";
 /// 字节码格式版本。破坏性变更时 +1，旧产物将被拒绝并回退源码重编译。
-pub const BYTECODE_VERSION: u16 = 9;
+///
+/// 版本 10：新增 `Spawn` 操作码（协程派生），仅追加在编号 55，旧版无法识别故升版。
+pub const BYTECODE_VERSION: u16 = 10;
 /// 项目清单文件名，用于上溯定位项目根（与 fan-mod 的约定保持一致）。
 pub const MANIFEST_MARKER: &str = "fan.toml";
 
@@ -267,6 +269,7 @@ impl ChunkBuilder {
                 self.chunk.code.extend_from_slice(&v.to_le_bytes())
             }
             Opcode::Call(argc) => self.chunk.code.push(*argc),
+            Opcode::Spawn(argc) => self.chunk.code.push(*argc),
             Opcode::CallNative(idx, argc)
             | Opcode::MixfixCall(idx, argc)
             | Opcode::InvokeMethod(idx, argc)

@@ -83,6 +83,7 @@ fn decode_instruction(code: &[u8], start: usize) -> Result<(Opcode, usize), Stri
         Opcode::NewNamed(_) => Opcode::NewNamed(u16_at(0)),
         Opcode::ApplyTag(..) => Opcode::ApplyTag(u16_at(0), u16_at(2), operand[4]),
         Opcode::ImportNames(..) => Opcode::ImportNames(u16_at(0), u16_at(2)),
+        Opcode::Spawn(_) => Opcode::Spawn(operand[0]),
     };
     Ok((op, 1 + operand_size))
 }
@@ -164,6 +165,32 @@ fn render(op: &Opcode, chunk: &Chunk) -> String {
         Opcode::ImportNames(path, alias) => {
             format!("IMPORT_NAMES path={} alias={}", const_str(*path), const_str(*alias))
         }
+        Opcode::Spawn(argc) => format!("SPAWN argc={argc}"),
         other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::ChunkBuilder;
+
+    #[test]
+    fn spawn操作码编码解码往返() {
+        let mut builder = ChunkBuilder::new();
+        builder.emit(Opcode::Spawn(3));
+        let chunk = builder.build();
+        // 操作码 1 字节 + argc 1 字节。
+        assert_eq!(chunk.code.len(), 2);
+        assert_eq!(Opcode::Spawn(0).code(), 55);
+        let (op, size) = decode_instruction(&chunk.code, 0).unwrap();
+        assert_eq!(op, Opcode::Spawn(3));
+        assert_eq!(size, 2);
+        assert_eq!(op.operand_size(), 1);
+    }
+
+    #[test]
+    fn spawn反汇编文本含参数个数() {
+        assert_eq!(render(&Opcode::Spawn(2), &Chunk::new()), "SPAWN argc=2");
     }
 }

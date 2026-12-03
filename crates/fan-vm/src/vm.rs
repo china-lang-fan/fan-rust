@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use fan_code::chunk::{Chunk, MixfixChunk, ModuleChunk};
 use fan_code::opcode::Opcode;
-use fan_object::{Builtin, Object, Runtime, TagContextValue};
+use fan_object::{Builtin, HandleKind, HandleValue, Object, Runtime, TagContextValue};
 
 use crate::error::{VmError, VmResult};
 
@@ -20,12 +20,35 @@ use crate::error::{VmError, VmResult};
 pub const MAX_FRAME_DEPTH: usize = 40;
 use crate::frame::Frame;
 use crate::loader::ModuleLoader;
+use crate::scheduler::{Fiber, FiberState, Scheduler, WaitCause};
 use crate::upvalue::{Closure, ModuleId, Upvalue};
 use crate::value::const_to_object;
 use crate::vm_function::{SharedRegistry, VmFunctionRegistry};
 
 /// 主模块在模块表中的固定标识。
 pub const MAIN_MODULE: ModuleId = 0;
+
+/// 协程让出控制信号的哨兵错误。
+///
+/// 管道暂不可收发、`等待` 的任务未完成、阻塞 `选择` 无就绪分支时，操作码处理
+/// 返回该哨兵；它沿 `execute_steps` 的 `?` 冒泡到 fiber 驱动边界（而非 Rust 调用
+/// 栈语义上的失败），调度器据此保存当前 fiber 执行态并切换到下一个就绪 fiber。
+/// 与 [`THROW_SENTINEL`]（凡语 `崩溃了`）区分：yield 是正常调度，throw 是错误传播。
+pub const YIELD_SENTINEL: &str = "__vm_yield__";
+
+/// fiber 入口帧正常 `返回` 的结束哨兵。
+///
+/// 派生 fiber 的最底帧是函数帧（以 `返回` 而非 `Halt` 终结）。当它返回到帧深度 0
+/// 时，[`Vm::handle_frame_return`] 透出本哨兵，事件循环据此把该 fiber 标记为 Done
+/// 并记录返回值；与 yield（继续调度）和 throw（错误传播）区分。
+pub const FIBER_DONE_SENTINEL: &str = "__vm_fiber_done__";
+
+/// 主模块 fiber 在资源表中的固定句柄 id。
+///
+/// 统一 fiber 模型：主模块执行也建模为一个常驻 fiber，其执行态在切入首个派生
+/// fiber 时换出存于此资源位，所有协程跑完后换回。线程内句柄 id 从 1 单调递增，
+/// 0 永不被 `HandleValue::new` 分配，故可安全用作主 fiber 键。
+pub const MAIN_FIBER_ID: u64 = 0;
 
 /// 分段函数分派目标。
 ///
@@ -144,6 +167,18 @@ pub struct Vm<'m> {
     /// 任务组 3/4 的 Spawn 与管道原生接入后开始读写，此前允许未读。
     #[allow(dead_code)]
     resources: crate::scheduler::ResourceTable,
+    /// 协作式调度器：就绪 FIFO、等待集、当前 fiber 句柄（只存 id，执行态在 resources）。
+    scheduler: Scheduler,
+    /// 当前 fiber 入口帧正常返回时暂存的结果，随 FIBER_DONE_SENTINEL 交给事件循环登记。
+    fiber_result: Option<Object>,
+    /// 当前 fiber 因阻塞原生挂起时设置的恢复续体；snapshot_current 时搬进 Fiber，
+    /// load_fiber 时据此压入交付值并把帧 ip 移到恢复点。
+    pending_resume: Option<crate::scheduler::PendingResume>,
+    /// 是否正运行在协程事件循环内（run_fiber_event_loop 置位）。
+    ///
+    /// 仅在此模式下，单函数帧的 `返回` 才代表一个独立 fiber 的结束（透出 FIBER_DONE
+    /// 哨兵）；测试运行器等经 run_to_depth 的嵌套驱动里，单帧返回是普通子调用收口。
+    in_fiber_event_loop: bool,
     /// 主模块借用的生命周期标记（兼容既有 `Vm::new(&module, ..)` 签名）。
     _marker: std::marker::PhantomData<&'m ()>,
 }
@@ -201,6 +236,10 @@ impl<'m> Vm<'m> {
             pending_throw: None,
             drive_floor: 0,
             resources: crate::scheduler::ResourceTable::new(),
+            scheduler: Scheduler::new(),
+            fiber_result: None,
+            pending_resume: None,
+            in_fiber_event_loop: false,
             _marker: std::marker::PhantomData,
         }
     }
@@ -453,7 +492,14 @@ impl<'m> Vm<'m> {
         self.module_chunk(module_id)?;
         let base = self.slots.len();
         self.frames.push(Frame::entry(module_id, base));
-        let result = self.execute();
+
+        // 统一 fiber 模型：主模块作为主 fiber 运行。无协程派生时事件循环等价于
+        // 原来的单次 execute（不会产生 swap），保持既有零回归行为。
+        self.scheduler.set_current(MAIN_FIBER_ID);
+        let result = self.run_fiber_event_loop();
+        // 主 fiber 终结时已 clear_current；兜底确保不残留。
+        self.scheduler.clear_current();
+
         self.frames.pop();
         match result {
             Err(e) if e.message == THROW_SENTINEL => {
@@ -784,6 +830,10 @@ impl<'m> Vm<'m> {
                 let argc = self.read_u8(&chunk)? as usize;
                 self.call_value(argc)?;
             }
+            Opcode::Spawn(_) => {
+                let argc = self.read_u8(&chunk)? as usize;
+                self.spawn_fiber(argc)?;
+            }
             Opcode::MixfixCall(_, _) => {
                 let info_index = self.read_u16(&chunk)? as usize;
                 let argc = self.read_u8(&chunk)? as usize;
@@ -958,7 +1008,8 @@ impl<'m> Vm<'m> {
                 let idx = self.read_u16(&chunk)? as usize;
                 let name = self.string_const(&chunk, idx)?;
                 let argc = self.take_marked_count()?;
-                self.call_native(&name, argc)?;
+                let resume_ip = self.frames.last().expect("帧存在").ip;
+                self.call_native_resumable(&name, argc, resume_ip)?;
             }
             Opcode::BindClass(_) => {
                 let idx = self.read_u16(&chunk)? as usize;
@@ -1110,7 +1161,10 @@ impl<'m> Vm<'m> {
                 let idx = self.read_u16(&chunk)? as usize;
                 let argc = self.read_u8(&chunk)? as usize;
                 let name = self.string_const(&chunk, idx)?;
-                self.call_native(&name, argc)?;
+                // 此时 ip 已越过整条 CallNative（含操作数），正是阻塞挂起后的恢复点；
+                // call_native 在捕获 YIELD 时把它写入恢复续体。
+                let resume_ip = self.frames.last().expect("帧存在").ip;
+                self.call_native_resumable(&name, argc, resume_ip)?;
             }
             Opcode::BinOp(_) => {
                 let idx = self.read_u16(&chunk)? as usize;
@@ -1421,7 +1475,34 @@ impl<'m> Vm<'m> {
         Ok(())
     }
 
+    /// 执行原生调用，并在并发原生返回 YIELD 哨兵时建立恢复续体。
+    ///
+    /// `resume_ip` 是整条原生调用指令（含操作数）之后的偏移，fiber 被唤醒后从这里继续。
+    /// 集中在此处建立续体，使 `CallNative` 与 `CallNativeMarked`（展开实参）两条路径
+    /// 都能正确挂起/恢复，且无需回退 ip 重取操作数、无需手工压回实参。
+    fn call_native_resumable(&mut self, name: &str, argc: usize, resume_ip: usize) -> VmResult<()> {
+        match self.call_native(name, argc) {
+            Err(e) if e.message == YIELD_SENTINEL => {
+                // 默认交付 Nil：与 push_call_result 对零返回值原生的约定一致，
+                // 保证无返回值的阻塞原语（发送/等待全部）唤醒后栈平衡；
+                // 有返回值的原语由唤醒方（wake_fiber）覆写为真实结果/元组。
+                self.pending_resume = Some(crate::scheduler::PendingResume {
+                    resume_ip,
+                    value: Some(Object::Nil),
+                    error: None,
+                });
+                Err(e)
+            }
+            other => other,
+        }
+    }
+
     fn call_native(&mut self, name: &str, argc: usize) -> VmResult<()> {
+        // 并发原生需要访问 fiber/资源表并能 yield，无法放进只拿到 Runtime 的内建闭包，
+        // 故在 VM 层拦截 go* 契约，转交调度器实现。
+        if name.starts_with("go") && self.dispatch_concurrency_native(name, argc)? {
+            return Ok(());
+        }
         let args = self.pop_args(argc)?;
         let builtin = self
             .resolve_native(name)
@@ -1597,6 +1678,806 @@ impl<'m> Vm<'m> {
         Ok(())
     }
 
+    /// `Spawn(argc)`：派生一个新 fiber 执行栈顶字节码闭包，立即返回任务句柄。
+    ///
+    /// 栈布局与 `Call` 一致：实参顺序入栈、栈顶为可调用对象。阶段 A 仅支持派生
+    /// 字节码闭包（内建/模型构造无独立挂起语义，报规范错误）。新 fiber 建好后入
+    /// 就绪队尾，**不切换当前执行流**；当前 fiber 继续执行，任务句柄压在其值栈上。
+    fn spawn_fiber(&mut self, argc: usize) -> VmResult<()> {
+        let callee = self
+            .stack
+            .pop()
+            .ok_or_else(|| VmError::new("Spawn 时缺少可调用对象"))?;
+        let args = self.pop_args(argc)?;
+        let closure = self.functions.borrow().lookup(&callee);
+        let Some(closure) = closure else {
+            return Err(VmError::new(format!(
+                "启动 仅支持派生凡语言函数，实际为 {}（内建/模型构造暂不支持）",
+                callee.kind()
+            )));
+        };
+        let module_id = closure.module_id;
+        let index = closure.function_index;
+        let upvalues = closure.upvalues.clone();
+        let receiver = closure.receiver.clone();
+        drop(closure);
+        let args = match receiver {
+            Some(recv) => {
+                let mut full = Vec::with_capacity(args.len() + 1);
+                full.push(recv);
+                full.extend(args);
+                full
+            }
+            None => args,
+        };
+
+        // 在一套全新的独立执行态上建入口帧（不触碰当前 fiber 的 frames/stack/slots，
+        // 也不向共享 Runtime 压函数帧——fiber 的调用栈在其自身帧链里追踪）。
+        let (frames, slots) = self.build_fiber_entry(module_id, index, upvalues, args)?;
+        let fiber = Fiber::new(frames, Vec::new(), slots, Vec::new());
+
+        let handle = HandleValue::new(HandleKind::Task);
+        let id = handle.id();
+        self.resources.insert_fiber(id, fiber);
+        self.scheduler.enqueue_ready(id);
+        // 任务句柄压回当前 fiber 值栈，作为 `启动 f(...)` 表达式的结果。
+        self.stack.push(Object::Handle(Rc::new(handle)));
+        Ok(())
+    }
+
+    /// 在独立的空槽区/帧链上构造一个 fiber 入口函数帧（复用实参校验与槽位布局，
+    /// 但不操作 `self.frames`/`self.slots`，也不触碰 Runtime 调用栈）。
+    fn build_fiber_entry(
+        &self,
+        module_id: ModuleId,
+        index: u16,
+        upvalues: Vec<Upvalue>,
+        args: Vec<Object>,
+    ) -> VmResult<(Vec<Frame>, Vec<Object>)> {
+        let module = self.module_chunk(module_id)?;
+        let func = &module.functions[index as usize];
+        let fixed = func.arity.fixed;
+        let variadic = func.arity.variadic;
+        let min_required = fixed - func.arity.optional;
+        let name = func.name.clone();
+        if args.len() < min_required {
+            return Err(VmError::new(format!(
+                "函数 {name} 需要至少 {min_required} 个参数，实际 {} 个",
+                args.len()
+            )));
+        }
+        if !variadic && args.len() > fixed {
+            return Err(VmError::new(format!(
+                "函数 {name} 最多接受 {fixed} 个参数，实际 {} 个",
+                args.len()
+            )));
+        }
+        let mut slots: Vec<Object> = Vec::new();
+        for idx in 0..fixed {
+            slots.push(args.get(idx).cloned().unwrap_or(Object::Nil));
+        }
+        if variadic {
+            let rest = if args.len() > fixed {
+                args[fixed..].to_vec()
+            } else {
+                Vec::new()
+            };
+            slots.push(Object::array(rest));
+        }
+        let mut frame = Frame::function(module_id, index, 0, 0, args.len());
+        frame.open_upvalues = upvalues.into_iter().map(|up| (usize::MAX, up)).collect();
+        Ok((vec![frame], slots))
+    }
+
+    /// 把 VM 当前每协程私有执行态打包为一个 Fiber（不动共享资源）。
+    fn snapshot_current(&mut self, state: FiberState) -> Fiber {
+        Fiber {
+            state,
+            frames: std::mem::take(&mut self.frames),
+            stack: std::mem::take(&mut self.stack),
+            slots: std::mem::take(&mut self.slots),
+            marks: std::mem::take(&mut self.marks),
+            pending_throw: self.pending_throw.take(),
+            drive_floor: self.drive_floor,
+            result: None,
+            error: None,
+            resume: self.pending_resume.take(),
+        }
+    }
+
+    /// 用给定 Fiber 的执行态覆盖 VM 当前工作副本（共享资源不参与交换）。
+    ///
+    /// 若该 fiber 带恢复续体，先按交付压值，并把帧 ip 移到恢复点；若续体携带错误交付，
+    /// 返回 `Some(错误对象)`，由调用方按标准 THROW 哨兵路径触发栈展开。
+    fn load_fiber(&mut self, mut fiber: Fiber) -> Option<Object> {
+        let mut resume_error = None;
+        if let Some(resume) = fiber.resume.take() {
+            if let Some(value) = resume.value {
+                fiber.stack.push(value);
+            }
+            if let Some(frame) = fiber.frames.last_mut() {
+                frame.ip = resume.resume_ip;
+            }
+            resume_error = resume.error;
+        }
+        self.frames = std::mem::take(&mut fiber.frames);
+        self.stack = std::mem::take(&mut fiber.stack);
+        self.slots = std::mem::take(&mut fiber.slots);
+        self.marks = std::mem::take(&mut fiber.marks);
+        self.pending_throw = fiber.pending_throw.take();
+        self.drive_floor = fiber.drive_floor;
+        resume_error
+    }
+
+    /// 载入一个就绪 fiber，并在其恢复续体带错误交付时改抛 THROW 哨兵（走标准栈展开）。
+    fn load_fiber_and_raise(&mut self, fiber: Fiber) -> VmResult<()> {
+        if let Some(err) = self.load_fiber(fiber) {
+            self.pending_throw = Some(err);
+            return Err(VmError::new(THROW_SENTINEL));
+        }
+        Ok(())
+    }
+
+    /// 把当前 fiber 的执行态保存回其资源位，并切入下一个就绪 fiber。
+    ///
+    /// `out_state` 为当前 fiber 换出时的状态（Waiting 或 Ready）。返回是否成功
+    /// 切换；无就绪 fiber 时返回 false（调用方据此做死锁判定），此时当前态已写回。
+    fn context_switch(&mut self, out_state: FiberState) -> VmResult<bool> {
+        let current_id = self
+            .scheduler
+            .current()
+            .ok_or_else(|| VmError::new("上下文切换时缺少当前 fiber"))?;
+        let Some(next_id) = self.scheduler.pop_ready() else {
+            // 无就绪者：当前态保持在 VM（仍登记于资源位的旧副本将被下面覆盖刷新）。
+            // 先把当前态刷新回资源表，保证后续唤醒能取到最新帧/栈。
+            let snapshot = self.snapshot_current(out_state);
+            self.resources.insert_fiber(current_id, snapshot);
+            return Ok(false);
+        };
+
+        // 1) 保存当前态到它的资源位。
+        let outgoing = self.snapshot_current(out_state);
+        self.resources.insert_fiber(current_id, outgoing);
+
+        // 2) 取出下一个 fiber 的态并载入 VM。
+        let incoming = {
+            let res = self.resources.get_mut(next_id).map_err(VmError::new)?;
+            match res {
+                crate::scheduler::Resource::Fiber(f) => crate::scheduler::take_fiber(f),
+                crate::scheduler::Resource::Chan(_) => {
+                    return Err(VmError::new(format!("就绪项 {next_id} 是管道而非任务")))
+                }
+            }
+        };
+        self.load_fiber_and_raise(incoming)?;
+        self.scheduler.set_current(next_id);
+        if let crate::scheduler::Resource::Fiber(f) =
+            self.resources.get_mut(next_id).map_err(VmError::new)?
+        {
+            f.state = FiberState::Running;
+        }
+        Ok(true)
+    }
+
+    /// 事件循环：驱动当前（主）fiber 及所有派生 fiber 直到全部终结，期间处理让出/唤醒。
+    ///
+    /// 进入时 VM 持有主 fiber 的执行态（已 push 入口帧），调度器 current 为主 fiber id。
+    /// 正常返回后主 fiber 态已换回 VM，返回主 fiber 入口结果；yield 哨兵由本循环消化。
+    fn run_fiber_event_loop(&mut self) -> VmResult<Object> {
+        // 标记事件循环模式：handle_frame_return 据此把单函数帧返回识别为 fiber 结束。
+        let prev = self.in_fiber_event_loop;
+        self.in_fiber_event_loop = true;
+        let outcome = self.run_fiber_event_loop_inner();
+        self.in_fiber_event_loop = prev;
+        outcome
+    }
+
+    fn run_fiber_event_loop_inner(&mut self) -> VmResult<Object> {
+        let mut main_result = Object::Nil;
+        loop {
+            // 驱动当前 fiber 直到它终结或让出（yield 哨兵）。
+            match self.execute() {
+                Ok(value) => {
+                    // 当前 fiber 的入口帧 Halt（仅主模块入口走此路径）：正常结束。
+                    if self.scheduler.current() == Some(MAIN_FIBER_ID) {
+                        main_result = value.clone();
+                    }
+                    self.finish_current_fiber_with(Ok(value))?;
+                }
+                Err(e) if e.message == YIELD_SENTINEL => {
+                    // 让出点：等待登记已在触发指令里完成，这里切换到下一个就绪 fiber。
+                    let switched = self.context_switch(FiberState::Waiting)?;
+                    if !switched {
+                        // 就绪空且仍有等待者 → 死锁；否则说明所有 fiber 已终结。
+                        if self.scheduler.has_pending() {
+                            return Err(VmError::new(
+                                "所有协程均阻塞：无就绪协程但仍有协程在等待（可能死锁）",
+                            ));
+                        }
+                        break;
+                    }
+                }
+                Err(e) if e.message == FIBER_DONE_SENTINEL => {
+                    // 当前 fiber 入口帧正常返回：用暂存结果终结它。
+                    let result = self.fiber_result.take().unwrap_or(Object::Nil);
+                    self.finish_current_fiber_with(Ok(result))?;
+                }
+                Err(e) if e.message == THROW_SENTINEL => {
+                    // 当前 fiber 崩溃且未恢复。
+                    let thrown = self.pending_throw.clone().unwrap_or(Object::Nil);
+                    if self.scheduler.current() == Some(MAIN_FIBER_ID) {
+                        // 主 fiber 的未恢复错误：保留 pending_throw 与哨兵，直接透出，
+                        // 由 run_module 转成对外的「未恢复的崩溃」规范错误（保持原语义）。
+                        self.pending_throw = Some(thrown);
+                        return Err(VmError::new(THROW_SENTINEL));
+                    }
+                    // 派生 fiber：记录失败并终结，错误在其被 等待 时传播，不影响其他 fiber。
+                    self.pending_throw = None;
+                    self.finish_current_fiber_with(Err(thrown))?;
+                }
+                Err(e) => return Err(e),
+            }
+
+            // 主 fiber 自身入口帧 Halt 终结（finish_current_fiber_with 已 clear_current）：
+            // 此时若仍有未收集的派生 fiber，继续调度；全部终结后退出。
+            if self.scheduler.current().is_none() {
+                if self.scheduler.has_pending() {
+                    // 主 fiber 已结束但还有派生 fiber：取下一个继续跑。
+                    if let Some(next_id) = self.scheduler.pop_ready() {
+                        let incoming = {
+                            let res = self.resources.get_mut(next_id).map_err(VmError::new)?;
+                            match res {
+                                crate::scheduler::Resource::Fiber(f) => {
+                                    crate::scheduler::take_fiber(f)
+                                }
+                                crate::scheduler::Resource::Chan(_) => {
+                                    return Err(VmError::new(format!(
+                                        "就绪项 {next_id} 是管道而非任务"
+                                    )))
+                                }
+                            }
+                        };
+                        self.load_fiber_and_raise(incoming)?;
+                        self.scheduler.set_current(next_id);
+                        continue;
+                    }
+                    if self.scheduler.waiting_count() > 0 {
+                        return Err(VmError::new(
+                            "所有协程均阻塞：主流程结束但仍有协程在等待（可能死锁或未等待任务）",
+                        ));
+                    }
+                }
+                break;
+            }
+        }
+        Ok(main_result)
+    }
+
+    /// 终结当前 fiber：`outcome` 为 Ok(返回值) 或 Err(错误对象)。记录到资源位，
+    /// 若它是主 fiber 则把态留在 VM，否则切换到下一个就绪 fiber（无则换回主 fiber）。
+    fn finish_current_fiber_with(&mut self, outcome: Result<Object, Object>) -> VmResult<()> {
+        let current_id = self
+            .scheduler
+            .current()
+            .ok_or_else(|| VmError::new("终结 fiber 时缺少当前 fiber"))?;
+        let (state, result, error) = match outcome {
+            Ok(value) => (FiberState::Done, Some(value), None),
+            Err(err) => (FiberState::Failed, None, Some(err)),
+        };
+        // 先取出要交付给等待者的值/错误（fiber 随后被 take 进资源表，不能再借用）。
+        let wait_delivery: Option<Object> = match &state {
+            FiberState::Done => result.clone(),
+            _ => None,
+        };
+        let wait_error = error.clone();
+        let mut fiber = self.snapshot_current(state);
+        fiber.result = result;
+        fiber.error = error;
+
+        if current_id == MAIN_FIBER_ID {
+            // 主 fiber：态直接载回 VM（含 pending_throw），不进资源表。
+            // 主 fiber 不会作为任务被等待，其恢复续体不应带错误交付；忽略返回项即可。
+            let _ = self.load_fiber(fiber);
+            // 主 fiber 句柄不对外，直接结束调度。
+            self.scheduler.clear_current();
+            return Ok(());
+        }
+
+        // 派生 fiber：登记终结态，唤醒所有等待它结束的 fiber。
+        self.resources.insert_fiber(current_id, fiber);
+        self.scheduler.remove_waiting(current_id);
+        // 经恢复续体把结果/错误交付给每个 Task 等待者（FIFO）。
+        while let Some(waker) = self.scheduler.take_waiter(WaitCause::Task(current_id)) {
+            match &state {
+                FiberState::Done => {
+                    self.wake_fiber(waker, wait_delivery.clone().unwrap_or(Object::Nil))?;
+                }
+                _ => {
+                    // 失败任务：给等待者的恢复续体登记一个错误交付，恢复时改抛规范错误。
+                    let err = wait_error.clone().unwrap_or(Object::Nil);
+                    self.wake_fiber_with_error(waker, err)?;
+                }
+            }
+        }
+
+        // 切入下一个就绪 fiber；若无则换回主 fiber（主态存于 MAIN_FIBER_ID 资源位）。
+        match self.scheduler.pop_ready() {
+            Some(next_id) => {
+                let incoming = {
+                    let res = self.resources.get_mut(next_id).map_err(VmError::new)?;
+                    match res {
+                        crate::scheduler::Resource::Fiber(f) => crate::scheduler::take_fiber(f),
+                        crate::scheduler::Resource::Chan(_) => {
+                            return Err(VmError::new(format!("就绪项 {next_id} 是管道而非任务")))
+                        }
+                    }
+                };
+                self.load_fiber_and_raise(incoming)?;
+                self.scheduler.set_current(next_id);
+                if let crate::scheduler::Resource::Fiber(f) =
+                    self.resources.get_mut(next_id).map_err(VmError::new)?
+                {
+                    f.state = FiberState::Running;
+                }
+            }
+            None => {
+                // 换回主 fiber 态。
+                let main_in = {
+                    let res = self
+                        .resources
+                        .get_mut(MAIN_FIBER_ID)
+                        .map_err(VmError::new)?;
+                    match res {
+                        crate::scheduler::Resource::Fiber(f) => crate::scheduler::take_fiber(f),
+                        crate::scheduler::Resource::Chan(_) => {
+                            return Err(VmError::new("主 fiber 资源位类型错误"))
+                        }
+                    }
+                };
+                self.load_fiber_and_raise(main_in)?;
+                // 换回主 fiber 后保持其 current 身份，使事件循环继续驱动主模块剩余语句；
+                // 主 fiber 自身在入口帧 Halt 时才经 MAIN_FIBER_ID 分支 clear_current。
+                self.scheduler.set_current(MAIN_FIBER_ID);
+            }
+        }
+        Ok(())
+    }
+
+    /// 分派 `go*` 并发原生。返回 true 表示已处理；false 表示不是并发契约（交回常规内建）。
+    ///
+    /// 命名分层：凡语表层经 SDK 用中文函数包装，括号内英文契约名固定走这里，
+    /// 与宿主通信的一层一律英文（goChanNew/goChanSend/...）。
+    fn dispatch_concurrency_native(&mut self, name: &str, argc: usize) -> VmResult<bool> {
+        match name {
+            "goChanNew" => self.go_chan_new(argc).map(|_| true),
+            "goChanSend" => self.go_chan_send(argc).map(|_| true),
+            "goChanRecv" => self.go_chan_recv(argc).map(|_| true),
+            "goChanClose" => self.go_chan_close(argc).map(|_| true),
+            "goChanLen" => self.go_chan_len(argc).map(|_| true),
+            "goChanCap" => self.go_chan_cap(argc).map(|_| true),
+            "goTaskWait" => self.go_task_wait(argc).map(|_| true),
+            _ => Ok(false),
+        }
+    }
+
+    /// 从句柄参数取管道资源 id，并校验种类。
+    fn channel_id_of(value: &Object) -> VmResult<u64> {
+        match value {
+            Object::Handle(h) if h.kind() == HandleKind::Channel => Ok(h.id()),
+            other => Err(VmError::new(format!(
+                "管道操作期望管道句柄，实际为 {}",
+                other.kind()
+            ))),
+        }
+    }
+
+    /// 当前 fiber 的句柄 id，主 fiber 映射为 [`MAIN_FIBER_ID`]。
+    ///
+    /// 主 fiber 与派生 fiber 都可执行管道收发/任务等待：条件不满足时统一挂起，
+    /// 由事件循环切换到其它就绪 fiber，唤醒后按恢复续体从挂起原生之后继续。
+    fn require_fiber_id(&self) -> VmResult<u64> {
+        self.scheduler
+            .current()
+            .ok_or_else(|| VmError::new("并发原语执行时缺少当前 fiber"))
+    }
+
+    /// 把当前 fiber 挂起到指定等待条件并返回 YIELD 哨兵。
+    ///
+    /// 恢复续体（恢复 ip）已在 `CallNative` 分派处写入 `pending_resume`，其交付值
+    /// 暂为空，由唤醒方在入队就绪前经 [`Vm::wake_fiber`] 填入。
+    fn park_current(&mut self, cause: WaitCause) -> VmResult<()> {
+        let fiber_id = self.require_fiber_id()?;
+        self.scheduler.add_waiting(fiber_id, cause);
+        Err(VmError::new(YIELD_SENTINEL))
+    }
+
+    /// 唤醒一个挂起 fiber：写入恢复交付值、移出等待集并加入就绪队尾（FIFO）。
+    /// `value` 为该 fiber 恢复时压入值栈的结果；无返回值的原语传 `Object::Nil`。
+    fn wake_fiber(&mut self, fiber_id: u64, value: Object) -> VmResult<()> {
+        {
+            let res = self.resources.get_mut(fiber_id).map_err(VmError::new)?;
+            let fiber = res.as_fiber_mut().map_err(VmError::new)?;
+            match fiber.resume.as_mut() {
+                Some(resume) => resume.value = Some(value),
+                None => return Err(VmError::new("唤醒的协程缺少恢复续体")),
+            }
+        }
+        self.scheduler.remove_waiting(fiber_id);
+        self.scheduler.enqueue_ready(fiber_id);
+        Ok(())
+    }
+
+    /// 唤醒一个挂起 fiber 并在恢复时改抛错误（用于等待的任务以未恢复错误结束）。
+    fn wake_fiber_with_error(&mut self, fiber_id: u64, error: Object) -> VmResult<()> {
+        {
+            let res = self.resources.get_mut(fiber_id).map_err(VmError::new)?;
+            let fiber = res.as_fiber_mut().map_err(VmError::new)?;
+            match fiber.resume.as_mut() {
+                Some(resume) => resume.error = Some(error),
+                None => return Err(VmError::new("唤醒的协程缺少恢复续体")),
+            }
+        }
+        self.scheduler.remove_waiting(fiber_id);
+        self.scheduler.enqueue_ready(fiber_id);
+        Ok(())
+    }
+
+    /// `goChanNew(capacity)`：创建管道，压入 Channel 句柄。
+    fn go_chan_new(&mut self, argc: usize) -> VmResult<()> {
+        let args = self.pop_args(argc)?;
+        let capacity = match args.first() {
+            Some(Object::Int(n)) if *n >= 0 => *n as usize,
+            Some(Object::Nil) | None => 0,
+            other => {
+                return Err(VmError::new(format!(
+                    "创建管道的容量需为非负整数，实际为 {}",
+                    other
+                        .map(|o| o.kind().to_string())
+                        .unwrap_or_else(|| "空".to_string())
+                )))
+            }
+        };
+        let handle = HandleValue::new(HandleKind::Channel);
+        let id = handle.id();
+        self.resources
+            .insert_channel(id, crate::scheduler::ChanInner::new(capacity));
+        self.stack.push(Object::Handle(Rc::new(handle)));
+        Ok(())
+    }
+
+    /// `goChanSend(chan, value)`：发送一个值，满/无读取方则挂起当前 fiber。
+    fn go_chan_send(&mut self, argc: usize) -> VmResult<()> {
+        let args = self.pop_args(argc)?;
+        if args.len() != 2 {
+            return Err(VmError::new(format!("发送 需要 2 个参数，实际 {argc} 个")));
+        }
+        let chan_id = Self::channel_id_of(&args[0])?;
+        let value = args[1].clone();
+        let fiber_id = self.require_fiber_id()?;
+
+        // 先取管道容量与关闭态，决定走缓冲入队还是无缓冲会合。
+        let (capacity, closed, has_recv_waiter) = {
+            let chan = self
+                .resources
+                .get(chan_id)
+                .map_err(VmError::new)?
+                .as_channel()
+                .map_err(VmError::new)?;
+            (
+                chan.capacity(),
+                chan.is_closed(),
+                chan.recv_waiter_count() > 0,
+            )
+        };
+        if closed {
+            return Err(VmError::new("向已关闭的管道发送数据"));
+        }
+
+        // 无缓冲管道（cap=0）且有等待读取方：同步会合——把值交给读取方并唤醒它，
+        // 本发送方不挂起、立即继续（值绝不进入容量 0 的缓冲）。
+        if capacity == Some(0) && has_recv_waiter {
+            let reader_id = {
+                let chan = self
+                    .resources
+                    .get_mut(chan_id)
+                    .map_err(VmError::new)?
+                    .as_channel_mut()
+                    .map_err(VmError::new)?;
+                chan.take_recv_waiter()
+            };
+            if let Some(reader_id) = reader_id {
+                // 读取方恢复时压入 (值, 真)，与其多返回值绑定一致。
+                let delivered = Object::tuple(vec![value, Object::Bool(true)]);
+                self.wake_fiber(reader_id, delivered)?;
+                // 发送原语无返回值：压 Nil 供语句位的 Pop 消费，保持值栈平衡。
+                self.stack.push(Object::Nil);
+                return Ok(());
+            }
+        }
+
+        // 有缓冲且未满：直接入队，并可能满足一个等待读取方。
+        let verdict = {
+            let chan = self
+                .resources
+                .get(chan_id)
+                .map_err(VmError::new)?
+                .as_channel()
+                .map_err(VmError::new)?;
+            chan.try_send()
+        };
+        match verdict {
+            crate::scheduler::TrySend::Enqueued => {
+                let delivered_value = {
+                    let chan = self
+                        .resources
+                        .get_mut(chan_id)
+                        .map_err(VmError::new)?
+                        .as_channel_mut()
+                        .map_err(VmError::new)?;
+                    chan.push(value);
+                    // 入队可能满足一个等待读取方：弹出队首并连同读取方 id 一起取出。
+                    match chan.take_recv_waiter() {
+                        Some(reader_id) => {
+                            let popped = chan.pop().unwrap_or(Object::Nil);
+                            Some((reader_id, popped))
+                        }
+                        None => None,
+                    }
+                };
+                if let Some((reader_id, popped)) = delivered_value {
+                    // 读取方恢复时压入 (值, 真)，与其多返回值绑定一致。
+                    let delivered = Object::tuple(vec![popped, Object::Bool(true)]);
+                    self.wake_fiber(reader_id, delivered)?;
+                }
+                // 发送原语无返回值：压 Nil 供语句位的 Pop 消费，保持值栈平衡。
+                self.stack.push(Object::Nil);
+                Ok(())
+            }
+            crate::scheduler::TrySend::Closed => Err(VmError::new("向已关闭的管道发送数据")),
+            crate::scheduler::TrySend::Full => {
+                // 无缓冲无读取方，或有缓冲已满：值随发送等待登记存通道侧，挂起当前 fiber。
+                {
+                    let chan = self
+                        .resources
+                        .get_mut(chan_id)
+                        .map_err(VmError::new)?
+                        .as_channel_mut()
+                        .map_err(VmError::new)?;
+                    chan.add_send_waiter(fiber_id, value);
+                }
+                // 发送原语无返回值：恢复续体默认交付 Nil（由 call_native_resumable 建立），
+                // 唤醒后维持栈平衡（语句位的 Pop 会消费它）。
+                self.park_current(WaitCause::Send(chan_id))
+            }
+        }
+    }
+
+    /// `goChanRecv(chan)`：读取一个值，空则挂起；关闭耗尽返回 `(零值, 假)`。
+    fn go_chan_recv(&mut self, argc: usize) -> VmResult<()> {
+        let args = self.pop_args(argc)?;
+        if args.len() != 1 {
+            return Err(VmError::new(format!("读取 需要 1 个参数，实际 {argc} 个")));
+        }
+        let chan_id = Self::channel_id_of(&args[0])?;
+        let fiber_id = self.require_fiber_id()?;
+
+        // 1) 缓冲已有值（有界管道）：优先直接出队，并可能唤醒一个挂起的发送方。
+        let buffered = {
+            let chan = self
+                .resources
+                .get(chan_id)
+                .map_err(VmError::new)?
+                .as_channel()
+                .map_err(VmError::new)?;
+            chan.try_recv()
+        };
+        if let crate::scheduler::TryRecv::Value = buffered {
+            let value = {
+                let chan = self
+                    .resources
+                    .get_mut(chan_id)
+                    .map_err(VmError::new)?
+                    .as_channel_mut()
+                    .map_err(VmError::new)?;
+                chan.pop().unwrap_or(Object::Nil)
+            };
+            // 出队腾出一个槽位：若有发送方在等，唤醒最早者并交付其暂存值入缓冲。
+            self.pump_one_send_waiter(chan_id)?;
+            self.push_call_result(vec![value, Object::Bool(true)]);
+            return Ok(());
+        }
+        if let crate::scheduler::TryRecv::Closed = buffered {
+            // 关闭且缓冲耗尽：不挂起，返回 (零值, 假)。
+            self.push_call_result(vec![Object::Nil, Object::Bool(false)]);
+            return Ok(());
+        }
+
+        // 2) 缓冲为空：与挂起的发送方直接会合（无缓冲管道的握手路径）。
+        //    待发送值随发送等待登记存在通道侧，不依赖发送 fiber 的私有态。
+        let send_waiter = {
+            let chan = self
+                .resources
+                .get_mut(chan_id)
+                .map_err(VmError::new)?
+                .as_channel_mut()
+                .map_err(VmError::new)?;
+            chan.take_send_waiter()
+        };
+        if let Some((sender_id, parked_value)) = send_waiter {
+            // 发送方原语无返回值，唤醒时交付 Nil 维持其栈平衡。
+            self.wake_fiber(sender_id, Object::Nil)?;
+            self.push_call_result(vec![parked_value, Object::Bool(true)]);
+            return Ok(());
+        }
+
+        // 3) 无值也无等待发送方：关闭态优先返回关闭，否则登记读取等待并挂起当前 fiber。
+        let closed = {
+            let chan = self
+                .resources
+                .get(chan_id)
+                .map_err(VmError::new)?
+                .as_channel()
+                .map_err(VmError::new)?;
+            chan.is_closed()
+        };
+        if closed {
+            self.push_call_result(vec![Object::Nil, Object::Bool(false)]);
+            return Ok(());
+        }
+        {
+            let chan = self
+                .resources
+                .get_mut(chan_id)
+                .map_err(VmError::new)?
+                .as_channel_mut()
+                .map_err(VmError::new)?;
+            chan.add_recv_waiter(fiber_id);
+        }
+        // 交付值由唤醒方（发送/关闭）写入恢复续体；这里只登记等待条件并挂起。
+        self.park_current(WaitCause::Recv(chan_id))
+    }
+
+    /// 缓冲腾出槽位后，若有发送方在等待：把最早发送方的暂存值入缓冲并唤醒它。
+    /// 仅用于有界管道（无缓冲管道走 recv 的直接会合路径，不经此）。
+    fn pump_one_send_waiter(&mut self, chan_id: u64) -> VmResult<()> {
+        let waiter = {
+            let chan = match self
+                .resources
+                .get_mut(chan_id)
+                .map_err(VmError::new)?
+                .as_channel_mut()
+            {
+                Ok(c) => c,
+                Err(e) => return Err(VmError::new(e)),
+            };
+            match chan.take_send_waiter() {
+                Some((sender_id, parked)) => {
+                    chan.push(parked);
+                    Some(sender_id)
+                }
+                None => None,
+            }
+        };
+        if let Some(sender_id) = waiter {
+            self.wake_fiber(sender_id, Object::Nil)?;
+        }
+        Ok(())
+    }
+
+    /// `goChanClose(chan)`：关闭管道，重复关闭报错。
+    fn go_chan_close(&mut self, argc: usize) -> VmResult<()> {
+        let args = self.pop_args(argc)?;
+        let chan_id = Self::channel_id_of(
+            args.first()
+                .ok_or_else(|| VmError::new("关闭管道 缺少管道参数"))?,
+        )?;
+        let chan = self
+            .resources
+            .get_mut(chan_id)
+            .map_err(VmError::new)?
+            .as_channel_mut()
+            .map_err(VmError::new)?;
+        chan.close().map_err(VmError::new)?;
+        // 关闭广播：唤醒所有等待读取的 fiber（它们将读到关闭态）。
+        while let Some(reader_id) = chan.take_recv_waiter() {
+            self.scheduler.remove_waiting(reader_id);
+            self.scheduler.enqueue_ready(reader_id);
+        }
+        self.stack.push(Object::Nil);
+        Ok(())
+    }
+
+    /// `goChanLen(chan)`：缓冲待读值数量。
+    fn go_chan_len(&mut self, argc: usize) -> VmResult<()> {
+        let args = self.pop_args(argc)?;
+        let chan_id = Self::channel_id_of(
+            args.first()
+                .ok_or_else(|| VmError::new("长度 缺少管道参数"))?,
+        )?;
+        let len = self
+            .resources
+            .get(chan_id)
+            .map_err(VmError::new)?
+            .as_channel()
+            .map_err(VmError::new)?
+            .len();
+        self.stack.push(Object::Int(len as i64));
+        Ok(())
+    }
+
+    /// `goChanCap(chan)`：管道容量（无界为 -1，阶段 A 总有界）。
+    fn go_chan_cap(&mut self, argc: usize) -> VmResult<()> {
+        let args = self.pop_args(argc)?;
+        let chan_id = Self::channel_id_of(
+            args.first()
+                .ok_or_else(|| VmError::new("容量 缺少管道参数"))?,
+        )?;
+        let cap = self
+            .resources
+            .get(chan_id)
+            .map_err(VmError::new)?
+            .as_channel()
+            .map_err(VmError::new)?
+            .capacity()
+            .unwrap_or(usize::MAX);
+        self.stack
+            .push(Object::Int(if cap == usize::MAX { -1 } else { cap as i64 }));
+        Ok(())
+    }
+
+    /// `goTaskWait(task)`：取任务结果；任务未完成则挂起当前 fiber。
+    fn go_task_wait(&mut self, argc: usize) -> VmResult<()> {
+        let args = self.pop_args(argc)?;
+        let task_id = match args.first() {
+            Some(Object::Handle(h)) if h.kind() == HandleKind::Task => h.id(),
+            other => {
+                return Err(VmError::new(format!(
+                    "等待 期望任务句柄，实际为 {}",
+                    other
+                        .map(|o| o.kind().to_string())
+                        .unwrap_or_else(|| "空".to_string())
+                )))
+            }
+        };
+        let state = match self.resources.get(task_id) {
+            Ok(crate::scheduler::Resource::Fiber(f)) => f.state,
+            Ok(crate::scheduler::Resource::Chan(_)) => {
+                return Err(VmError::new("等待 的句柄是管道而非任务"))
+            }
+            Err(e) => return Err(VmError::new(e)),
+        };
+        match state {
+            FiberState::Done => {
+                let result = match self.resources.get(task_id) {
+                    Ok(crate::scheduler::Resource::Fiber(f)) => {
+                        f.result.clone().unwrap_or(Object::Nil)
+                    }
+                    _ => Object::Nil,
+                };
+                self.stack.push(result);
+                Ok(())
+            }
+            FiberState::Failed => {
+                let err = match self.resources.get(task_id) {
+                    Ok(crate::scheduler::Resource::Fiber(f)) => {
+                        f.error.clone().unwrap_or(Object::Nil)
+                    }
+                    _ => Object::Nil,
+                };
+                // 未恢复错误在等待处传播为规范错误。
+                Err(VmError::new(format!(
+                    "协程以未恢复的错误结束：{}",
+                    err.inspect()
+                )))
+            }
+            _ => {
+                // 运行/就绪/等待中：挂起当前 fiber 直到该任务结束。
+                // 任务结束时由 finish_current_fiber_with 把结果写入本 fiber 的恢复续体。
+                self.park_current(WaitCause::Task(task_id))
+            }
+        }
+    }
+
     /// 退出当前（最内层）字节码函数帧并做完整清理。
     ///
     /// `normal_result` 为 `Return`/`ReturnLocal` 已求出的正常返回值；`is_throw` 标明
@@ -1678,6 +2559,15 @@ impl<'m> Vm<'m> {
     /// 由 `execute` 主循环的下一次迭代继续执行调用方。入口帧只由 `Halt` 终止，
     /// 不会走到这里；若仅剩入口帧却遇到 `返回`，按 VM 内部错误上报。
     fn handle_frame_return(&mut self, result: Object, is_throw: bool) -> VmResult<()> {
+        // 事件循环模式下，派生 fiber 的入口是单个函数帧：它返回到帧深度 0 即代表整个
+        // fiber 正常结束，透出结束哨兵交事件循环收口（不能真的 pop 到无帧，否则取指 panic）。
+        // 主模块入口帧以 Halt 终结；测试运行器等嵌套驱动不在事件循环模式，走普通收口。
+        if !is_throw && self.in_fiber_event_loop && self.frames.len() == 1 && self.drive_floor == 0
+        {
+            self.run_bottom_frame_defers()?;
+            self.fiber_result = Some(result);
+            return Err(VmError::new(FIBER_DONE_SENTINEL));
+        }
         // 本次驱动的最底帧判定：帧深度（去掉当前帧后）等于驱动下限，说明这是
         // run_to_depth/独立调用的收口帧，退出即合法返回；顶层 execute（floor=0）中
         // 入口帧只由 Halt 终止，函数帧下面必有调用方帧，不会命中此条件。
@@ -1693,6 +2583,19 @@ impl<'m> Vm<'m> {
             }
             // 抛出未被本帧接管：继续向上展开调用方帧，直到被某帧 恢复() 接管或到驱动边界。
             self.unwind_throw()?;
+        }
+        Ok(())
+    }
+
+    /// 执行 fiber 入口帧登记的全部 `稍后`（LIFO），用于 fiber 正常结束前的清理。
+    /// 入口帧无调用方，defer 闭包以 run_to_depth 同步驱动。
+    fn run_bottom_frame_defers(&mut self) -> VmResult<()> {
+        let deferred: Vec<Object> = match self.frames.last_mut() {
+            Some(frame) => frame.defers.drain(..).rev().map(|d| d.closure).collect(),
+            None => return Ok(()),
+        };
+        for closure in deferred {
+            self.call_value_zero(closure)?;
         }
         Ok(())
     }

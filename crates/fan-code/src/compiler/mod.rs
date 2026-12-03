@@ -482,9 +482,37 @@ impl<'p> Compiler<'p> {
             Stmt::TypeDef(t) => self.compile_type_def(t),
             Stmt::MethodDef(m) => self.compile_method_def(m),
             Stmt::Defer(d) => self.compile_defer(d),
-            // 协程 Spawn 操作码在任务组 3 落地；在此之前编译期显式报错，不静默产出错误字节码。
-            Stmt::Spawn(n) => Err(format!("启动（协程）字节码尚未实现（第{}行）", n.pos.line)),
+            Stmt::Spawn(sp) => self.compile_spawn(sp),
         }
+    }
+
+    /// 编译 `启动 调用(...)`：实参顺序入栈、再压可调用对象，发 `Spawn(argc)`。
+    ///
+    /// 栈布局与普通 `Call(argc)` 完全一致，运行时据此构造 fiber 并入就绪队尾，
+    /// 随后把任务句柄压栈（不切换当前执行流）。阶段 A 不支持展开实参 `...`。
+    fn compile_spawn(&mut self, sp: &fan_ast::SpawnStmt) -> CompileResult<()> {
+        self.line(sp.pos.line as u32);
+        self.compile_spawn_expr(&sp.call)
+    }
+
+    /// 编译 spawn 表达式/语句共用的调用发射：实参顺序入栈、压可调用对象、发 `Spawn(argc)`。
+    fn compile_spawn_expr(&mut self, call_expr: &Expr) -> CompileResult<()> {
+        let fan_ast::Expr::Call(call) = call_expr else {
+            return Err("启动 后必须是函数调用".to_string());
+        };
+        let has_spread = call
+            .args
+            .iter()
+            .any(|a| matches!(a, fan_ast::expr::Expr::Spread(_)));
+        if has_spread {
+            return Err("启动 派生协程暂不支持展开实参 ...".to_string());
+        }
+        for arg in &call.args {
+            self.compile_expr(arg)?;
+        }
+        self.compile_expr(&call.callee)?;
+        self.builder.emit(Opcode::Spawn(call.args.len() as u8));
+        Ok(())
     }
 
     fn compile_block(&mut self, stmts: &[Stmt]) -> CompileResult<()> {
@@ -953,6 +981,7 @@ impl<'p> Compiler<'p> {
                 self.builder.emit(Opcode::GetSlice);
                 Ok(())
             }
+            Expr::Spawn(call) => self.compile_spawn_expr(call),
             other => Err(format!(
                 "字节码编译器暂不支持的表达式：{}",
                 expr_kind_name(other)
@@ -1792,5 +1821,6 @@ fn expr_kind_name(expr: &Expr) -> &'static str {
         Expr::Check(_) => "检查表达式",
         Expr::Through(_) => "通过表达式",
         Expr::Tag(_) => "标签",
+        Expr::Spawn(_) => "启动协程",
     }
 }

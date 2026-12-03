@@ -229,6 +229,7 @@ fn children_of_expr<'a>(e: &'a Expr, out: &mut Vec<NodeRef<'a>>) {
         Expr::TypeCast(t) => push(out, &t.object),
         Expr::Check(c) => push(out, &c.call),
         Expr::Through(t) => push(out, &t.expr),
+        Expr::Spawn(c) => push(out, c),
         Expr::Tag(t) => {
             for arg in &t.positional {
                 push(out, arg);

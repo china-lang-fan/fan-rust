@@ -1401,4 +1401,144 @@ mod tests {
             other => panic!("期望调用栈数组，实际 {other:?}"),
         }
     }
+
+    // ===== 协程并发（阶段 A：单线程协作式 fiber + 管道）=====
+
+    /// 并发原语的凡语声明前缀：go* 契约由 VM 直接拦截，无需在 Runtime 注册。
+    const 并发原语前缀: &str = "\
+定义 原生(\"goChanNew\") 函数 创建管道(任意 容量)\n 返回 空\n结束\n\
+定义 原生(\"goChanSend\") 函数 发送(任意 管, 任意 值)\n 返回 空\n结束\n\
+定义 原生(\"goChanRecv\") 函数 读取(任意 管)\n 返回 空\n结束\n\
+定义 原生(\"goChanClose\") 函数 关闭(任意 管)\n 返回 空\n结束\n\
+定义 原生(\"goTaskWait\") 函数 等待(任意 任务)\n 返回 空\n结束\n";
+
+    #[test]
+    fn 协程派生并等待取返回值() {
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 打招呼(任意 名)\n 返回 42\n结束\n\
+             变量 任务甲 = 启动 打招呼(\"凡\")\n\
+             等待(任务甲)"
+        );
+        assert_eq!(run_source(&src).unwrap(), Object::Int(42));
+    }
+
+    #[test]
+    fn 有缓冲管道单fiber多轮收发() {
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 工人(任意 管)\n\
+             遍历 [0, 1, 2] 中的 n\n 变量 值, ok = 读取(管)\n 结束\n\
+             返回 \"done\"\n结束\n\
+             变量 管 = 创建管道(3)\n\
+             变量 任务甲 = 启动 工人(管)\n\
+             发送(管, 10)\n发送(管, 20)\n发送(管, 30)\n\
+             等待(任务甲)"
+        );
+        assert_eq!(run_source(&src).unwrap(), Object::Str("done".into()));
+    }
+
+    #[test]
+    fn 无缓冲双协程循环内多轮握手() {
+        // 决策门 3.2：两个派生 fiber 在遍历循环内多轮 ping-pong，验证多次挂起/恢复。
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 工人(任意 管)\n\
+             遍历 [0, 1, 2] 中的 n\n\
+               变量 值, ok = 读取(管)\n\
+               发送(管, 值 加 100)\n\
+             结束\n 返回 \"w\"\n结束\n\
+             函数 主导(任意 管)\n\
+             变量 收到 = 0\n\
+             遍历 [0, 1, 2] 中的 n\n\
+               发送(管, n)\n\
+               变量 回应, ok = 读取(管)\n\
+               收到 = 回应\n\
+             结束\n 返回 收到\n结束\n\
+             变量 管 = 创建管道(0)\n\
+             变量 工人任务 = 启动 工人(管)\n\
+             变量 主导任务 = 启动 主导(管)\n\
+             变量 主导结果 = 等待(主导任务)\n\
+             等待(工人任务)\n\
+             主导结果"
+        );
+        assert_eq!(run_source(&src).unwrap(), Object::Int(102));
+    }
+
+    #[test]
+    fn 失败任务在等待处传播错误() {
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 坏工人(任意 名)\n 崩溃了(\"故意失败\")\n结束\n\
+             变量 任务甲 = 启动 坏工人(\"凡\")\n\
+             等待(任务甲)"
+        );
+        let err = run_source(&src).expect_err("未恢复的协程错误应在等待处传播");
+        assert!(err.message.contains("故意失败"), "实际：{}", err.message);
+    }
+
+    #[test]
+    fn 全员阻塞报死锁规范错误() {
+        // 主 fiber 向无缓冲管道发送且无任何读取方 → 就绪空、等待非空。
+        let src = format!(
+            "{并发原语前缀}\n\
+             变量 管 = 创建管道(0)\n发送(管, 1)"
+        );
+        let err = run_source(&src).expect_err("应检测到死锁");
+        assert!(
+            err.message.contains("所有协程均阻塞"),
+            "实际：{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn 关闭管道读取耗尽后返回关闭二元组() {
+        let src = format!(
+            "{并发原语前缀}\n\
+             变量 管 = 创建管道(1)\n发送(管, 7)\n关闭(管)\n\
+             变量 首个, ok1 = 读取(管)\n\
+             变量 零值, ok2 = 读取(管)\n\
+             [首个, ok1, ok2]"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![
+                Object::Int(7),
+                Object::Bool(true),
+                Object::Bool(false)
+            ])
+        );
+    }
+
+    #[test]
+    fn 协程内稍后恢复与闭包upvalue隔离() {
+        // 两个 fiber 各持独立闭包计数（open upvalue），崩溃经 稍后/恢复 捕获，互不串扰。
+        let src = format!(
+            "{并发原语前缀}\n\
+             函数 造计数(任意 起点)\n\
+               变量 计数 = 起点\n\
+               函数 递增(任意 管)\n\
+                 变量 已恢复 = 空\n\
+                 函数 内部()\n\
+                   稍后 函数()\n 已恢复 = 恢复()\n 结束\n\
+                   崩溃了(\"x\")\n\
+                 结束\n\
+                 内部()\n\
+                 计数 = 计数 加 1\n发送(管, 计数)\n\
+               结束\n\
+               返回 递增\n\
+             结束\n\
+             变量 管 = 创建管道(0)\n\
+             变量 甲 = 造计数(0)\n变量 乙 = 造计数(100)\n\
+             变量 t1 = 启动 甲(管)\n变量 t2 = 启动 乙(管)\n\
+             变量 a, oa = 读取(管)\n变量 b, ob = 读取(管)\n\
+             等待(t1)\n等待(t2)\n\
+             [a, b]"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::array(vec![Object::Int(1), Object::Int(101)])
+        );
+    }
 }

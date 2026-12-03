@@ -18,6 +18,108 @@
 use fan_object::Object;
 use std::collections::{HashMap, VecDeque};
 
+use crate::frame::Frame;
+
+/// 协程（fiber）的生命周期状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FiberState {
+    /// 在就绪队列中等待被事件循环调度。
+    Ready,
+    /// 正在 VM 上运行（当前 fiber）。
+    Running,
+    /// 因管道不可收发/等待未完成而挂起，登记在某个等待条件上。
+    Waiting,
+    /// 正常结束，结果可取。
+    Done,
+    /// 以未恢复错误结束，错误在 `等待` 处传播。
+    Failed,
+}
+
+/// 一个协作式有栈协程的完整可执行状态。
+///
+/// 阶段 A 单线程：fiber 把 VM 执行函数所需的全部每协程私有状态整体搬走，
+/// 调度时在 VM 与 fiber 之间**交换**这些 Vec（见 `Vm` 的 swap 调度），
+/// 从而不冻结 Rust 原生栈即可在不同协程间切换。共享的模块/方法表/Runtime/
+/// 资源登记表仍留在 VM 上，不随 fiber 搬运。
+pub struct Fiber {
+    /// 生命周期状态。
+    pub state: FiberState,
+    /// 调用帧链（含入口帧）。
+    pub frames: Vec<Frame>,
+    /// 操作数栈。
+    pub stack: Vec<Object>,
+    /// 全帧共享的局部槽区，按帧 `slot_base` 切片。
+    pub slots: Vec<Object>,
+    /// 展开 `...` 的标记栈。
+    pub marks: Vec<usize>,
+    /// 沿本 fiber 调用栈传播的崩溃值（`崩溃了`/`恢复`）。
+    pub pending_throw: Option<Object>,
+    /// 本 fiber 嵌套驱动下限（与 VM 的 drive_floor 同义，随 fiber 搬运）。
+    pub drive_floor: usize,
+    /// 正常结束后的返回值。
+    pub result: Option<Object>,
+    /// 失败时携带的错误对象（未恢复的崩溃）。
+    pub error: Option<Object>,
+    /// 阻塞原生挂起后的恢复续体：记录挂起原生调用之后的指令偏移，以及唤醒方交付的结果。
+    ///
+    /// 挂起时不回退 ip（避免重取操作数错位），而是把「原生调用之后」的 ip 存于此；
+    /// 唤醒方在入队就绪前写入待交付值，fiber 被换回 VM 时压栈并从该 ip 继续，
+    /// 整条原生调用不重复执行、实参也无需手工压回。
+    pub resume: Option<PendingResume>,
+}
+
+/// 阻塞原生挂起后的恢复点：恢复指令偏移 + 唤醒时的交付。
+#[derive(Debug, Clone)]
+pub struct PendingResume {
+    /// 挂起的 `CallNative` 指令（含操作数）之后的下一条指令偏移。
+    pub resume_ip: usize,
+    /// 正常交付：恢复时压入值栈的结果（多返回值已按 push_call_result 约定打成元组）。
+    pub value: Option<Object>,
+    /// 错误交付：恢复时改为抛出的错误对象（等待的任务以未恢复错误结束时使用）。
+    pub error: Option<Object>,
+}
+
+impl Fiber {
+    /// 用一个已建好入口帧的初始执行态构造 fiber（状态置为就绪）。
+    pub fn new(
+        frames: Vec<Frame>,
+        stack: Vec<Object>,
+        slots: Vec<Object>,
+        marks: Vec<usize>,
+    ) -> Self {
+        Fiber {
+            state: FiberState::Ready,
+            frames,
+            stack,
+            slots,
+            marks,
+            pending_throw: None,
+            drive_floor: 0,
+            result: None,
+            error: None,
+            resume: None,
+        }
+    }
+}
+
+/// 等待条件：挂起的 fiber 在等什么，供唤醒时配对。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitCause {
+    /// 等待从指定管道句柄读取。
+    Recv(u64),
+    /// 等待向指定管道发送（值由发送方在握手时另存，见 Scheduler 注释）。
+    Send(u64),
+    /// 等待指定任务 fiber 结束。
+    Task(u64),
+}
+
+/// 一个挂起登记：fiber 句柄 id + 等待条件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiter {
+    pub fiber_id: u64,
+    pub cause: WaitCause,
+}
+
 /// 管道一次非阻塞读取的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryRecv {
@@ -53,8 +155,11 @@ pub struct ChanInner {
     closed: bool,
     /// 等待读取的协程句柄 id，按等待先后 FIFO。
     recv_waiters: VecDeque<u64>,
-    /// 等待发送的协程句柄 id，按等待先后 FIFO。
-    send_waiters: VecDeque<u64>,
+    /// 等待发送的协程，按等待先后 FIFO；每项带该协程暂存的待发送值。
+    ///
+    /// 值随等待登记存在通道侧（而非发送 fiber 的私有态），因为发送 fiber 挂起后其
+    /// 执行态会被换出 VM，读取 fiber 在自己的执行上下文里无法访问它的私有字段。
+    send_waiters: VecDeque<(u64, Object)>,
 }
 
 impl ChanInner {
@@ -165,10 +270,10 @@ impl ChanInner {
         }
     }
 
-    /// 登记一个等待发送的协程句柄 id（去重）。
-    pub fn add_send_waiter(&mut self, fiber_id: u64) {
-        if !self.send_waiters.contains(&fiber_id) {
-            self.send_waiters.push_back(fiber_id);
+    /// 登记一个等待发送的协程及其待发送值（按 id 去重）。
+    pub fn add_send_waiter(&mut self, fiber_id: u64, value: Object) {
+        if !self.send_waiters.iter().any(|(id, _)| *id == fiber_id) {
+            self.send_waiters.push_back((fiber_id, value));
         }
     }
 
@@ -177,15 +282,15 @@ impl ChanInner {
         self.recv_waiters.pop_front()
     }
 
-    /// 取出最早等待发送的协程句柄 id（FIFO 唤醒）。
-    pub fn take_send_waiter(&mut self) -> Option<u64> {
+    /// 取出最早等待发送的协程及其暂存值（FIFO 唤醒）。
+    pub fn take_send_waiter(&mut self) -> Option<(u64, Object)> {
         self.send_waiters.pop_front()
     }
 
     /// 取消登记某个等待方（协程被 `选择`/超时等其它路径唤醒时调用），收发两侧都移除。
     pub fn remove_waiter(&mut self, fiber_id: u64) {
         self.recv_waiters.retain(|id| *id != fiber_id);
-        self.send_waiters.retain(|id| *id != fiber_id);
+        self.send_waiters.retain(|(id, _)| *id != fiber_id);
     }
 
     /// 关闭管道：重复关闭返回错误以对标 Go 的 close-on-closed panic；关闭后不再接受发送。
@@ -200,13 +305,12 @@ impl ChanInner {
 
 /// 调度器按句柄 id 登记的真实资源。
 ///
-/// 阶段 A 单线程：管道在此完整落地；协程 fiber 的可执行状态在任务组 3 接入，
-/// 此处先保留枚举位，使资源表的键空间与分派结构一次定型。
+/// 阶段 A 单线程：管道与协程 fiber 都挂载在线程私有的资源表上，跨线程只传值不传资源。
 pub enum Resource {
     /// 管道真实状态。
     Chan(ChanInner),
-    /// 协程 fiber（任务组 3 补全其帧/栈/结果字段）。
-    Fiber,
+    /// 协程 fiber 的完整执行态。
+    Fiber(Fiber),
 }
 
 impl Resource {
@@ -214,7 +318,7 @@ impl Resource {
     pub fn as_channel_mut(&mut self) -> Result<&mut ChanInner, String> {
         match self {
             Resource::Chan(ch) => Ok(ch),
-            Resource::Fiber => Err("句柄指向的是任务而非管道".to_string()),
+            Resource::Fiber(_) => Err("句柄指向的是任务而非管道".to_string()),
         }
     }
 
@@ -222,9 +326,28 @@ impl Resource {
     pub fn as_channel(&self) -> Result<&ChanInner, String> {
         match self {
             Resource::Chan(ch) => Ok(ch),
-            Resource::Fiber => Err("句柄指向的是任务而非管道".to_string()),
+            Resource::Fiber(_) => Err("句柄指向的是任务而非管道".to_string()),
         }
     }
+
+    /// 以可变借用取出 fiber；句柄种类不符返回规范错误。
+    pub fn as_fiber_mut(&mut self) -> Result<&mut Fiber, String> {
+        match self {
+            Resource::Fiber(f) => Ok(f),
+            Resource::Chan(_) => Err("句柄指向的是管道而非任务".to_string()),
+        }
+    }
+}
+
+/// 从资源位取出 Fiber 所有权，原位留下一个空 Fiber 占位（调用方随后会写回真实状态）。
+///
+/// 仅用于调度器在 VM 与资源表之间交换执行态；占位 Fiber 不会被调度，因其句柄 id
+/// 不在就绪/等待队列中。
+pub fn take_fiber(f: &mut Fiber) -> Fiber {
+    std::mem::replace(
+        f,
+        Fiber::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+    )
 }
 
 /// 句柄 id → 真实资源的登记表，线程私有（不实现 Send/Sync）。
@@ -248,9 +371,9 @@ impl ResourceTable {
         self.resources.insert(id, Resource::Chan(chan));
     }
 
-    /// 预登记一个协程 fiber 占位（任务组 3 替换为完整 Fiber 结构）。
-    pub fn insert_fiber(&mut self, id: u64) {
-        self.resources.insert(id, Resource::Fiber);
+    /// 登记一个协程 fiber（其完整执行态随资源挂载，按句柄 id 取用）。
+    pub fn insert_fiber(&mut self, id: u64, fiber: Fiber) {
+        self.resources.insert(id, Resource::Fiber(fiber));
     }
 
     /// 可变借用某 id 的资源；id 未登记返回错误。
@@ -277,9 +400,100 @@ impl ResourceTable {
         self.resources.len()
     }
 
+    /// 是否登记了指定 id。
+    pub fn contains(&self, id: u64) -> bool {
+        self.resources.contains_key(&id)
+    }
+
     /// 资源表是否为空。
     pub fn is_empty(&self) -> bool {
         self.resources.is_empty()
+    }
+}
+
+/// 单线程协作式调度器：管理就绪队列、等待集与当前 fiber，提供确定性 FIFO 调度。
+///
+/// 真实 fiber/管道仍登记在 VM 的 [`ResourceTable`]；本结构只保存**句柄 id** 的
+/// 调度次序与等待条件，不持有可变执行态，避免与 VM 的借用冲突（design D1/D5：
+/// Scheduler 置 VM 侧，Runtime 只存句柄值）。
+#[derive(Default)]
+pub struct Scheduler {
+    /// 就绪 fiber 句柄 id，严格 FIFO → 调度确定性。
+    ready: VecDeque<u64>,
+    /// 挂起 fiber 及其等待条件。
+    waiting: Vec<Waiter>,
+    /// 当前正在 VM 上运行的 fiber 句柄 id；主模块执行为 None。
+    current: Option<u64>,
+}
+
+impl Scheduler {
+    pub fn new() -> Self {
+        Scheduler::default()
+    }
+
+    /// 把一个新建/被唤醒的 fiber 入就绪队尾。
+    pub fn enqueue_ready(&mut self, fiber_id: u64) {
+        self.ready.push_back(fiber_id);
+    }
+
+    /// 取出队首就绪 fiber（FIFO）。
+    pub fn pop_ready(&mut self) -> Option<u64> {
+        self.ready.pop_front()
+    }
+
+    /// 当前运行 fiber 句柄 id。
+    pub fn current(&self) -> Option<u64> {
+        self.current
+    }
+
+    /// 标记开始运行某 fiber。
+    pub fn set_current(&mut self, fiber_id: u64) {
+        self.current = Some(fiber_id);
+    }
+
+    /// 切回主模块执行（无当前 fiber）。
+    pub fn clear_current(&mut self) {
+        self.current = None;
+    }
+
+    /// 登记一个挂起 fiber 及其等待条件。
+    pub fn add_waiting(&mut self, fiber_id: u64, cause: WaitCause) {
+        // 同一 fiber 重新挂起前应先移除旧登记，这里去重保证不重复。
+        self.waiting.retain(|w| w.fiber_id != fiber_id);
+        self.waiting.push(Waiter { fiber_id, cause });
+    }
+
+    /// 取消某 fiber 的等待登记（被唤醒或选择走了其它分支时）。
+    pub fn remove_waiting(&mut self, fiber_id: u64) {
+        self.waiting.retain(|w| w.fiber_id != fiber_id);
+    }
+
+    /// 取出并移除第一个满足条件的等待 fiber（FIFO 确定性唤醒）。
+    pub fn take_waiter(&mut self, cause: WaitCause) -> Option<u64> {
+        let pos = self.waiting.iter().position(|w| w.cause == cause)?;
+        let id = self.waiting[pos].fiber_id;
+        self.waiting.remove(pos);
+        Some(id)
+    }
+
+    /// 是否还有待调度的 fiber（就绪或挂起）。
+    pub fn has_pending(&self) -> bool {
+        !self.ready.is_empty() || !self.waiting.is_empty()
+    }
+
+    /// 死锁判定：就绪队列空但仍有 fiber 在等待 → 全部协程均阻塞。
+    pub fn is_deadlocked(&self) -> bool {
+        self.ready.is_empty() && !self.waiting.is_empty()
+    }
+
+    /// 当前等待集中的 fiber 数（诊断用）。
+    pub fn waiting_count(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// 就绪队列长度（测试用）。
+    pub fn ready_len(&self) -> usize {
+        self.ready.len()
     }
 }
 
@@ -355,17 +569,29 @@ mod tests {
     fn 取消等待方从收发两侧移除() {
         let mut ch = ChanInner::new(0);
         ch.add_recv_waiter(3);
-        ch.add_send_waiter(3);
+        ch.add_send_waiter(3, Object::Int(9));
         ch.remove_waiter(3);
         assert_eq!(ch.recv_waiter_count(), 0);
         assert_eq!(ch.send_waiter_count(), 0);
     }
 
     #[test]
+    fn 发送等待携带暂存值并按fifo取出() {
+        let mut ch = ChanInner::new(0);
+        ch.add_send_waiter(1, Object::Int(10));
+        ch.add_send_waiter(1, Object::Int(10)); // 同 id 重复登记忽略
+        ch.add_send_waiter(2, Object::Int(20));
+        assert_eq!(ch.send_waiter_count(), 2);
+        assert_eq!(ch.take_send_waiter(), Some((1, Object::Int(10))));
+        assert_eq!(ch.take_send_waiter(), Some((2, Object::Int(20))));
+        assert_eq!(ch.take_send_waiter(), None);
+    }
+
+    #[test]
     fn 资源表按id挂载并做种类校验() {
         let mut table = ResourceTable::new();
         table.insert_channel(10, ChanInner::new(1));
-        table.insert_fiber(20);
+        table.insert_fiber(20, Fiber::new(vec![], vec![], vec![], vec![]));
         assert_eq!(table.len(), 2);
         assert!(table.get(10).unwrap().as_channel().is_ok());
         // fiber 句柄按管道取用时给规范错误。

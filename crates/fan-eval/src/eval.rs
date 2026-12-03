@@ -1011,6 +1011,10 @@ impl Interpreter {
             Expr::Through(t) => self.eval_through(t),
             Expr::Check(n) => self.eval_check(n),
             Expr::ImplicitReceiverCall(n) => self.eval_implicit_receiver_call(n),
+            Expr::Spawn(n) => Err(FanError::at(
+                "启动（协程）仅支持虚拟机引擎，请使用 --engine=vm 运行",
+                n.pos(),
+            )),
             _ => Err(FanError::new(format!("暂未支持的表达式：{}", expr))),
         }
     }

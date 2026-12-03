@@ -142,6 +142,9 @@ pub enum Opcode {
     /// 运行时加载模块对象压栈（随后由 StoreLocal 绑定别名槽），并把模块导出逐名登记到
     /// VM 的 imported 回退表，多模块同名进入歧义状态，裸用时报错提示限定访问。
     ImportNames(u16, u16) = 54,
+    /// 派生协程：参数个数 `[u8]`（参数已在栈上、顺序入栈，栈顶之上为可调用对象）。
+    /// 运行时构造 fiber 入就绪队尾，并把对应任务句柄压栈、不切换当前执行流。
+    Spawn(u8) = 55,
 }
 
 /// [`Opcode::ForStep`] 的可迭代对象类型标签。
@@ -202,6 +205,7 @@ impl Opcode {
             Opcode::Jump(_) | Opcode::JumpIfFalse(_) | Opcode::JumpIfTrue(_) => 4,
 
             Opcode::Call(_) => 1,
+            Opcode::Spawn(_) => 1,
             Opcode::ForStep(..) => 9,
             Opcode::CallNative(_, argc)
             | Opcode::MixfixCall(_, argc)
@@ -277,6 +281,7 @@ impl Opcode {
             52 => Some(Opcode::NewNamed(0)),
             53 => Some(Opcode::ApplyTag(0, 0, 0)),
             54 => Some(Opcode::ImportNames(0, 0)),
+            55 => Some(Opcode::Spawn(0)),
             _ => None,
         }
     }

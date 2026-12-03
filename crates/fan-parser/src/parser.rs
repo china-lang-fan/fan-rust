@@ -878,19 +878,11 @@ impl Parser {
 
     fn parse_spawn_statement(&mut self) -> Option<Stmt> {
         let pos = self.cur_pos();
-        self.next();
-        let expr = self.parse_expression(LOWEST).or_else(|| {
-            let t = self.cur.clone();
-            self.add_error(&t, "启动 后需要函数调用");
-            None
-        })?;
+        // 复用前缀表达式解析，保证 `启动 f(...)` 语句与 `变量 t = 启动 f(...)` 同一条语法路径。
+        let expr = self.parse_spawn_expression()?;
         match expr {
-            ast::Expr::Call(_) => Some(Stmt::Spawn(ast::SpawnStmt { pos, call: expr })),
-            _ => {
-                let t = self.cur.clone();
-                self.add_error(&t, "启动 后必须是函数调用");
-                None
-            }
+            ast::Expr::Spawn(call) => Some(Stmt::Spawn(ast::SpawnStmt { pos, call: *call })),
+            _ => None,
         }
     }
 
@@ -2466,6 +2458,7 @@ impl Parser {
             }
             TokenType::Check => self.parse_check_expression(),
             TokenType::Through => self.parse_through_expression(),
+            TokenType::Spawn => self.parse_spawn_expression(),
             TokenType::Ident | TokenType::Self_ => {
                 if self.is_readability_prefix() {
                     self.next();
@@ -2635,6 +2628,27 @@ impl Parser {
             pos,
             call: Box::new(call),
         }))
+    }
+
+    /// 解析 `启动 调用(...)` 为 spawn 表达式（求值为任务句柄）。
+    /// 仅允许派生函数调用，与 `启动` 语句的约束一致。
+    fn parse_spawn_expression(&mut self) -> Option<ast::Expr> {
+        let spawn_tok = self.cur.clone();
+        self.next();
+        let call = match self.parse_expression(LOWEST) {
+            Some(c) => c,
+            None => {
+                self.add_error(&spawn_tok, "启动 后应为函数调用表达式");
+                return None;
+            }
+        };
+        match call {
+            ast::Expr::Call(_) => Some(ast::Expr::Spawn(Box::new(call))),
+            _ => {
+                self.add_error(&spawn_tok, "启动 后必须是函数调用");
+                None
+            }
+        }
     }
 
     fn parse_through_expression(&mut self) -> Option<ast::Expr> {
