@@ -305,6 +305,11 @@ impl Interpreter {
                 }
                 value(Object::Nil)
             }
+            // 协程仅在虚拟机引擎（fan-vm）实现：tree 求值器不做静默分歧，显式报错引导切换引擎。
+            Stmt::Spawn(n) => Err(FanError::at(
+                "启动（协程）仅支持虚拟机引擎，请使用 --engine=vm 运行",
+                n.pos,
+            )),
         }
     }
 
@@ -1904,6 +1909,13 @@ mod tests {
     #[test]
     fn 空程序返回空() {
         assert_eq!(run("").unwrap(), Object::Nil);
+    }
+
+    #[test]
+    fn tree引擎遇到启动显式报错引导虚拟机() {
+        let err = run("启动 打印(\"hi\")").expect_err("tree 引擎应拒绝协程");
+        assert!(err.contains("虚拟机引擎"), "实际报错：{err}");
+        assert!(err.contains("--engine=vm"), "实际报错：{err}");
     }
 
     #[test]

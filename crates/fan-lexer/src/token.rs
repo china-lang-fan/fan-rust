@@ -132,6 +132,8 @@ pub enum TokenType {
     Embed,
     Dot,
     Colon,
+    /// `启动`：派生一个轻量协程（fiber），对标 Go 的 go 语句。
+    Spawn,
 }
 
 impl fmt::Display for TokenType {
@@ -242,6 +244,7 @@ impl fmt::Display for TokenType {
             TokenType::Embed => "EMBED",
             TokenType::Dot => "DOT",
             TokenType::Colon => "COLON",
+            TokenType::Spawn => "SPAWN",
         };
         f.write_str(s)
     }
@@ -363,6 +366,7 @@ pub fn lookup_keyword(ident: &str) -> Option<TokenType> {
         "公开" => TokenType::Public,
         "私有" => TokenType::Private,
         "稍后" => TokenType::Defer,
+        "启动" => TokenType::Spawn,
         "通过" => TokenType::Through,
         "检查" => TokenType::Check,
         "的" => TokenType::Member,
@@ -456,6 +460,7 @@ pub fn all_keywords() -> Vec<&'static str> {
         "公开",
         "私有",
         "稍后",
+        "启动",
         "通过",
         "检查",
         "的",
@@ -515,6 +520,7 @@ mod tests {
         assert_eq!(lookup_keyword("整数"), Some(TokenType::TypeInt));
         assert_eq!(lookup_keyword("真"), Some(TokenType::True));
         assert_eq!(lookup_keyword("空"), Some(TokenType::Nil));
+        assert_eq!(lookup_keyword("启动"), Some(TokenType::Spawn));
     }
 
     #[test]

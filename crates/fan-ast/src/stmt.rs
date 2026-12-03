@@ -31,6 +31,7 @@ pub enum Stmt {
     Continue(ContinueStmt),
     Return(ReturnStmt),
     Defer(DeferStmt),
+    Spawn(SpawnStmt),
     Import(ImportStmt),
     Visibility(VisibilityStmt),
     Class(ClassStmt),
@@ -62,6 +63,7 @@ impl Stmt {
             Stmt::Continue(n) => n.pos,
             Stmt::Return(n) => n.pos,
             Stmt::Defer(n) => n.pos,
+            Stmt::Spawn(n) => n.pos,
             Stmt::Import(n) => n.pos,
             Stmt::Visibility(n) => n.pos,
             Stmt::Class(n) => n.pos,
@@ -94,6 +96,7 @@ impl fmt::Display for Stmt {
             Stmt::Continue(n) => n.fmt(f),
             Stmt::Return(n) => n.fmt(f),
             Stmt::Defer(n) => n.fmt(f),
+            Stmt::Spawn(n) => n.fmt(f),
             Stmt::Import(n) => n.fmt(f),
             Stmt::Visibility(n) => n.fmt(f),
             Stmt::Class(n) => n.fmt(f),
@@ -418,6 +421,20 @@ pub struct DeferStmt {
 impl fmt::Display for DeferStmt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "稍后 {}", self.call)
+    }
+}
+
+/// `启动` 语句：派生一个轻量协程执行给定调用，立即返回任务句柄、不阻塞当前流程。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnStmt {
+    pub pos: Position,
+    /// 被派生执行的调用表达式。
+    pub call: Expr,
+}
+
+impl fmt::Display for SpawnStmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "启动 {}", self.call)
     }
 }
 
@@ -871,6 +888,16 @@ mod tests {
             call: ident("关闭"),
         };
         assert_eq!(d.to_string(), "稍后 关闭");
+    }
+
+    #[test]
+    fn 启动语句显示() {
+        let s = SpawnStmt {
+            pos: pos(),
+            call: ident("生产"),
+        };
+        assert_eq!(s.to_string(), "启动 生产");
+        assert_eq!(Stmt::Spawn(s.clone()).pos(), pos());
     }
 
     #[test]

@@ -152,6 +152,7 @@ impl Parser {
             TokenType::Repeat => self.parse_repeat_statement(),
             TokenType::ForIn => self.parse_for_each_statement(),
             TokenType::Defer => self.parse_defer_statement(),
+            TokenType::Spawn => self.parse_spawn_statement(),
             TokenType::Import => self.parse_import_statement(),
             TokenType::Public => self.parse_visibility_statement(Visibility::Public),
             TokenType::Private => self.parse_visibility_statement(Visibility::Private),
@@ -870,6 +871,24 @@ impl Parser {
             _ => {
                 let t = self.cur.clone();
                 self.add_error(&t, "稍后 后必须是函数调用或无参函数");
+                None
+            }
+        }
+    }
+
+    fn parse_spawn_statement(&mut self) -> Option<Stmt> {
+        let pos = self.cur_pos();
+        self.next();
+        let expr = self.parse_expression(LOWEST).or_else(|| {
+            let t = self.cur.clone();
+            self.add_error(&t, "启动 后需要函数调用");
+            None
+        })?;
+        match expr {
+            ast::Expr::Call(_) => Some(Stmt::Spawn(ast::SpawnStmt { pos, call: expr })),
+            _ => {
+                let t = self.cur.clone();
+                self.add_error(&t, "启动 后必须是函数调用");
                 None
             }
         }
@@ -4242,6 +4261,21 @@ mod tests {
     fn 稍后后不是调用报错() {
         let errs = parse_err("稍后 1");
         assert!(errs.first_message().unwrap().contains("稍后"));
+    }
+
+    #[test]
+    fn 启动语句解析为派生协程() {
+        let prog = parse_ok("启动 生产(管道)");
+        match &prog.statements[0] {
+            Stmt::Spawn(s) => assert!(matches!(s.call, ast::Expr::Call(_))),
+            other => panic!("应为 Spawn 语句，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 启动后不是调用报错() {
+        let errs = parse_err("启动 1");
+        assert!(errs.first_message().unwrap().contains("启动"));
     }
 
     #[test]

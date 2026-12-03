@@ -482,6 +482,8 @@ impl<'p> Compiler<'p> {
             Stmt::TypeDef(t) => self.compile_type_def(t),
             Stmt::MethodDef(m) => self.compile_method_def(m),
             Stmt::Defer(d) => self.compile_defer(d),
+            // 协程 Spawn 操作码在任务组 3 落地；在此之前编译期显式报错，不静默产出错误字节码。
+            Stmt::Spawn(n) => Err(format!("启动（协程）字节码尚未实现（第{}行）", n.pos.line)),
         }
     }
 
