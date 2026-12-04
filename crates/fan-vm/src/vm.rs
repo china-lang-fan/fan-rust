@@ -3254,7 +3254,21 @@ impl<'m> Vm<'m> {
     ///
     /// 与字节码 `Call 0` 同路径：字节码闭包经闭包身份表解析后以新帧执行，内建函数
     /// 直接调用。调用结束后从值栈取回返回值，便于调用方断言或仅确认未抛错。
+    ///
+    /// 并发支持：测试运行器在模块整体 `run`（已终结主 fiber、clear_current）之后逐用例
+    /// 调用，此时调度器无 current。若仍走 `run_to_depth` 快速路径，测试函数内的管道收发/
+    /// 启动/等待会因「缺少当前 fiber」失败，派生协程也无人调度。故无 current 时改以主
+    /// fiber 身份建帧并经事件循环驱动，使并发原语与协作式切换正常工作；用例结束后复位
+    /// 调度次序与资源表，保证逐用例隔离、不泄漏句柄。
     pub fn invoke_zero_arg(&mut self, callee: Object) -> VmResult<Object> {
+        if self.scheduler.current().is_some() {
+            return self.invoke_zero_arg_direct(callee);
+        }
+        self.invoke_zero_arg_as_main_fiber(callee)
+    }
+
+    /// 非并发快速路径：建帧后驱动到帧深度回落，不进入协程事件循环（既有零回归行为）。
+    fn invoke_zero_arg_direct(&mut self, callee: Object) -> VmResult<Object> {
         let result = self.call_value_zero(callee);
         let value = self.stack.pop().unwrap_or(Object::Nil);
         match result {
@@ -3267,6 +3281,58 @@ impl<'m> Vm<'m> {
             Err(e) => Err(e),
             Ok(()) => Ok(value),
         }
+    }
+
+    /// 以主 fiber 身份驱动一个零参测试闭包：建入口帧 → 事件循环 → 复位调度/资源状态。
+    fn invoke_zero_arg_as_main_fiber(&mut self, callee: Object) -> VmResult<Object> {
+        // 仅字节码闭包可作为 fiber 入口（内建无独立挂起点，走直接调用即可）。
+        // 先在不可变借用内取出建帧所需字段并结束借用，避免跨 &mut self 调用持有引用。
+        let (module_id, index, upvalues) = {
+            let Some(closure) = self.functions.borrow().lookup(&callee) else {
+                return self.invoke_zero_arg_direct(callee);
+            };
+            (
+                closure.module_id,
+                closure.function_index,
+                closure.upvalues.clone(),
+            )
+        };
+
+        let stack_base = self.stack.len();
+        let slot_base = self.slots.len();
+        self.enter_call_frame(module_id, index, upvalues, Vec::new())?;
+        self.scheduler.set_current(MAIN_FIBER_ID);
+
+        let outcome = self.run_fiber_event_loop();
+
+        // 先取出主 fiber 未恢复的崩溃值（复位会清空 pending_throw），再统一复位本次用例的
+        // 全部 fiber 私有态与调度/资源残留，保证逐用例隔离。事件循环把测试函数当主 fiber
+        // 入口，FIBER_DONE 路径保留入口帧不弹（为派生 fiber 收口设计），故这里统一截断
+        // 帧/槽/标记到调用前基址，避免下一用例帧链累积导致取指越界。
+        let result = match outcome {
+            // 主 fiber 未恢复的崩溃：run_fiber_event_loop 透出 THROW 哨兵，转规范错误。
+            Err(e) if e.message == THROW_SENTINEL => {
+                let thrown = self.pending_throw.clone().unwrap_or(Object::Nil);
+                Err(VmError::new(format!("未恢复的崩溃：{}", thrown.inspect())))
+            }
+            Err(e) => Err(e),
+            Ok(value) => Ok(value),
+        };
+
+        self.frames.clear();
+        self.marks.clear();
+        self.slots.truncate(slot_base);
+        self.stack.truncate(stack_base);
+        self.scheduler.reset_scheduling();
+        self.resources.clear();
+        self.main_finished = false;
+        self.fiber_result = None;
+        self.pending_resume = None;
+        self.pending_throw = None;
+        self.wait_all_state = None;
+        self.select_state = None;
+
+        result
     }
 
     fn push_call_result(&mut self, values: Vec<Object>) {

@@ -56,21 +56,40 @@ pub struct Failure {
     pub reason: String,
 }
 
-/// 单个测试文件的执行结果。
+/// 一次跳过：当前引擎不具备该用例所需能力（如协程并发仅 VM 支持），显式跳过而非记失败。
 #[derive(Debug, Clone)]
+pub struct Skip {
+    pub name: String,
+    pub line: usize,
+    pub column: usize,
+    pub reason: String,
+}
+
+/// 单个测试文件的执行结果。
+#[derive(Debug, Clone, Default)]
 pub struct FileResult {
     pub path: String,
     pub tests: Vec<TestCase>,
     pub failures: Vec<Failure>,
+    /// 因引擎能力缺失而跳过的用例（不计入失败，不影响退出码）。
+    pub skipped: Vec<Skip>,
     /// 文件级错误（解析失败、求值失败等），非空则整个文件无法继续。
     pub setup_error: String,
 }
 
 impl FileResult {
-    /// 该文件是否有失败。
+    /// 该文件是否有失败（跳过不算失败）。
     pub fn failed(&self) -> bool {
         !self.setup_error.is_empty() || !self.failures.is_empty()
     }
+}
+
+/// 判断一条错误是否属于「当前引擎不支持、应跳过」而非真实失败。
+///
+/// 协程并发（管道/启动/选择/任务组）仅在虚拟机引擎实现；tree/Go 宿主的并发模块
+/// 兜底函数体与 `启动` 语句统一报「仅支持虚拟机引擎」，测试运行器据此显式跳过。
+fn is_engine_unsupported(reason: &str) -> bool {
+    reason.contains("仅支持虚拟机引擎") || reason.contains("请使用 --engine=vm")
 }
 
 /// 一批结果中是否存在失败。
@@ -84,6 +103,8 @@ pub struct Summary {
     pub files: usize,
     pub passed: usize,
     pub failed: usize,
+    /// 因引擎能力缺失而跳过的用例数（不计失败）。
+    pub skipped: usize,
 }
 
 /// 测试运行器。
@@ -119,7 +140,12 @@ impl Runner {
         for r in results {
             let failed = r.failures.len() + if r.setup_error.is_empty() { 0 } else { 1 };
             summary.failed += failed;
-            summary.passed += r.tests.len().saturating_sub(r.failures.len());
+            summary.skipped += r.skipped.len();
+            summary.passed += r
+                .tests
+                .len()
+                .saturating_sub(r.failures.len())
+                .saturating_sub(r.skipped.len());
         }
         summary
     }
@@ -185,6 +211,7 @@ pub fn run_file_with_engine(path: &Path, engine: Engine) -> FileResult {
                 path: display,
                 tests: Vec::new(),
                 failures: Vec::new(),
+                skipped: Vec::new(),
                 setup_error: format!("无法读取：{}", e),
             }
         }
@@ -196,6 +223,7 @@ pub fn run_file_with_engine(path: &Path, engine: Engine) -> FileResult {
             path: display,
             tests: Vec::new(),
             failures: Vec::new(),
+            skipped: Vec::new(),
             setup_error: messages.join("\n"),
         };
     }
@@ -221,29 +249,61 @@ fn run_file_tree(path: &Path, program: &Program, tests: Vec<TestCase>) -> FileRe
     let mut interp = Interpreter::for_script(rt, default_modules_dirs(&dir), &dir, &display);
 
     if let Err(e) = interp.run(program) {
+        // 整文件级「引擎不支持」（如文件顶层直接 启动）：降级为整组用例跳过，不记失败。
+        if is_engine_unsupported(&e.display()) {
+            let skipped = tests
+                .iter()
+                .map(|case| Skip {
+                    name: case.name.clone(),
+                    line: case.line,
+                    column: case.column,
+                    reason: e.display(),
+                })
+                .collect();
+            return FileResult {
+                path: display,
+                tests,
+                failures: Vec::new(),
+                skipped,
+                setup_error: String::new(),
+            };
+        }
         return FileResult {
             path: display,
             tests: Vec::new(),
             failures: Vec::new(),
+            skipped: Vec::new(),
             setup_error: e.display(),
         };
     }
 
     let mut failures = Vec::new();
+    let mut skipped = Vec::new();
     for case in &tests {
         if let Err(e) = call_test(&mut interp, case) {
-            failures.push(Failure {
-                name: case.name.clone(),
-                line: case.line,
-                column: case.column,
-                reason: e.display(),
-            });
+            let reason = e.display();
+            if is_engine_unsupported(&reason) {
+                skipped.push(Skip {
+                    name: case.name.clone(),
+                    line: case.line,
+                    column: case.column,
+                    reason,
+                });
+            } else {
+                failures.push(Failure {
+                    name: case.name.clone(),
+                    line: case.line,
+                    column: case.column,
+                    reason,
+                });
+            }
         }
     }
     FileResult {
         path: display,
         tests,
         failures,
+        skipped,
         setup_error: String::new(),
     }
 }

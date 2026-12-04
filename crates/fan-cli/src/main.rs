@@ -223,6 +223,13 @@ fn run_tests(target: &str, engine: Engine) -> Result<(), String> {
             continue;
         }
         for case in &r.tests {
+            if let Some(skip) = r.skipped.iter().find(|s| s.name == case.name) {
+                println!(
+                    "  - {}（第{}行）：跳过（{}）",
+                    skip.name, skip.line, skip.reason
+                );
+                continue;
+            }
             let failed = r.failures.iter().find(|f| f.name == case.name);
             match failed {
                 Some(f) => println!("  ✗ {}（第{}行）：{}", f.name, f.line, f.reason),
@@ -231,10 +238,17 @@ fn run_tests(target: &str, engine: Engine) -> Result<(), String> {
         }
     }
     let summary = fan_testrun::Runner::summary(&results);
-    println!(
-        "\n文件 {} 个，通过 {} 项，失败 {} 项",
-        summary.files, summary.passed, summary.failed
-    );
+    if summary.skipped > 0 {
+        println!(
+            "\n文件 {} 个，通过 {} 项，失败 {} 项，跳过 {} 项",
+            summary.files, summary.passed, summary.failed, summary.skipped
+        );
+    } else {
+        println!(
+            "\n文件 {} 个，通过 {} 项，失败 {} 项",
+            summary.files, summary.passed, summary.failed
+        );
+    }
     if fan_testrun::has_failure(&results) {
         return Err("测试失败".to_string());
     }

@@ -237,6 +237,7 @@ pub fn run_file_vm(path: &Path, tests: Vec<TestCase>) -> FileResult {
                 path: display,
                 tests: Vec::new(),
                 failures: Vec::new(),
+                skipped: Vec::new(),
                 setup_error: format!("无法读取：{}", e),
             }
         }
@@ -248,6 +249,7 @@ pub fn run_file_vm(path: &Path, tests: Vec<TestCase>) -> FileResult {
             path: display,
             tests: Vec::new(),
             failures: Vec::new(),
+            skipped: Vec::new(),
             setup_error: messages.join("\n"),
         };
     }
@@ -268,6 +270,7 @@ pub fn run_file_vm(path: &Path, tests: Vec<TestCase>) -> FileResult {
                 path: display,
                 tests,
                 failures: Vec::new(),
+                skipped: Vec::new(),
                 setup_error: e,
             }
         }
@@ -303,6 +306,7 @@ pub fn run_file_vm(path: &Path, tests: Vec<TestCase>) -> FileResult {
             path: display,
             tests,
             failures: Vec::new(),
+            skipped: Vec::new(),
             setup_error: format!("{e}"),
         };
     }
@@ -335,6 +339,7 @@ pub fn run_file_vm(path: &Path, tests: Vec<TestCase>) -> FileResult {
         path: display,
         tests,
         failures,
+        skipped: Vec::new(),
         setup_error: String::new(),
     }
 }

@@ -487,6 +487,11 @@ impl ResourceTable {
     pub fn is_empty(&self) -> bool {
         self.resources.is_empty()
     }
+
+    /// 清空全部资源（测试运行器逐用例回收管道/派生 fiber 句柄，避免跨用例泄漏）。
+    pub fn clear(&mut self) {
+        self.resources.clear();
+    }
 }
 
 /// 单线程协作式调度器：管理就绪队列、等待集与当前 fiber，提供确定性 FIFO 调度。
@@ -531,6 +536,16 @@ impl Scheduler {
 
     /// 切回主模块执行（无当前 fiber）。
     pub fn clear_current(&mut self) {
+        self.current = None;
+    }
+
+    /// 清空就绪队列、等待集与当前 fiber（测试运行器逐用例隔离调度状态用）。
+    ///
+    /// 测试函数经 `invoke_zero_arg` 以主 fiber 身份跑事件循环，用例结束后派生 fiber
+    /// 与管道句柄仍可能残留在资源表；这里只复位调度次序，资源表由 VM 侧单独清空。
+    pub fn reset_scheduling(&mut self) {
+        self.ready.clear();
+        self.waiting.clear();
         self.current = None;
     }
 
