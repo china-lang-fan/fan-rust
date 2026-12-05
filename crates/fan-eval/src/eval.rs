@@ -1078,22 +1078,25 @@ impl Interpreter {
     }
 
     fn eval_binary(&mut self, n: &ast::BinaryExpr) -> EvalResult {
-        // 且/或 走短路求值
+        // 且/或 走短路求值：先求左值，左值已能定结果时不再求值右侧，
+        // 与 VM、Go 宿主语义对齐（失效分支不求值，连其中的错误也不触发）。
         if n.op == "且" || n.op == "&&" {
             let left = self.eval_expr(&n.left)?.into_value()?;
-            return value(operators::logical_and(
-                n.pos,
-                &left,
-                &self.eval_expr(&n.right)?.into_value()?,
-            )?);
+            let left_bool = as_bool_for_logic(n.pos, &left, "且")?;
+            if !left_bool {
+                return value(Object::Bool(false));
+            }
+            let right = self.eval_expr(&n.right)?.into_value()?;
+            return value(operators::logical_and(n.pos, &left, &right)?);
         }
         if n.op == "或" || n.op == "||" {
             let left = self.eval_expr(&n.left)?.into_value()?;
-            return value(operators::logical_or(
-                n.pos,
-                &left,
-                &self.eval_expr(&n.right)?.into_value()?,
-            )?);
+            let left_bool = as_bool_for_logic(n.pos, &left, "或")?;
+            if left_bool {
+                return value(Object::Bool(true));
+            }
+            let right = self.eval_expr(&n.right)?.into_value()?;
+            return value(operators::logical_or(n.pos, &left, &right)?);
         }
         let left = self.eval_expr(&n.left)?.into_value()?;
         let right = self.eval_expr(&n.right)?.into_value()?;
@@ -1813,6 +1816,18 @@ fn error_from_value(val: &Object) -> Option<Object> {
         Object::Error(_) => Some(val.clone()),
         Object::Tuple(t) => t.last().filter(|last| last.is_error()).cloned(),
         _ => None,
+    }
+}
+
+/// 取逻辑运算（且/或）左值的布尔值，处理命名类型解包与类型校验。
+/// 报错措辞与 `operators::logical_and/or` 保持一致。
+fn as_bool_for_logic(pos: Position, val: &Object, op: &str) -> Result<bool, FanError> {
+    match val.unwrap_named() {
+        Object::Bool(b) => Ok(b),
+        other => Err(FanError::at(
+            format!("{} 左侧必须是布尔，实际是 {}", op, other.kind()),
+            pos,
+        )),
     }
 }
 
@@ -2985,6 +3000,22 @@ mod tests {
     #[test]
     fn 嵌套块可读取外层变量() {
         check("变量 甲 = 5\n如果 真 那么\n    打印(甲)\n结束\n甲", "5");
+    }
+
+    #[test]
+    fn 且或短路不求值失效分支() {
+        // 触发() 被调用即除零报错；短路时该函数不应被调用（与 VM、Go 对齐）。
+        let prelude = "函数 触发() -> 整数\n  变量 甲 = 1\n  变量 乙 = 0\n  返回 甲 / 乙\n结束\n";
+        check(&format!("{prelude}假 且 触发()"), "假");
+        check(&format!("{prelude}真 或 触发()"), "真");
+        // 左值不能定结果时，右侧仍会被求值（除零报错）。
+        assert!(run(&format!("{prelude}真 且 触发()")).is_err());
+        assert!(run(&format!("{prelude}假 或 触发()")).is_err());
+        // 下标越界位于失效分支时不应触发。
+        check(
+            "变量 表 = [1, 2, 3]\n变量 序号 = 3\n如果 序号 < 3 且 表[序号] == 9 那么\n  真\n否则\n  假\n结束",
+            "假",
+        );
     }
 
     #[test]
