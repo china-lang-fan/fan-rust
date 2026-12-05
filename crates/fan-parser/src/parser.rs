@@ -3122,7 +3122,7 @@ fn parse_decl_type(t: TokenType) -> DeclType {
         TokenType::TypeError => "错误",
         TokenType::TypeByte => "字节",
         TokenType::TypeChar => "字符",
-        TokenType::TypeHandle => "句柄",
+        TokenType::TypeHandle => "指针",
         _ => return DeclType::any(),
     };
     DeclType::named(name)

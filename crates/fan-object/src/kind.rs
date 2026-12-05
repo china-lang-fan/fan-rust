@@ -66,7 +66,7 @@ impl fmt::Display for Kind {
             Kind::Instance => "实例",
             Kind::Builtin => "内建",
             Kind::TagContext => "标签上下文",
-            Kind::Handle => "句柄",
+            Kind::Handle => "指针",
         };
         f.write_str(s)
     }
@@ -103,7 +103,9 @@ pub fn primitive_kind_from_name(name: &str) -> Option<&'static str> {
         "字符" => "char",
         "数组" => "array",
         "字典" => "dict",
-        "句柄" => "handle",
+        // `指针` 是内建类型关键字；`句柄` 作为 FFI 表层命名类型（定义 类型 句柄 为 指针）
+        // 保留同义映射，使 `值 是 句柄` 仍能识别到底层 handle 种类。
+        "指针" | "句柄" => "handle",
         _ => return None,
     })
 }
@@ -145,7 +147,7 @@ pub fn kind_display_name(kind: &str) -> &'static str {
         "char" => "字符",
         "array" => "数组",
         "dict" => "字典",
-        "handle" => "句柄",
+        "handle" => "指针",
         _ => "未知",
     }
 }

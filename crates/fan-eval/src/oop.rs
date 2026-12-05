@@ -772,7 +772,13 @@ pub fn value_is_type(value: &Object, type_name: &str, env: &Environment) -> bool
                     .unwrap_or_else(|| value_is_type(&inner, m, env))
             });
         }
-        return false;
+        // 非联合命名类型：Go 式可赋值性。底层为基本类型时，裸底层值（非异名命名类型）
+        // 判定为真；异名命名类型之间保持名义区分。
+        let inner = value.unwrap_named();
+        let is_foreign_named = value.type_name().map(|n| n != type_name).unwrap_or(false);
+        return primitive_kind_from_name(nt.base_type.0.as_str())
+            .map(|k| !is_foreign_named && runtime_type_name(&inner) == k)
+            .unwrap_or(false);
     }
     if let Object::Instance(inst) = value {
         if inst.class.name == type_name || inst.class.has_embed(type_name) {
@@ -1307,12 +1313,23 @@ mod tests {
         env.runtime()
             .borrow_mut()
             .register_named_type(NamedType::new("状态", DeclType::named("整数")));
+        // 同身份命名值判真
         assert!(value_is_type(
             &Object::named("状态", Object::int(1)),
             "状态",
             &env
         ));
-        assert!(!value_is_type(&Object::int(1), "状态", &env));
+        // Go 式可赋值性：裸底层整数也判真
+        assert!(value_is_type(&Object::int(1), "状态", &env));
+        // 异名命名类型不因其底层为整数而判真
+        env.runtime()
+            .borrow_mut()
+            .register_named_type(NamedType::new("编号", DeclType::named("整数")));
+        assert!(!value_is_type(
+            &Object::named("编号", Object::int(2)),
+            "状态",
+            &env
+        ));
     }
 
     #[test]

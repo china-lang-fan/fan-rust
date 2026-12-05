@@ -89,7 +89,7 @@ pub enum TokenType {
     TypeError,
     TypeByte,
     TypeChar,
-    /// 不透明句柄类型 `句柄`，用于 FFI 与底层动态库沟通。
+    /// 不透明指针类型 `指针`，用于 FFI 与底层动态库沟通。
     TypeHandle,
 
     True,
@@ -308,7 +308,7 @@ pub fn lookup_keyword(ident: &str) -> Option<TokenType> {
         "错误" => TokenType::TypeError,
         "字节" => TokenType::TypeByte,
         "字符" => TokenType::TypeChar,
-        "句柄" => TokenType::TypeHandle,
+        "指针" => TokenType::TypeHandle,
         "真" => TokenType::True,
         "假" => TokenType::False,
         "空" => TokenType::Nil,
@@ -402,7 +402,7 @@ pub fn all_keywords() -> Vec<&'static str> {
         "错误",
         "字节",
         "字符",
-        "句柄",
+        "指针",
         "真",
         "假",
         "空",

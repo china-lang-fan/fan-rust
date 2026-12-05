@@ -95,7 +95,7 @@ impl HandleValue {
 impl std::fmt::Display for HandleValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // 不暴露可参与运算的地址，只给种类与 id，便于排查又无法被误用为指针。
-        write!(f, "句柄({}#{})", self.kind.label(), self.id)
+        write!(f, "指针({}#{})", self.kind.label(), self.id)
     }
 }
 
@@ -136,15 +136,15 @@ mod tests {
         assert_eq!(task.kind(), HandleKind::Task);
         assert_ne!(ch, task);
         assert_eq!(ch.clone(), ch);
-        assert!(ch.to_string().starts_with("句柄(管道#"));
-        assert!(task.to_string().starts_with("句柄(任务#"));
+        assert!(ch.to_string().starts_with("指针(管道#"));
+        assert!(task.to_string().starts_with("指针(任务#"));
     }
 
     #[test]
     fn 展示文本含种类与编号且不暴露地址() {
         let h = HandleValue::new(HandleKind::Memory);
         let text = h.to_string();
-        assert!(text.starts_with("句柄(内存#"), "实际：{text}");
+        assert!(text.starts_with("指针(内存#"), "实际：{text}");
         assert!(text.ends_with(')'));
     }
 }

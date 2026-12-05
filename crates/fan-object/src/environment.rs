@@ -4,6 +4,7 @@
 //! 与 Go 版 `evaluator.Environment` 一一对应，包含常量保护、可见性与声明类型检查。
 
 use crate::kind::Kind;
+use crate::kind::{primitive_kind_from_name, runtime_type_name};
 use crate::{Class, Object, Runtime};
 use fan_ast::{DeclType, Visibility};
 use std::cell::RefCell;
@@ -370,7 +371,7 @@ pub fn check_single_decl_type(
         "布尔" => Some(Kind::Bool),
         "数组" => Some(Kind::Array),
         "字典" => Some(Kind::Dict),
-        "句柄" => Some(Kind::Handle),
+        "指针" => Some(Kind::Handle),
         _ => None,
     };
     if let Some(want_kind) = want {
@@ -451,6 +452,16 @@ fn check_named_or_interface_type(
                 format_decl_type(&nt.base_type),
                 value.kind()
             ));
+        }
+        // 非联合命名类型。
+        // Go 式可赋值性：若唯一底层是基本类型，则裸底层值（且不是另一个异名命名类型）
+        // 可直接用于此命名类型位置，无需显式 转为；异名命名类型之间仍保持严格名义区分。
+        let inner = value.unwrap_named();
+        if let Some(base_kind) = primitive_kind_from_name(nt.base_type.0.as_str()) {
+            let is_foreign_named = matches!(value, Object::Named(n) if n.type_name != name);
+            if !is_foreign_named && runtime_type_name(&inner) == base_kind {
+                return Ok(());
+            }
         }
         return Err(format!(
             "类型不匹配：声明为 {}，实际为 {}（需显式转换）",
@@ -806,10 +817,17 @@ mod tests {
     }
 
     #[test]
-    fn 命名类型身份必须一致() {
+    fn 命名类型对裸基本值透明且异名不互赋() {
         let mut e = env();
-        let nt = crate::NamedType::new("状态", DeclType::named("整数"));
-        e.runtime().borrow_mut().register_named_type(nt);
+        // 两个底层都是整数的异名命名类型
+        e.runtime()
+            .borrow_mut()
+            .register_named_type(crate::NamedType::new("状态", DeclType::named("整数")));
+        e.runtime()
+            .borrow_mut()
+            .register_named_type(crate::NamedType::new("编号", DeclType::named("整数")));
+
+        // 已包装的同身份值通过
         assert!(e
             .declare(
                 "甲",
@@ -819,15 +837,28 @@ mod tests {
                 Visibility::File
             )
             .is_ok());
-        // 底层整数不能隐式当作命名类型
-        let err = e.declare(
-            "乙",
-            Object::int(1),
-            false,
-            DeclType::named("状态"),
-            Visibility::File,
-        );
+        // Go 式可赋值性：裸整数可直接用于底层为整数的命名类型，无需显式转换
+        assert!(check_decl_type(&DeclType::named("状态"), &Object::int(2), &e).is_ok());
+        // 异名命名类型即便底层相同也不隐式互赋，仍要求显式转换
+        let foreign = Object::named("编号", Object::int(3));
+        let err = check_decl_type(&DeclType::named("状态"), &foreign, &e);
         assert!(err.unwrap_err().contains("需显式转换"));
+    }
+
+    #[test]
+    fn 指针命名类型句柄透明接收裸指针() {
+        let e = env();
+        e.runtime()
+            .borrow_mut()
+            .register_named_type(crate::NamedType::new("句柄", DeclType::named("指针")));
+        let raw = Object::Handle(Rc::new(crate::HandleValue::new(crate::HandleKind::Memory)));
+        // 裸指针值透明满足 FFI 表层命名类型 句柄
+        assert!(check_decl_type(&DeclType::named("句柄"), &raw, &e).is_ok());
+        // 内建关键字 指针 同样识别
+        assert!(check_decl_type(&DeclType::named("指针"), &raw, &e).is_ok());
+        // 是 判断对两个名字都判真
+        assert_eq!(primitive_kind_from_name("指针"), Some("handle"));
+        assert_eq!(primitive_kind_from_name("句柄"), Some("handle"));
     }
 
     #[test]

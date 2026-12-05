@@ -25,7 +25,7 @@ pub mod builtin {
     pub const ERROR: &str = "错误";
     pub const BYTE: &str = "字节";
     pub const CHAR: &str = "字符";
-    pub const HANDLE: &str = "句柄";
+    pub const HANDLE: &str = "指针";
 }
 
 impl DeclType {
@@ -142,7 +142,7 @@ mod tests {
             "错误",
             "字节",
             "字符",
-            "句柄",
+            "指针",
         ] {
             assert!(DeclType::named(name).is_builtin(), "{name} 应为内置类型");
         }
