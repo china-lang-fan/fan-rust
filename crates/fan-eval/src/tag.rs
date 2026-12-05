@@ -14,11 +14,12 @@
 //! `定义 原生("模块.函数") 函数 ...` 声明绑定（见 `eval::Interpreter::bind_native`）。
 //! 遇到未注册标签时静默忽略，由 LSP 静态分析负责告警。
 
-use crate::error::FanError;
+use crate::error::{FanError, Flow};
 use crate::eval::Interpreter;
 use crate::oop::new_zero_instance;
 use fan_ast::TagExpr;
 use fan_object::{Class, Function, Instance, Object, TagContextValue};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -206,7 +207,22 @@ impl Interpreter {
             let mut rt_mut = rt.borrow_mut();
             (builtin.func)(&mut rt_mut, call_args)
         };
-        let out = out.map_err(|e| FanError::at(e, pos))?;
+        let out = match out {
+            Ok(values) => values,
+            // 可恢复原生错误：转带码规范错误对象送入崩溃轨（Flow::Throw），可被 稍后/恢复 接管。
+            // 普通原生 Err(String) 经 FanError::at 构造时不带可恢复标记，仍走下面的致命路径，行为同现状。
+            Err(e) => {
+                let fan_err = FanError::at(e, pos);
+                if fan_err.recoverable {
+                    let mut value = fan_object::ErrorValue::new(fan_err.message);
+                    if let Some(code) = fan_err.code {
+                        value = value.with_code(code);
+                    }
+                    return Ok(Flow::Throw(Object::Error(Rc::new(RefCell::new(value)))));
+                }
+                return Err(fan_err);
+            }
+        };
         value(crate::eval::single_or_tuple(out))
     }
 }

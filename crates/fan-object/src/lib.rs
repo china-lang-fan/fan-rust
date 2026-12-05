@@ -26,6 +26,7 @@ extern crate self as fan_object;
 pub mod codec;
 pub mod collection;
 pub mod environment;
+pub mod error_code;
 pub mod handle;
 pub mod interface;
 pub mod kind;
@@ -41,6 +42,10 @@ pub use collection::{
 pub use environment::{
     check_decl_type, check_single_decl_type, coerce_decl_type, format_decl_type, Binding,
     Environment,
+};
+pub use error_code::{
+    CHANNEL_CLOSED, CHANNEL_DOUBLE_CLOSE, DEADLOCK, ENGINE_UNSUPPORTED, INVALID_ARGUMENT,
+    TYPE_MISMATCH,
 };
 pub use handle::{HandleKind, HandleValue};
 pub use interface::{interface_missing_method, interface_sig_conflict};

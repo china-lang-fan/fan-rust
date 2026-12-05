@@ -87,9 +87,17 @@ impl FileResult {
 /// 判断一条错误是否属于「当前引擎不支持、应跳过」而非真实失败。
 ///
 /// 协程并发（管道/启动/选择/任务组）仅在虚拟机引擎实现；tree/Go 宿主的并发模块
-/// 兜底函数体与 `启动` 语句统一报「仅支持虚拟机引擎」，测试运行器据此显式跳过。
+/// 兜底函数体与 `启动` 语句统一报带 `ENGINE_UNSUPPORTED` 码的可恢复错误。优先按稳定
+/// 错误码判定；消息子串匹配仅作旧产物/未带码路径的兼容兜底。
 fn is_engine_unsupported(reason: &str) -> bool {
     reason.contains("仅支持虚拟机引擎") || reason.contains("请使用 --engine=vm")
+}
+
+/// 按稳定错误码判定引擎能力缺失。错误对象的 `inspect` 会把码渲染进消息
+/// （形如 `错误：...（ENGINE_UNSUPPORTED）`），故同时提供按 `FanError.code` 与按
+/// 渲染文本两条判定，优先码、文本兜底。
+fn is_engine_unsupported_code(code: Option<&str>) -> bool {
+    matches!(code, Some(c) if c == fan_object::ENGINE_UNSUPPORTED)
 }
 
 /// 一批结果中是否存在失败。
@@ -250,7 +258,8 @@ fn run_file_tree(path: &Path, program: &Program, tests: Vec<TestCase>) -> FileRe
 
     if let Err(e) = interp.run(program) {
         // 整文件级「引擎不支持」（如文件顶层直接 启动）：降级为整组用例跳过，不记失败。
-        if is_engine_unsupported(&e.display()) {
+        // 优先按稳定错误码 ENGINE_UNSUPPORTED 判定，消息匹配仅作兼容兜底。
+        if is_engine_unsupported_code(e.code.as_deref()) || is_engine_unsupported(&e.display()) {
             let skipped = tests
                 .iter()
                 .map(|case| Skip {
@@ -282,7 +291,8 @@ fn run_file_tree(path: &Path, program: &Program, tests: Vec<TestCase>) -> FileRe
     for case in &tests {
         if let Err(e) = call_test(&mut interp, case) {
             let reason = e.display();
-            if is_engine_unsupported(&reason) {
+            // 优先按错误码 ENGINE_UNSUPPORTED 判定，消息匹配仅作兼容兜底。
+            if is_engine_unsupported_code(e.code.as_deref()) || is_engine_unsupported(&reason) {
                 skipped.push(Skip {
                     name: case.name.clone(),
                     line: case.line,
@@ -401,6 +411,20 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn 按错误码识别引擎不支持且改文案不影响() {
+        // 新路径：仅凭稳定码判定，不含任何中文提示子串也能命中。
+        assert!(is_engine_unsupported_code(Some(
+            fan_object::ENGINE_UNSUPPORTED
+        )));
+        assert!(!is_engine_unsupported_code(Some("CHANNEL_CLOSED")));
+        assert!(!is_engine_unsupported_code(None));
+        // 兼容兜底：未带码的旧产物仍可按消息识别。
+        assert!(is_engine_unsupported("第1行：启动（协程）仅支持虚拟机引擎"));
+        assert!(is_engine_unsupported("请使用 --engine=vm 运行"));
+        assert!(!is_engine_unsupported("普通运行时错误"));
     }
 
     #[test]

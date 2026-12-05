@@ -225,7 +225,16 @@ impl Interpreter {
                 Flow::Break => return Err(FanError::new("跳出 不能出现在循环外")),
                 Flow::Continue => return Err(FanError::new("继续 不能出现在循环外")),
                 Flow::Throw(v) => {
-                    return Err(FanError::new(format!("未恢复的崩溃：{}", v.inspect())))
+                    // 保留带码错误对象的错误码（如 ENGINE_UNSUPPORTED），便于测试运行器
+                    // 按码判别；消息仍保持「未恢复的崩溃：...」的既有口径。
+                    let mut err = FanError::new(format!("未恢复的崩溃：{}", v.inspect()));
+                    if let Object::Error(cell) = &v {
+                        let code = cell.borrow().code.clone();
+                        if !code.is_empty() {
+                            err = err.with_code(code);
+                        }
+                    }
+                    return Err(err);
                 }
                 Flow::Check(v, p) => {
                     return Err(FanError::at(
@@ -305,12 +314,21 @@ impl Interpreter {
                 }
                 value(Object::Nil)
             }
-            // 协程仅在虚拟机引擎（fan-vm）实现：tree 求值器不做静默分歧，显式报错引导切换引擎。
-            Stmt::Spawn(n) => Err(FanError::at(
-                "启动（协程）仅支持虚拟机引擎，请使用 --engine=vm 运行",
-                n.pos,
-            )),
+            // 协程仅在虚拟机引擎（fan-vm）实现：tree 求值器不做静默分歧，显式报带码
+            // 可恢复错误（ENGINE_UNSUPPORTED），经崩溃轨使外层 稍后/恢复 能接管。
+            Stmt::Spawn(_n) => Self::engine_unsupported_throw(),
         }
+    }
+
+    /// 构造引擎能力缺失的带码可恢复错误并送入崩溃轨（`Flow::Throw`）。
+    ///
+    /// tree 引擎遇到仅虚拟机支持的特性（如 `启动`）时调用：错误携带稳定码
+    /// `ENGINE_UNSUPPORTED`，可被 `稍后/恢复` 接管，测试运行器据此按码跳过。
+    fn engine_unsupported_throw() -> EvalResult {
+        let err =
+            fan_object::ErrorValue::new("启动（协程）仅支持虚拟机引擎，请使用 --engine=vm 运行")
+                .with_code(fan_object::ENGINE_UNSUPPORTED);
+        Ok(Flow::Throw(Object::Error(Rc::new(RefCell::new(err)))))
     }
 
     fn eval_block(&mut self, block: &BlockStmt) -> EvalResult {
@@ -1011,10 +1029,7 @@ impl Interpreter {
             Expr::Through(t) => self.eval_through(t),
             Expr::Check(n) => self.eval_check(n),
             Expr::ImplicitReceiverCall(n) => self.eval_implicit_receiver_call(n),
-            Expr::Spawn(n) => Err(FanError::at(
-                "启动（协程）仅支持虚拟机引擎，请使用 --engine=vm 运行",
-                n.pos(),
-            )),
+            Expr::Spawn(_n) => Self::engine_unsupported_throw(),
             _ => Err(FanError::new(format!("暂未支持的表达式：{}", expr))),
         }
     }
@@ -1397,7 +1412,8 @@ impl Interpreter {
     /// `崩溃了(错误描述)`：构造一个携带当前调用栈的规范错误对象，并以 panic 轨
     /// 抛出（`Flow::Throw`），可被上层 `稍后` 中的 `恢复()` 接管。
     ///
-    /// 仅接受单个字符串描述；非字符串先按 `inspect` 文本化，参数个数不符则报错。
+    /// 实参若已是一等错误值则原样透传（保留错误码/详情/原因链，仅在缺调用栈时补栈），
+    /// 避免把带码错误重新文本化而丢码；字符串及其它类型按 `inspect` 文本新建错误值。
     fn eval_crash_call(&mut self, arg_exprs: &[ast::Expr], pos: fan_ast::Position) -> EvalResult {
         if arg_exprs.len() != 1 {
             return Err(FanError::at(
@@ -1409,20 +1425,28 @@ impl Interpreter {
             ));
         }
         let raw = self.eval_expr(&arg_exprs[0])?.into_value()?;
-        let message = match &raw {
-            Object::Str(s) => s.to_string(),
-            other => other.inspect(),
-        };
         let stack = self.env.borrow().runtime().borrow().stack();
-        let err = fan_object::ErrorValue::new(message);
-        let err = if stack.is_empty() {
-            err
-        } else {
-            let mut e = err;
-            e.stack = stack;
-            e
+        let error_obj = match &raw {
+            // 透传既有错误对象：保留 code/details/cause，仅在缺栈时补当前调用栈。
+            Object::Error(cell) => {
+                if cell.borrow().stack.is_empty() && !stack.is_empty() {
+                    cell.borrow_mut().stack = stack;
+                }
+                raw
+            }
+            _ => {
+                let message = match &raw {
+                    Object::Str(s) => s.to_string(),
+                    other => other.inspect(),
+                };
+                let mut err = fan_object::ErrorValue::new(message);
+                if !stack.is_empty() {
+                    err.stack = stack;
+                }
+                Object::Error(Rc::new(RefCell::new(err)))
+            }
         };
-        Ok(Flow::Throw(Object::Error(Rc::new(RefCell::new(err)))))
+        Ok(Flow::Throw(error_obj))
     }
 
     /// `检查 调用`：调用结果末尾携带错误时，立即向当前函数边界冒泡。
@@ -1916,10 +1940,25 @@ mod tests {
     }
 
     #[test]
-    fn tree引擎遇到启动显式报错引导虚拟机() {
+    fn tree引擎遇到启动报带码可恢复的引擎不支持错误() {
+        // 顶层未恢复：按未恢复崩溃中止，消息仍引导切换虚拟机引擎。
         let err = run("启动 打印(\"hi\")").expect_err("tree 引擎应拒绝协程");
         assert!(err.contains("虚拟机引擎"), "实际报错：{err}");
         assert!(err.contains("--engine=vm"), "实际报错：{err}");
+    }
+
+    #[test]
+    fn tree引擎启动错误可被恢复且带引擎不支持码() {
+        // 经 稍后/恢复 接管：取回带 ENGINE_UNSUPPORTED 码的规范错误对象。
+        check(
+            "变量 拿到 = 空\n\
+             函数 试启动()\n\
+                 稍后 函数()\n 拿到 = 恢复()\n 结束\n\
+                 启动 打印(\"hi\")\n\
+             结束\n\
+             试启动()\n拿到.错误码",
+            "ENGINE_UNSUPPORTED",
+        );
     }
 
     #[test]
@@ -2492,6 +2531,35 @@ mod tests {
         assert!(run("函数 执行()\n崩溃了(\"失败\")\n结束\n执行()")
             .unwrap_err()
             .contains("未恢复的崩溃"));
+    }
+
+    #[test]
+    fn 崩溃了透传错误对象并保留错误码() {
+        // 实参已是错误值时原样透传：错误码不被重新文本化丢失。
+        check(
+            "变量 拿到 = 空\n\
+             函数 执行()\n\
+                 稍后 函数()\n\
+                     拿到 = 恢复()\n\
+                 结束\n\
+                 崩溃了(错误(\"磁盘满\", \"IO_FULL\"))\n\
+             结束\n\
+             执行()\n\
+             拿到.错误码",
+            "IO_FULL",
+        );
+        check(
+            "变量 拿到 = 空\n\
+             函数 执行()\n\
+                 稍后 函数()\n\
+                     拿到 = 恢复()\n\
+                 结束\n\
+                 崩溃了(错误(\"磁盘满\", \"IO_FULL\"))\n\
+             结束\n\
+             执行()\n\
+             拿到.消息",
+            "磁盘满",
+        );
     }
 
     #[test]

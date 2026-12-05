@@ -747,6 +747,23 @@ mod tests {
     }
 
     #[test]
+    fn 崩溃了透传错误对象并保留错误码() {
+        // run_with_natives 仅注册英文原生名，故这里用 error 而非中文别名 错误。
+        let src = "变量 拿到 = 空\n\
+                    函数 执行()\n\
+                    稍后 函数()\n 拿到 = 恢复()\n 结束\n\
+                    崩溃了(error(\"磁盘满\", \"IO_FULL\"))\n结束\n\
+                    执行()\n 拿到.错误码\n";
+        assert_eq!(run_with_natives(src).unwrap(), Object::string("IO_FULL"));
+        let src_msg = "变量 拿到 = 空\n\
+                    函数 执行()\n\
+                    稍后 函数()\n 拿到 = 恢复()\n 结束\n\
+                    崩溃了(error(\"磁盘满\", \"IO_FULL\"))\n结束\n\
+                    执行()\n 拿到.消息\n";
+        assert_eq!(run_with_natives(src_msg).unwrap(), Object::string("磁盘满"));
+    }
+
+    #[test]
     fn 错误对象成员访问() {
         let src = "定义 原生(\"error\") 函数 错误(任意 消息)\n 返回 空\n结束\n\
                     变量 e = 错误(\"磁盘满\")\ne.消息\n";
@@ -1492,6 +1509,67 @@ mod tests {
             "实际：{}",
             err.message
         );
+    }
+
+    #[test]
+    fn 向已关闭管道发送可恢复且带错误码() {
+        let src = format!(
+            "{并发原语前缀}\n\
+             变量 拿到 = 空\n\
+             函数 试发送(任意 管)\n\
+               稍后 函数()\n 拿到 = 恢复()\n 结束\n\
+               发送(管, 1)\n\
+             结束\n\
+             变量 管 = 创建管道(1)\n关闭(管)\n试发送(管)\n拿到.错误码"
+        );
+        assert_eq!(run_source(&src).unwrap(), Object::string("CHANNEL_CLOSED"));
+    }
+
+    #[test]
+    fn 重复关闭可恢复且带错误码() {
+        let src = format!(
+            "{并发原语前缀}\n\
+             变量 拿到 = 空\n\
+             函数 试关闭(任意 管)\n\
+               稍后 函数()\n 拿到 = 恢复()\n 结束\n\
+               关闭(管)\n\
+             结束\n\
+             变量 管 = 创建管道(1)\n关闭(管)\n试关闭(管)\n拿到.错误码"
+        );
+        assert_eq!(
+            run_source(&src).unwrap(),
+            Object::string("CHANNEL_DOUBLE_CLOSE")
+        );
+    }
+
+    #[test]
+    fn 死锁可恢复且带错误码() {
+        let src = format!(
+            "{并发原语前缀}\n\
+             变量 拿到 = 空\n\
+             函数 试发送(任意 管)\n\
+               稍后 函数()\n 拿到 = 恢复()\n 结束\n\
+               发送(管, 1)\n\
+             结束\n\
+             变量 管 = 创建管道(0)\n试发送(管)\n拿到.错误码"
+        );
+        assert_eq!(run_source(&src).unwrap(), Object::string("DEADLOCK"));
+    }
+
+    #[test]
+    fn 可恢复原生错误未被恢复时仍中止到顶层() {
+        // 无 稍后/恢复 接管：可恢复错误按未恢复崩溃上抛，而非被静默吞掉。
+        let src = format!(
+            "{并发原语前缀}\n\
+             变量 管 = 创建管道(1)\n关闭(管)\n发送(管, 1)"
+        );
+        let err = run_source(&src).expect_err("未恢复的可恢复错误应中止");
+        assert!(
+            err.message.contains("未恢复的崩溃"),
+            "实际：{}",
+            err.message
+        );
+        assert_eq!(err.code.as_deref(), Some("CHANNEL_CLOSED"));
     }
 
     #[test]

@@ -17,6 +17,10 @@ pub struct FanError {
     pub pos: Option<Position>,
     /// 出错时的调用栈。
     pub stack: Vec<StackFrame>,
+    /// 稳定英文错误码（无码为 `None`）。与 `fan_object::error_code` 常量对齐。
+    pub code: Option<String>,
+    /// 是否可被凡语 `稍后/恢复` 接管。默认 false（致命），仅显式标记的可恢复原生错误为 true。
+    pub recoverable: bool,
 }
 
 impl FanError {
@@ -25,6 +29,8 @@ impl FanError {
             message: message.into(),
             pos: None,
             stack: Vec::new(),
+            code: None,
+            recoverable: false,
         }
     }
 
@@ -33,6 +39,8 @@ impl FanError {
             message: message.into(),
             pos: Some(pos),
             stack: Vec::new(),
+            code: None,
+            recoverable: false,
         }
     }
 
@@ -40,6 +48,18 @@ impl FanError {
         if self.stack.is_empty() {
             self.stack = stack;
         }
+        self
+    }
+
+    /// 挂稳定英文错误码。
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    /// 标记为可被 `稍后/恢复` 接管的可恢复错误。
+    pub fn recoverable(mut self) -> Self {
+        self.recoverable = true;
         self
     }
 

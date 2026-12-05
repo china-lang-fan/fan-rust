@@ -516,10 +516,10 @@ impl<'m> Vm<'m> {
         self.frames.pop();
         match result {
             Err(e) if e.message == THROW_SENTINEL => {
-                // 一路无人 恢复：把哨兵转成对外的「未恢复的崩溃」错误。
+                // 一路无人 恢复：把哨兵转成对外的「未恢复的崩溃」错误（保留错误码）。
                 let thrown = self.pending_throw.clone().unwrap_or(Object::Nil);
                 self.pending_throw = None;
-                Err(VmError::new(format!("未恢复的崩溃：{}", thrown.inspect())))
+                Err(Self::uncaught_throw_error(&thrown))
             }
             other => other,
         }
@@ -1216,16 +1216,30 @@ impl<'m> Vm<'m> {
                     .stack
                     .pop()
                     .ok_or_else(|| VmError::new("崩溃了 缺少错误描述"))?;
-                let message = match &raw {
-                    Object::Str(s) => s.to_string(),
-                    other => other.inspect(),
+                // 实参已是错误值则原样透传（保留错误码/详情/原因链，仅缺栈时补栈），
+                // 避免把带码错误重新文本化而丢码；其它类型按文本新建错误值。
+                let throw_value = match &raw {
+                    Object::Error(cell) => {
+                        let stack = self.runtime.borrow().stack();
+                        if cell.borrow().stack.is_empty() && !stack.is_empty() {
+                            cell.borrow_mut().stack = stack;
+                        }
+                        raw
+                    }
+                    _ => {
+                        let message = match &raw {
+                            Object::Str(s) => s.to_string(),
+                            other => other.inspect(),
+                        };
+                        let mut value = fan_object::ErrorValue::new(message);
+                        let stack = self.runtime.borrow().stack();
+                        if !stack.is_empty() {
+                            value.stack = stack;
+                        }
+                        Object::Error(Rc::new(RefCell::new(value)))
+                    }
                 };
-                let mut value = fan_object::ErrorValue::new(message);
-                let stack = self.runtime.borrow().stack();
-                if !stack.is_empty() {
-                    value.stack = stack;
-                }
-                self.pending_throw = Some(Object::Error(Rc::new(RefCell::new(value))));
+                self.pending_throw = Some(throw_value);
                 // 帧循环化后不靠 Rust 栈展开：显式逐帧退出，给每帧 稍后/恢复 接管机会。
                 self.unwind_throw()?;
             }
@@ -1537,8 +1551,113 @@ impl<'m> Vm<'m> {
                 }
                 Err(e)
             }
+            // 可恢复原生错误：转成带码规范错误对象送入崩溃轨，可被 稍后/恢复 接管。
+            Err(e) if e.recoverable => {
+                self.raise_recoverable_native(e)?;
+                Ok(())
+            }
             other => other,
         }
+    }
+
+    /// 把标记为可恢复的原生 `VmError` 转成一等错误值并送入崩溃轨：
+    /// 构造带错误码与当前调用栈的 `Object::Error` 写入 `pending_throw`，再走与
+    /// `崩溃了` 完全相同的逐帧展开，使外层 `稍后/恢复` 能接管；无 `恢复` 时由
+    /// THROW 哨兵路径按未恢复崩溃终止。不可恢复错误不经过这里，仍直接冒泡。
+    ///
+    /// 返回 `VmResult<Object>` 以同时适配 `VmResult<()>`（调用处 `?` 丢弃）与
+    /// 事件循环的 `VmResult<Object>` 两类上下文；成功路径实际借哨兵提前返回，不会产出正常值。
+    fn raise_recoverable_native(&mut self, err: VmError) -> VmResult<Object> {
+        let mut value = fan_object::ErrorValue::new(err.message);
+        if let Some(code) = err.code {
+            value = value.with_code(code);
+        }
+        let stack = self.runtime.borrow().stack();
+        if !stack.is_empty() {
+            value.stack = stack;
+        }
+        self.pending_throw = Some(Object::Error(Rc::new(RefCell::new(value))));
+        self.unwind_throw()?;
+        // 正常情况下 unwind_throw 要么被某帧 恢复 接管（返回 Ok），要么透传 THROW 哨兵。
+        // 被接管时返回 Nil 占位，调用方所在语句位会照常消费/忽略。
+        Ok(Object::Nil)
+    }
+
+    /// 死锁检测点专用：`context_switch(false)` 已把当前 fiber 态换出到资源表、清空 VM
+    /// 工作副本（frames 为空），直接 `unwind_throw` 无帧可展。这里先把当前 fiber 载回 VM，
+    /// 再按可恢复错误送入崩溃轨，使其帧上登记的 `稍后/恢复` 能正常接管。
+    ///
+    /// 返回 `Ok(true)` 表示错误已被某帧 `恢复()` 接管——调用方（事件循环）应 `continue`
+    /// 重新驱动当前 fiber 续跑；`Ok(false)` 表示无人恢复，已透传 THROW 哨兵，由既有收口处理。
+    fn reload_current_and_raise(&mut self, err: VmError) -> VmResult<bool> {
+        let current_id = self.scheduler.current();
+        if let Some(current_id) = current_id {
+            if let Ok(resource) = self.resources.get_mut(current_id) {
+                if let Ok(fiber_ref) = resource.as_fiber_mut() {
+                    // 取走真实执行态，原位留空占位（其 id 已在等待集，不会被调度）。
+                    let fiber = std::mem::replace(
+                        fiber_ref,
+                        crate::scheduler::Fiber::new(
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                        ),
+                    );
+                    self.load_fiber(fiber);
+                }
+            }
+        }
+        let mut value = fan_object::ErrorValue::new(err.message);
+        if let Some(code) = err.code {
+            value = value.with_code(code);
+        }
+        let stack = self.runtime.borrow().stack();
+        if !stack.is_empty() {
+            value.stack = stack;
+        }
+        self.pending_throw = Some(Object::Error(Rc::new(RefCell::new(value))));
+        let caught = self.unwind_throw_caught()?;
+        if caught {
+            // 被 恢复() 接管：当前 fiber 将在事件循环下一轮续跑，须把它从死锁等待集
+            // 移除并恢复 Running，否则主流程收尾的 waiting_count 检查会再次误判死锁。
+            if let Some(id) = current_id {
+                self.scheduler.remove_waiting(id);
+            }
+        }
+        Ok(caught)
+    }
+
+    /// 与 `unwind_throw` 相同的逐帧展开，但返回本 fiber 是否有某帧 `恢复()` 接管了抛出，
+    /// 供事件循环在「栈外触发」的可恢复错误（如死锁）后决定续跑还是收口。
+    fn unwind_throw_caught(&mut self) -> VmResult<bool> {
+        let floor = if self.in_fiber_event_loop && self.drive_floor == 0 {
+            1
+        } else {
+            self.drive_floor
+        };
+        while self.frames.len() > floor {
+            let caught = self.exit_call_frame(Object::Nil, true)?;
+            if caught {
+                return Ok(true);
+            }
+        }
+        // 展开到驱动边界仍无人接管：透传哨兵，交事件循环既有的 THROW 分支收口。
+        Err(VmError::new(THROW_SENTINEL))
+    }
+
+    /// 把一路无人 `恢复` 的 THROW 哨兵转成对外的「未恢复的崩溃」错误。
+    /// 若抛出的是带码错误对象，保留其错误码（如可恢复原生错误的码），便于顶层
+    /// 与测试运行器按码判别；消息仍保持 `未恢复的崩溃：...` 的既有口径。
+    fn uncaught_throw_error(thrown: &Object) -> VmError {
+        let mut err = VmError::new(format!("未恢复的崩溃：{}", thrown.inspect()));
+        if let Object::Error(cell) = thrown {
+            let code = cell.borrow().code.clone();
+            if !code.is_empty() {
+                err = err.with_code(code);
+            }
+        }
+        err
     }
 
     fn call_native(&mut self, name: &str, argc: usize) -> VmResult<()> {
@@ -1938,9 +2057,20 @@ impl<'m> Vm<'m> {
                     if !switched {
                         // 就绪空且仍有等待者 → 死锁；否则说明所有 fiber 已终结。
                         if self.scheduler.has_pending() {
-                            return Err(VmError::new(
-                                "所有协程均阻塞：无就绪协程但仍有协程在等待（可能死锁）",
-                            ));
+                            // 死锁是可恢复的协程域运行状况：先载回已换出的当前 fiber，
+                            // 再转入崩溃轨。被某帧 稍后/恢复 接管则继续驱动当前 fiber 续跑；
+                            // 无人恢复时透传 THROW 哨兵，由本循环既有 THROW 分支收口。
+                            let recovered = self.reload_current_and_raise(
+                                VmError::new(
+                                    "所有协程均阻塞：无就绪协程但仍有协程在等待（可能死锁）",
+                                )
+                                .with_code(fan_object::DEADLOCK)
+                                .recoverable(),
+                            )?;
+                            if recovered {
+                                continue;
+                            }
+                            return Err(VmError::new(THROW_SENTINEL));
                         }
                         break;
                     }
@@ -1990,9 +2120,17 @@ impl<'m> Vm<'m> {
                         continue;
                     }
                     if self.scheduler.waiting_count() > 0 {
-                        return Err(VmError::new(
-                            "所有协程均阻塞：主流程结束但仍有协程在等待（可能死锁或未等待任务）",
-                        ));
+                        let recovered = self.reload_current_and_raise(
+                            VmError::new(
+                                "所有协程均阻塞：主流程结束但仍有协程在等待（可能死锁或未等待任务）",
+                            )
+                            .with_code(fan_object::DEADLOCK)
+                            .recoverable(),
+                        )?;
+                        if recovered {
+                            continue;
+                        }
+                        return Err(VmError::new(THROW_SENTINEL));
                     }
                 }
                 break;
@@ -2322,7 +2460,9 @@ impl<'m> Vm<'m> {
             )
         };
         if closed {
-            return Err(VmError::new("向已关闭的管道发送数据"));
+            return Err(VmError::new("向已关闭的管道发送数据")
+                .with_code(fan_object::CHANNEL_CLOSED)
+                .recoverable());
         }
 
         // 无缓冲管道（cap=0）且有等待读取方：同步会合——把值交给读取方并唤醒它，
@@ -2395,7 +2535,9 @@ impl<'m> Vm<'m> {
                 self.stack.push(Object::Nil);
                 Ok(())
             }
-            crate::scheduler::TrySend::Closed => Err(VmError::new("向已关闭的管道发送数据")),
+            crate::scheduler::TrySend::Closed => Err(VmError::new("向已关闭的管道发送数据")
+                .with_code(fan_object::CHANNEL_CLOSED)
+                .recoverable()),
             crate::scheduler::TrySend::Full => {
                 // 无缓冲无读取方，或有缓冲已满：值随发送等待登记存通道侧，挂起当前 fiber。
                 {
@@ -2550,7 +2692,11 @@ impl<'m> Vm<'m> {
             .map_err(VmError::new)?
             .as_channel_mut()
             .map_err(VmError::new)?;
-        chan.close().map_err(VmError::new)?;
+        chan.close().map_err(|e| {
+            VmError::new(e)
+                .with_code(fan_object::CHANNEL_DOUBLE_CLOSE)
+                .recoverable()
+        })?;
         // 关闭广播：先收集全部等待读取的 fiber id 再释放通道借用，随后统一唤醒
         //（普通读取者读到关闭态；select 读取者按信号分流并撤销其在其它通道的登记）。
         let readers: Vec<u64> = std::iter::from_fn(|| chan.take_recv_waiter()).collect();
@@ -3273,10 +3419,10 @@ impl<'m> Vm<'m> {
         let value = self.stack.pop().unwrap_or(Object::Nil);
         match result {
             Err(e) if e.message == THROW_SENTINEL => {
-                // 与 run_module 一致：无人 恢复 的崩溃转成对外的规范错误。
+                // 与 run_module 一致：无人 恢复 的崩溃转成对外的规范错误（保留错误码）。
                 let thrown = self.pending_throw.clone().unwrap_or(Object::Nil);
                 self.pending_throw = None;
-                Err(VmError::new(format!("未恢复的崩溃：{}", thrown.inspect())))
+                Err(Self::uncaught_throw_error(&thrown))
             }
             Err(e) => Err(e),
             Ok(()) => Ok(value),
@@ -3313,7 +3459,7 @@ impl<'m> Vm<'m> {
             // 主 fiber 未恢复的崩溃：run_fiber_event_loop 透出 THROW 哨兵，转规范错误。
             Err(e) if e.message == THROW_SENTINEL => {
                 let thrown = self.pending_throw.clone().unwrap_or(Object::Nil);
-                Err(VmError::new(format!("未恢复的崩溃：{}", thrown.inspect())))
+                Err(Self::uncaught_throw_error(&thrown))
             }
             Err(e) => Err(e),
             Ok(value) => Ok(value),
