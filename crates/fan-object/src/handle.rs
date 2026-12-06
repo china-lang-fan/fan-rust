@@ -31,6 +31,8 @@ pub enum HandleKind {
     Channel,
     /// 一个被 `启动` 派生的协程任务（fiber），其执行态由 fan-vm 调度器按 id 登记。
     Task,
+    /// 凡函数经 FFI 包装出的 C 回调跳板；真实函数值与跳板地址由 fan-native 按 id 登记。
+    Callback,
 }
 
 impl HandleKind {
@@ -43,6 +45,7 @@ impl HandleKind {
             HandleKind::Layout => "布局",
             HandleKind::Channel => "管道",
             HandleKind::Task => "任务",
+            HandleKind::Callback => "回调",
         }
     }
 }
@@ -126,6 +129,7 @@ mod tests {
         assert_eq!(HandleKind::Layout.label(), "布局");
         assert_eq!(HandleKind::Channel.label(), "管道");
         assert_eq!(HandleKind::Task.label(), "任务");
+        assert_eq!(HandleKind::Callback.label(), "回调");
     }
 
     #[test]

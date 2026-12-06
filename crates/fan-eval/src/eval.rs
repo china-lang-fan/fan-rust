@@ -215,6 +215,11 @@ impl Interpreter {
 
     /// 执行整个程序，返回最后一条语句的值。
     pub fn run(&mut self, program: &Program) -> Result<Object, FanError> {
+        // 注册 tree 引擎重入桥，使 FFI C 回调能在 native 调用栈内安全回到凡函数。
+        crate::bridge::with_interpreter(self as *mut Self, || self.run_inner(program))
+    }
+
+    fn run_inner(&mut self, program: &Program) -> Result<Object, FanError> {
         let mut last = Object::Nil;
         for stmt in &program.statements {
             match self.eval_stmt(stmt)? {

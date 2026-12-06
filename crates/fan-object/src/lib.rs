@@ -23,6 +23,7 @@
 // 让 derive 宏生成的 `::fan_object::...` 绝对路径在本 crate 内（含自测）也可解析。
 extern crate self as fan_object;
 
+pub mod callback;
 pub mod codec;
 pub mod collection;
 pub mod environment;
@@ -35,6 +36,10 @@ pub mod runtime;
 pub mod runtime_entity;
 pub mod tag_context;
 
+pub use callback::{
+    enter_native_frame, has_fn_call_hook, invoke_fan, pop_fn_call_hook, push_fn_call_hook,
+    FnCallHook, NativeFrameGuard,
+};
 pub use collection::{
     dict_key, error_message, is_error, new_error, new_error_with_code, new_tuple, valid_dict_key,
     wrap_error, DictInner, ErrorValue, FanArray, FanDict, ModuleValue, StackFrame, TupleValue,

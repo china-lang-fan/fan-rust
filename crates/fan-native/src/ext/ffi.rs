@@ -10,13 +10,13 @@
 //! - 不自动释放：句柄离开作用域不回收原生内存，调用方必须显式 `ffi.free`/关闭，
 //!   避免与 C 库的所有权约定冲突造成 double-free。
 //! - 最小可用：支持标量（整数/小数/字节）、C 字符串、裸内存、不透明句柄，以及
-//!   按 C ABI 布局在原生内存上构造/读写的结构体（仅以指针参与调用）；回调函数指针
-//!   仍留待后续。
+//!   按 C ABI 布局在原生内存上构造/读写的结构体（仅以指针参与调用）；并支持把凡函数
+//!   经 `ffi.newCallback` 包装为 C 回调函数指针（仅同线程同步重入）。
 //!
 //! 内建以 `ffi.` 为模块前缀注册全名（如 `ffi.open`），经
 //! `定义 原生("ffi.open")` 绑定，运行时由 `bind_native` 按完整名查表。
 
-use fan_object::{new_error, HandleKind, HandleValue, NativeSpec, Object};
+use fan_object::{invoke_fan, new_error, Function, HandleKind, HandleValue, NativeSpec, Object};
 use libloading::Library;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -230,7 +230,32 @@ struct Registry {
     mems: HashMap<u64, MemEntry>,
     /// 结构体布局句柄 id → 布局图纸。
     layouts: HashMap<u64, Rc<StructLayout>>,
+    /// 回调句柄 id → 回调登记项（凡函数值、签名、跳板地址）。
+    callbacks: HashMap<u64, CallbackEntry>,
+    /// 跳板槽位键 (参数数, 槽内序号) → 占用它的回调句柄 id；未占用的槽位不在表中。
+    slot_owners: HashMap<(usize, usize), u64>,
 }
+
+/// 回调登记项：保存凡函数值（含闭包环境）、C 签名与对应静态跳板地址。
+struct CallbackEntry {
+    func: Rc<Function>,
+    ret: CType,
+    params: Vec<CType>,
+    /// 对应静态跳板的原生地址，封送时经 handle_to_ptr 取出。
+    trampoline_addr: usize,
+    /// 占用的跳板槽位 id，释放时据此归还。
+    slot: usize,
+}
+
+// 最近一次回调内凡函数返回的错误（跳板不能让错误穿过 C 栈，改为记录）。
+thread_local! {
+    static LAST_CALLBACK_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// 每个参数数预留的静态跳板槽位数（同 arity 下可并存的回调上限）。
+const SLOTS_PER_ARITY: usize = 8;
+/// 回调支持的最大参数个数，与 `invoke` 一致。
+const MAX_CALLBACK_ARITY: usize = 6;
 
 thread_local! {
     static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
@@ -337,7 +362,15 @@ fn handle_to_ptr(o: &Object) -> Result<usize, String> {
         Object::Handle(h) if h.kind() == HandleKind::Memory => {
             lookup_mem(h.id()).map(|p| p as usize)
         }
-        Object::Handle(_) => Err("只有内存句柄能作为指针参数传递".to_string()),
+        // 回调句柄本身即指针：自动取其跳板原生地址，与内存句柄同一路径封送。
+        Object::Handle(h) if h.kind() == HandleKind::Callback => REGISTRY.with(|r| {
+            r.borrow()
+                .callbacks
+                .get(&h.id())
+                .map(|e| e.trampoline_addr)
+                .ok_or_else(|| "回调句柄无效或已释放".to_string())
+        }),
+        Object::Handle(_) => Err("只有内存句柄或回调句柄能作为指针参数传递".to_string()),
         other => Err(format!("指针参数必须是句柄或空，实际为 {}", other.kind())),
     }
 }
@@ -546,6 +579,346 @@ unsafe fn invoke(entry: &SymEntry, args: &[Object]) -> Result<Object, String> {
 }
 
 // ===========================================================================
+// 回调跳板：把凡函数包装为 C ABI 函数指针
+//
+// stable Rust 不能在运行时合成机器码，故预生成一组静态 extern "C" 跳板。
+// 每个「参数数 N × 槽位 S × 返回是否 double」组合经宏展开成一个独立函数，
+// 函数地址唯一；槽位身份编码进函数本身（不在 C 形参里另加 slot，否则会顶掉
+// 真实实参、破坏 ABI）。跳板被 C 调用时按 (N, S) 反查凡函数，再经 object 层
+// 重入桥 invoke_fan 回到当前引擎。
+//
+// 范围约束（本期）：回调形参只支持 int/byte/ptr——三者在 C ABI 下都是指针
+// 宽度标量，统一以 usize 按独立标量形参接收。double 形参走独立浮点寄存器，
+// 与整数寄存器不同轨，本期在创建回调时即明确拒绝（返回值仍支持 double）。
+// ===========================================================================
+
+/// 把跳板收到的一个 C 整型实参按声明类型还原为凡值。
+fn unmarshal_callback_arg(ty: CType, raw: usize) -> Result<Object, String> {
+    match ty {
+        CType::Int => Ok(Object::Int(raw as i64)),
+        CType::Byte => Ok(Object::Byte((raw as u64 & 0xff) as u8)),
+        CType::Ptr => Ok(if raw == 0 {
+            Object::Nil
+        } else {
+            // 回调收到外部指针，宿主不拥有，登记为外部所有（len=0）。
+            register_external_mem(raw as *mut c_void)
+        }),
+        other => Err(format!("回调暂不支持该形参类型：{other:?}")),
+    }
+}
+
+/// 按槽位键取出回调登记项的克隆数据，并立即结束注册表借用。
+fn lookup_callback(arity: usize, slot: usize) -> Option<(Rc<Function>, CType, Vec<CType>)> {
+    REGISTRY.with(|r| {
+        let registry = r.borrow();
+        let id = *registry.slot_owners.get(&(arity, slot))?;
+        let entry = registry.callbacks.get(&id)?;
+        Some((entry.func.clone(), entry.ret, entry.params.clone()))
+    })
+}
+
+/// 按签名把 C 整型实参还原为凡值列表。
+fn marshal_callback_args(params: &[CType], raws: &[usize]) -> Result<Vec<Object>, String> {
+    let mut args = Vec::with_capacity(params.len());
+    for (ty, raw) in params.iter().zip(raws.iter()) {
+        args.push(unmarshal_callback_arg(*ty, *raw)?);
+    }
+    Ok(args)
+}
+
+fn record_error(e: String) {
+    LAST_CALLBACK_ERROR.with(|cell| *cell.borrow_mut() = Some(e));
+}
+
+/// 整数/指针/void 返回的分发：各整数跳板收集好标量实参后调用。
+fn dispatch_callback_int(arity: usize, slot: usize, raws: &[usize]) -> isize {
+    let Some((func, ret, params)) = lookup_callback(arity, slot) else {
+        return 0;
+    };
+    let args = match marshal_callback_args(&params, raws) {
+        Ok(a) => a,
+        Err(e) => {
+            record_error(e);
+            return 0;
+        }
+    };
+    let value = match invoke_fan(func, args) {
+        Ok(v) => v,
+        Err(e) => {
+            record_error(e);
+            return 0;
+        }
+    };
+    match ret {
+        CType::Int => value.as_int().unwrap_or(0) as isize,
+        CType::Byte => (value.as_int().unwrap_or(0) as u64 & 0xff) as isize,
+        CType::Ptr => handle_to_ptr(&value).map(|p| p as isize).unwrap_or(0),
+        CType::Void => 0,
+        // double 返回走专用浮点跳板，不会进入本整数路径。
+        CType::Float => value.as_float().map(|f| f.to_bits() as isize).unwrap_or(0),
+    }
+}
+
+/// double 返回的分发。
+fn dispatch_callback_float(arity: usize, slot: usize, raws: &[usize]) -> f64 {
+    let Some((func, _ret, params)) = lookup_callback(arity, slot) else {
+        return 0.0;
+    };
+    let args = match marshal_callback_args(&params, raws) {
+        Ok(a) => a,
+        Err(e) => {
+            record_error(e);
+            return 0.0;
+        }
+    };
+    match invoke_fan(func, args) {
+        Ok(v) => v.as_float().unwrap_or(0.0),
+        Err(e) => {
+            record_error(e);
+            0.0
+        }
+    }
+}
+
+/// 整数/指针/void 返回跳板：每个 arity 一个**恰好 N 个 usize 形参**的函数，
+/// 保证 extern "C" 签名与真实回调一致（C 侧按 N 个参数调用，不能多声明形参）。
+/// 槽位 S 是编译期常量、编码进函数体，不占用 C 形参。
+unsafe extern "C" fn tramp_int_1<const S: usize>(a0: usize) -> isize {
+    dispatch_callback_int(1, S, &[a0])
+}
+unsafe extern "C" fn tramp_int_2<const S: usize>(a0: usize, a1: usize) -> isize {
+    dispatch_callback_int(2, S, &[a0, a1])
+}
+unsafe extern "C" fn tramp_int_3<const S: usize>(a0: usize, a1: usize, a2: usize) -> isize {
+    dispatch_callback_int(3, S, &[a0, a1, a2])
+}
+unsafe extern "C" fn tramp_int_4<const S: usize>(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) -> isize {
+    dispatch_callback_int(4, S, &[a0, a1, a2, a3])
+}
+unsafe extern "C" fn tramp_int_5<const S: usize>(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+) -> isize {
+    dispatch_callback_int(5, S, &[a0, a1, a2, a3, a4])
+}
+unsafe extern "C" fn tramp_int_6<const S: usize>(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
+    dispatch_callback_int(6, S, &[a0, a1, a2, a3, a4, a5])
+}
+
+/// double 返回跳板：同样按 arity 精确声明形参。
+unsafe extern "C" fn tramp_float_1<const S: usize>(a0: usize) -> f64 {
+    dispatch_callback_float(1, S, &[a0])
+}
+unsafe extern "C" fn tramp_float_2<const S: usize>(a0: usize, a1: usize) -> f64 {
+    dispatch_callback_float(2, S, &[a0, a1])
+}
+unsafe extern "C" fn tramp_float_3<const S: usize>(a0: usize, a1: usize, a2: usize) -> f64 {
+    dispatch_callback_float(3, S, &[a0, a1, a2])
+}
+unsafe extern "C" fn tramp_float_4<const S: usize>(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) -> f64 {
+    dispatch_callback_float(4, S, &[a0, a1, a2, a3])
+}
+unsafe extern "C" fn tramp_float_5<const S: usize>(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+) -> f64 {
+    dispatch_callback_float(5, S, &[a0, a1, a2, a3, a4])
+}
+unsafe extern "C" fn tramp_float_6<const S: usize>(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> f64 {
+    dispatch_callback_float(6, S, &[a0, a1, a2, a3, a4, a5])
+}
+
+/// 零参跳板（每槽位一个独立实例）。
+unsafe extern "C" fn tramp_int_zero<const S: usize>() -> isize {
+    dispatch_callback_int(0, S, &[])
+}
+unsafe extern "C" fn tramp_float_zero<const S: usize>() -> f64 {
+    dispatch_callback_float(0, S, &[])
+}
+
+/// 把一个**已是函数指针**（指针宽度）的值重解释为地址数值。
+///
+/// 调用点须先用 `as` 把函数项强转为它**自身真实签名**的函数指针（同签名强转总是
+/// 允许），再交给本函数读取地址。这样既规避 `函数项 as usize` 的
+/// `function_casts_as_integer` lint，也不依赖不同签名函数指针间的隐式强转。
+/// SAFETY: 仅做地址重解释、绝不调用；真实 C 签名由创建回调时登记的 arity 保证。
+#[inline]
+fn addr_of<T: Copy>(f: T) -> usize {
+    unsafe { std::mem::transmute_copy::<T, usize>(&f) }
+}
+
+/// 按 (N, S) 取整数返回跳板地址。
+fn int_arm<const N: usize, const S: usize>() -> usize {
+    match N {
+        1 => addr_of(tramp_int_1::<S> as unsafe extern "C" fn(usize) -> isize),
+        2 => addr_of(tramp_int_2::<S> as unsafe extern "C" fn(usize, usize) -> isize),
+        3 => addr_of(tramp_int_3::<S> as unsafe extern "C" fn(usize, usize, usize) -> isize),
+        4 => addr_of(tramp_int_4::<S> as unsafe extern "C" fn(usize, usize, usize, usize) -> isize),
+        5 => addr_of(
+            tramp_int_5::<S> as unsafe extern "C" fn(usize, usize, usize, usize, usize) -> isize,
+        ),
+        6 => addr_of(
+            tramp_int_6::<S>
+                as unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> isize,
+        ),
+        _ => unreachable!("回调参数数已在创建时拦截"),
+    }
+}
+
+/// 按 (N, S) 取 double 返回跳板地址。
+fn float_arm<const N: usize, const S: usize>() -> usize {
+    match N {
+        1 => addr_of(tramp_float_1::<S> as unsafe extern "C" fn(usize) -> f64),
+        2 => addr_of(tramp_float_2::<S> as unsafe extern "C" fn(usize, usize) -> f64),
+        3 => addr_of(tramp_float_3::<S> as unsafe extern "C" fn(usize, usize, usize) -> f64),
+        4 => addr_of(tramp_float_4::<S> as unsafe extern "C" fn(usize, usize, usize, usize) -> f64),
+        5 => addr_of(
+            tramp_float_5::<S> as unsafe extern "C" fn(usize, usize, usize, usize, usize) -> f64,
+        ),
+        6 => addr_of(
+            tramp_float_6::<S>
+                as unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> f64,
+        ),
+        _ => unreachable!("回调参数数已在创建时拦截"),
+    }
+}
+
+/// 取整数返回跳板地址。
+fn int_tramp_addr(arity: usize, slot: usize) -> usize {
+    if arity == 0 {
+        return match slot {
+            0 => addr_of(tramp_int_zero::<0> as unsafe extern "C" fn() -> isize),
+            1 => addr_of(tramp_int_zero::<1> as unsafe extern "C" fn() -> isize),
+            2 => addr_of(tramp_int_zero::<2> as unsafe extern "C" fn() -> isize),
+            3 => addr_of(tramp_int_zero::<3> as unsafe extern "C" fn() -> isize),
+            4 => addr_of(tramp_int_zero::<4> as unsafe extern "C" fn() -> isize),
+            5 => addr_of(tramp_int_zero::<5> as unsafe extern "C" fn() -> isize),
+            6 => addr_of(tramp_int_zero::<6> as unsafe extern "C" fn() -> isize),
+            7 => addr_of(tramp_int_zero::<7> as unsafe extern "C" fn() -> isize),
+            _ => unreachable!("槽位序号越界"),
+        };
+    }
+    macro_rules! by_arity {
+        ($($n:literal),*) => {
+            match arity {
+                $(
+                    $n => match slot {
+                        0 => int_arm::<$n, 0>(),
+                        1 => int_arm::<$n, 1>(),
+                        2 => int_arm::<$n, 2>(),
+                        3 => int_arm::<$n, 3>(),
+                        4 => int_arm::<$n, 4>(),
+                        5 => int_arm::<$n, 5>(),
+                        6 => int_arm::<$n, 6>(),
+                        7 => int_arm::<$n, 7>(),
+                        _ => unreachable!("槽位序号越界"),
+                    },
+                )*
+                _ => unreachable!("回调参数数已在创建时拦截"),
+            }
+        };
+    }
+    by_arity!(1, 2, 3, 4, 5, 6)
+}
+
+/// 取 double 返回跳板地址。
+fn float_tramp_addr(arity: usize, slot: usize) -> usize {
+    if arity == 0 {
+        return match slot {
+            0 => addr_of(tramp_float_zero::<0> as unsafe extern "C" fn() -> f64),
+            1 => addr_of(tramp_float_zero::<1> as unsafe extern "C" fn() -> f64),
+            2 => addr_of(tramp_float_zero::<2> as unsafe extern "C" fn() -> f64),
+            3 => addr_of(tramp_float_zero::<3> as unsafe extern "C" fn() -> f64),
+            4 => addr_of(tramp_float_zero::<4> as unsafe extern "C" fn() -> f64),
+            5 => addr_of(tramp_float_zero::<5> as unsafe extern "C" fn() -> f64),
+            6 => addr_of(tramp_float_zero::<6> as unsafe extern "C" fn() -> f64),
+            7 => addr_of(tramp_float_zero::<7> as unsafe extern "C" fn() -> f64),
+            _ => unreachable!("槽位序号越界"),
+        };
+    }
+    macro_rules! by_arity {
+        ($($n:literal),*) => {
+            match arity {
+                $(
+                    $n => match slot {
+                        0 => float_arm::<$n, 0>(),
+                        1 => float_arm::<$n, 1>(),
+                        2 => float_arm::<$n, 2>(),
+                        3 => float_arm::<$n, 3>(),
+                        4 => float_arm::<$n, 4>(),
+                        5 => float_arm::<$n, 5>(),
+                        6 => float_arm::<$n, 6>(),
+                        7 => float_arm::<$n, 7>(),
+                        _ => unreachable!("槽位序号越界"),
+                    },
+                )*
+                _ => unreachable!("回调参数数已在创建时拦截"),
+            }
+        };
+    }
+    by_arity!(1, 2, 3, 4, 5, 6)
+}
+
+/// 在指定 arity 的空闲槽位中分配一个，登记属主并返回 (槽内序号, 跳板地址)。
+fn alloc_trampoline(
+    registry: &mut Registry,
+    ret: CType,
+    arity: usize,
+    owner_id: u64,
+) -> Result<(usize, usize), String> {
+    for s in 0..SLOTS_PER_ARITY {
+        if registry.slot_owners.contains_key(&(arity, s)) {
+            continue;
+        }
+        let addr = if ret == CType::Float {
+            float_tramp_addr(arity, s)
+        } else {
+            int_tramp_addr(arity, s)
+        };
+        registry.slot_owners.insert((arity, s), owner_id);
+        return Ok((s, addr));
+    }
+    Err(format!(
+        "{arity} 参回调槽位已耗尽（每形状最多 {SLOTS_PER_ARITY} 个并存回调）"
+    ))
+}
+
+/// 归还跳板槽位。
+fn release_trampoline(registry: &mut Registry, arity: usize, slot: usize) {
+    registry.slot_owners.remove(&(arity, slot));
+}
+
+// ===========================================================================
 // 内建实现：统一 (值, 错误) 双返回，成功错误位为空，失败值位为空
 // ===========================================================================
 
@@ -736,6 +1109,102 @@ fn builtin_free(args: Vec<Object>) -> Vec<Object> {
         REGISTRY.with(|r| r.borrow_mut().mems.insert(handle.id(), entry));
         return fail(e);
     }
+    ok(Object::Nil)
+}
+
+/// ffi.newCallback(凡函数, 返回类型串, 参数字典) -> (回调句柄, 错误)
+///
+/// 第二参是返回类型字符串（无返回用 "void"）；第三参是保序字典，键为形参名、
+/// 值为类型串，字典插入顺序即 C 形参顺序。回调形参本期仅支持 int/byte/ptr。
+fn builtin_new_callback(args: Vec<Object>) -> Vec<Object> {
+    if args.len() < 3 {
+        return fail("ffi.newCallback 需要 凡函数、返回类型、参数字典 三个参数".to_string());
+    }
+    // 1. 凡函数值。
+    let Object::Func(func) = &args[0] else {
+        return fail(format!("第一个参数必须是函数，实际为 {}", args[0].kind()));
+    };
+    // 2. 返回类型串。
+    let Some(ret_name) = args[1].as_str() else {
+        return fail("返回类型必须是字符串".to_string());
+    };
+    let ret = match CType::parse(&ret_name) {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
+    // 3. 参数字典：按插入顺序逐个解析名→类型串。
+    let Object::Dict(dict) = &args[2] else {
+        return fail("第三个参数必须是「形参名: 类型串」的字典".to_string());
+    };
+    let keys = dict.keys();
+    if keys.len() > MAX_CALLBACK_ARITY {
+        return fail(format!(
+            "回调参数数量上限为 {MAX_CALLBACK_ARITY}，实际 {} 个",
+            keys.len()
+        ));
+    }
+    let mut params: Vec<CType> = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let Some(type_value) = dict.get(key) else {
+            return fail("参数字典取值失败".to_string());
+        };
+        let Some(type_name) = type_value.as_str() else {
+            return fail("参数字典的值必须是类型字符串".to_string());
+        };
+        let ty = match CType::parse(&type_name) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        match ty {
+            CType::Void => return fail("void 不能作为回调参数类型".to_string()),
+            // double 形参走独立浮点寄存器，静态整数跳板无法承载，本期拒绝。
+            CType::Float => return fail("回调参数暂不支持 double 类型（返回值支持）".to_string()),
+            CType::Int | CType::Byte | CType::Ptr => params.push(ty),
+        }
+    }
+
+    let arity = params.len();
+    let handle = HandleValue::new(HandleKind::Callback);
+    let id = handle.id();
+    let outcome = REGISTRY.with(|r| {
+        let mut registry = r.borrow_mut();
+        alloc_trampoline(&mut registry, ret, arity, id).map(|(slot, addr)| {
+            registry.callbacks.insert(
+                id,
+                CallbackEntry {
+                    func: func.clone(),
+                    ret,
+                    params: params.clone(),
+                    trampoline_addr: addr,
+                    slot,
+                },
+            );
+            (slot, addr)
+        })
+    });
+    match outcome {
+        Ok(_) => ok(Object::Handle(Rc::new(handle))),
+        Err(e) => fail(e),
+    }
+}
+
+/// ffi.freeCallback(回调句柄) -> 错误
+///
+/// 摘注册表、归还跳板槽位、句柄失效；不销毁凡函数对象（所有权归凡侧环境）。
+fn builtin_free_callback(args: Vec<Object>) -> Vec<Object> {
+    let handle = match args.first().map(as_handle) {
+        Some(Ok(h)) => h,
+        Some(Err(e)) => return fail(e),
+        None => return fail("ffi.freeCallback 需要回调句柄".to_string()),
+    };
+    if handle.kind() != HandleKind::Callback {
+        return fail("ffi.freeCallback 只能释放回调句柄".to_string());
+    }
+    let removed = REGISTRY.with(|r| r.borrow_mut().callbacks.remove(&handle.id()));
+    let Some(entry) = removed else {
+        return fail("回调句柄无效或已释放".to_string());
+    };
+    REGISTRY.with(|r| release_trampoline(&mut r.borrow_mut(), entry.params.len(), entry.slot));
     ok(Object::Nil)
 }
 
@@ -1404,6 +1873,18 @@ pub fn specs() -> Vec<NativeSpec> {
             MODULE,
             Rc::new(|_rt, a| Ok(builtin_bind_layout(a))),
         ),
+        NativeSpec::ext(
+            "ffi.newCallback",
+            Some(3),
+            MODULE,
+            Rc::new(|_rt, a| Ok(builtin_new_callback(a))),
+        ),
+        NativeSpec::ext(
+            "ffi.freeCallback",
+            Some(1),
+            MODULE,
+            Rc::new(|_rt, a| Ok(builtin_free_callback(a))),
+        ),
     ]
 }
 
@@ -1847,5 +2328,166 @@ mod tests {
         assert!(lookup_mem_entry(id).is_ok());
         // SAFETY: 测试结束手动回收模拟外部内存。
         unsafe { free_external(&external, raw_layout) };
+    }
+
+    // -------------------------------------------------------------- 回调
+
+    /// 构造一个最小凡函数值（测试中由注入的 hook 接管执行，函数体不会真正解释）。
+    fn dummy_func(name: &str) -> Object {
+        Object::Func(Rc::new(Function::new(
+            name,
+            Vec::new(),
+            fan_ast::BlockStmt {
+                pos: fan_ast::Position::START,
+                statements: Vec::new(),
+            },
+            None,
+            fan_ast::Position::START,
+        )))
+    }
+
+    /// 构造保序参数字典：键=形参名、值=类型串，按给定顺序写入。
+    fn param_dict(pairs: &[(&str, &str)]) -> Object {
+        let mut dict = FanDict::new();
+        for (k, v) in pairs {
+            dict.set(Object::string(*k), Object::string(*v));
+        }
+        Object::Dict(dict)
+    }
+
+    /// 在一个注入的重入 hook 窗口内执行闭包（模拟引擎已注册回调桥）。
+    fn with_test_hook<T>(
+        hook: impl Fn(Rc<Function>, Vec<Object>) -> Result<Object, String> + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        use fan_object::{pop_fn_call_hook, push_fn_call_hook};
+        push_fn_call_hook(Rc::new(hook));
+        let out = body();
+        pop_fn_call_hook();
+        out
+    }
+
+    #[test]
+    fn 非法首参与签名被拒绝且不登记回调() {
+        // 非函数值。
+        let r = builtin_new_callback(vec![Object::Int(1), Object::string("int"), param_dict(&[])]);
+        assert!(err_of(&r).unwrap().contains("函数"));
+        // 返回类型串非法。
+        let r = builtin_new_callback(vec![
+            dummy_func("f"),
+            Object::string("string"),
+            param_dict(&[]),
+        ]);
+        assert!(err_of(&r).unwrap().contains("不支持"));
+        // 第三参不是字典。
+        let r = builtin_new_callback(vec![dummy_func("f"), Object::string("int"), Object::Int(3)]);
+        assert!(err_of(&r).unwrap().contains("字典"));
+        // 参数含 void。
+        let r = builtin_new_callback(vec![
+            dummy_func("f"),
+            Object::string("int"),
+            param_dict(&[("a", "void")]),
+        ]);
+        assert!(err_of(&r).unwrap().contains("void"));
+        // 参数含 double（本期不支持浮点形参）。
+        let r = builtin_new_callback(vec![
+            dummy_func("f"),
+            Object::string("int"),
+            param_dict(&[("a", "double")]),
+        ]);
+        assert!(err_of(&r).unwrap().contains("double"));
+        // 超参。
+        let r = builtin_new_callback(vec![
+            dummy_func("f"),
+            Object::string("int"),
+            param_dict(&[
+                ("a", "int"),
+                ("b", "int"),
+                ("c", "int"),
+                ("d", "int"),
+                ("e", "int"),
+                ("f", "int"),
+                ("g", "int"),
+            ]),
+        ]);
+        assert!(err_of(&r).unwrap().contains("上限"));
+        // 全部失败路径都不应留下回调登记。
+        let empty = REGISTRY.with(|r| r.borrow().callbacks.is_empty());
+        assert!(empty);
+    }
+
+    #[test]
+    fn 参数字典按插入顺序绑定并经跳板回调() {
+        let func = dummy_func("加法");
+        // 整个「创建 → C 回调 → 释放」都在引擎 hook 存活窗口内（真实引擎的 hook
+        // 在整个 run 期间常驻），跳板被调用时栈顶必须能取到 hook。
+        with_test_hook(
+            |_f, args| {
+                // 按 C 形参顺序收到两个整数，求和返回。
+                let a = args[0].as_int().unwrap();
+                let b = args[1].as_int().unwrap();
+                Ok(Object::Int(a + b))
+            },
+            || {
+                let created = builtin_new_callback(vec![
+                    func,
+                    Object::string("int"),
+                    param_dict(&[("左", "int"), ("右", "int")]),
+                ]);
+                assert!(err_of(&created).is_none());
+                let handle = created[0].clone();
+                assert_eq!(as_handle(&handle).unwrap().kind(), HandleKind::Callback);
+
+                // 句柄经 handle_to_ptr 自动封送出跳板地址（非空、可作为函数指针调用）。
+                let addr = handle_to_ptr(&handle).unwrap();
+                assert!(addr != 0);
+                // SAFETY: 地址来自本模块生成的静态 extern "C" 跳板，签名为
+                // (usize,usize)->isize；多传的寄存器位在 N=2 时不被读取。
+                let tramp: unsafe extern "C" fn(usize, usize) -> isize =
+                    unsafe { std::mem::transmute(addr) };
+                let sum = unsafe { tramp(20, 22) };
+                assert_eq!(sum, 42);
+
+                // 释放后句柄失效、封送报错、槽位归还。
+                assert_eq!(err_of(&builtin_free_callback(vec![handle.clone()])), None);
+                assert!(handle_to_ptr(&handle).is_err());
+                // 重复释放报错。
+                assert!(err_of(&builtin_free_callback(vec![handle])).is_some());
+            },
+        );
+    }
+
+    #[test]
+    fn 回调内凡函数错误被隔离为零值且不穿过跳板() {
+        let func = dummy_func("会错");
+        with_test_hook(
+            |_f, _args| Err("凡侧主动报错".to_string()),
+            || {
+                let created = builtin_new_callback(vec![
+                    func,
+                    Object::string("int"),
+                    param_dict(&[("x", "int")]),
+                ]);
+                let handle = created[0].clone();
+                let addr = handle_to_ptr(&handle).unwrap();
+                // SAFETY: 静态跳板 (usize)->isize。
+                let tramp: unsafe extern "C" fn(usize) -> isize =
+                    unsafe { std::mem::transmute(addr) };
+                // 错误不外泄为 panic，跳板返回整数零值。
+                assert_eq!(unsafe { tramp(7) }, 0);
+                // 最近错误已被记录。
+                let recorded = LAST_CALLBACK_ERROR.with(|c| c.borrow().clone());
+                assert!(recorded.unwrap().contains("凡侧主动报错"));
+                builtin_free_callback(vec![handle]);
+            },
+        );
+    }
+
+    #[test]
+    fn 非回调句柄不能作回调释放() {
+        let (mem, layout) = fake_external_ptr(8);
+        let r = builtin_free_callback(vec![mem.clone()]);
+        assert!(err_of(&r).unwrap().contains("回调句柄"));
+        unsafe { free_external(&mem, layout) };
     }
 }

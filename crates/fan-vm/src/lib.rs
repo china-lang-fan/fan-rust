@@ -8,6 +8,7 @@
 //! fan-code（编译）→ ModuleChunk → fan-vm（本 crate，执行）
 //! ```
 
+mod bridge;
 mod error;
 mod frame;
 mod loader;

@@ -203,7 +203,18 @@ impl Interpreter {
             .check_arity(call_args.len())
             .map_err(|e| FanError::at(e, pos))?;
         let rt = self.env.borrow().runtime();
-        let out = {
+        let out = if builtin.name == "ffi.call" {
+            // ffi.call 会进入 C 栈并可能经静态跳板重入凡函数（回调内甚至再调原生）。
+            // 这里绝不能持有 Runtime 的 RefMut：重入层需要对同一 Runtime 做正常的
+            // 短时 borrow_mut（调用栈跟踪、打印下沉等）。FFI 原生实现不使用传入的
+            // &mut Runtime（其状态全在线程局部注册表），故仅传入由 Rc 保活的裸地址
+            // 占位；本作用域不持有任何 RefCell 借用，重入层的短时借用互不重叠。
+            let _frame = fan_object::enter_native_frame();
+            let ptr: *mut fan_object::Runtime = Rc::as_ptr(&rt) as *mut fan_object::Runtime;
+            // SAFETY: rt 在本次同步调用窗口内由 Rc 保活；当前无活跃 RefMut，且 FFI
+            // 原生不解引用该 &mut，故不与重入层的合法借用形成别名或冲突。
+            unsafe { (builtin.func)(&mut *ptr, call_args) }
+        } else {
             let mut rt_mut = rt.borrow_mut();
             (builtin.func)(&mut rt_mut, call_args)
         };

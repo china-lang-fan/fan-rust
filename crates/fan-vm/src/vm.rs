@@ -500,7 +500,15 @@ impl<'m> Vm<'m> {
     }
 
     /// 以指定模块 ID 的身份执行入口块（模块加载器用子 VM 执行被导入模块时使用）。
+    ///
+    /// 所有 VM 执行入口（主模块与子模块加载）都经此函数，故在此统一安装线程局部
+    /// 重入桥：FFI C 回调可在任意模块的 native 调用栈内回到本 VM 的凡函数。嵌套
+    /// 执行时 hook 栈按层配对，子 VM 结束即恢复外层 hook。
     pub fn run_module(&mut self, module_id: ModuleId) -> VmResult<Object> {
+        crate::bridge::with_vm(self as *mut Self, || self.run_module_inner(module_id))
+    }
+
+    fn run_module_inner(&mut self, module_id: ModuleId) -> VmResult<Object> {
         // 确认目标模块已链接，未链接则提前报错而非在取指时 panic。
         self.module_chunk(module_id)?;
         let base = self.slots.len();
@@ -1410,6 +1418,34 @@ impl<'m> Vm<'m> {
         }
     }
 
+    /// FFI 回调重入：在当前 VM 内同步调用一个字节码/原生凡函数并取回单个返回值。
+    ///
+    /// 由 fan-vm 的线程局部 hook 经 C 跳板调用。仅支持同线程同步重入；通过
+    /// `run_to_depth` 把子调用驱动到帧深度回落，复用既有帧栈与深度守卫。
+    pub fn invoke_callback(&mut self, callee: Object, args: Vec<Object>) -> VmResult<Object> {
+        let closure = self.functions.borrow().lookup(&callee);
+        if let Some(closure) = closure {
+            let module_id = closure.module_id;
+            let index = closure.function_index;
+            let upvalues = closure.upvalues.clone();
+            drop(closure);
+            let target = self.frames.len();
+            self.enter_call_frame(module_id, index, upvalues, args)?;
+            self.run_to_depth(target)?;
+            // 子调用把返回值压在值栈上，弹出作为回调返回。
+            return Ok(self.stack.pop().unwrap_or(Object::Nil));
+        }
+        // 原生内建（含 `定义 原生` 包装）：直接走内建调用并取其结果。
+        match callee {
+            Object::Builtin(builtin) => {
+                self.invoke_builtin(&builtin, args)?;
+                // invoke_builtin 经 push_call_result 压入单个结果（多返回已收束为元组）。
+                Ok(self.stack.pop().unwrap_or(Object::Nil))
+            }
+            other => Err(VmError::new(format!("回调值不可调用：{}", other.kind()))),
+        }
+    }
+
     /// 把一个已导入模块的全部公开成员登记到裸名回退表。
     ///
     /// 同一裸名首次登记为唯一来源；再次由别的模块登记则累积来源进入歧义状态。
@@ -1687,8 +1723,22 @@ impl<'m> Vm<'m> {
     fn invoke_builtin(&mut self, builtin: &Rc<Builtin>, args: Vec<Object>) -> VmResult<()> {
         builtin.check_arity(args.len()).map_err(VmError::new)?;
         let func = builtin.func.clone();
-        let values = func(&mut self.runtime.borrow_mut(), args)
-            .map_err(|e| VmError::new(format!("内建 {} 调用失败：{e}", builtin.name)))?;
+        let values = if builtin.name == "ffi.call" {
+            // 与 tree 引擎同理：ffi.call 进入 C 栈并可能经静态跳板重入凡函数，
+            // 不能跨调用持有 Runtime 的 RefMut，否则重入层的短时借用会 panic。
+            // FFI 原生不解引用传入的 &mut Runtime（状态在线程局部注册表），这里仅
+            // 给一个由 Rc 保活的裸地址占位；作用域内不持有任何 RefCell 借用。
+            let _frame = fan_object::enter_native_frame();
+            let ptr: *mut fan_object::Runtime =
+                Rc::as_ptr(&self.runtime) as *mut fan_object::Runtime;
+            // SAFETY: runtime 在本次同步调用窗口内由 Rc 保活；当前无活跃 RefMut，
+            // FFI 原生不解引用该 &mut，故不与重入层的合法借用冲突。
+            unsafe { func(&mut *ptr, args) }
+                .map_err(|e| VmError::new(format!("内建 {} 调用失败：{e}", builtin.name)))?
+        } else {
+            func(&mut self.runtime.borrow_mut(), args)
+                .map_err(|e| VmError::new(format!("内建 {} 调用失败：{e}", builtin.name)))?
+        };
         self.push_call_result(values);
         Ok(())
     }
@@ -3407,10 +3457,14 @@ impl<'m> Vm<'m> {
     /// fiber 身份建帧并经事件循环驱动，使并发原语与协作式切换正常工作；用例结束后复位
     /// 调度次序与资源表，保证逐用例隔离、不泄漏句柄。
     pub fn invoke_zero_arg(&mut self, callee: Object) -> VmResult<Object> {
-        if self.scheduler.current().is_some() {
-            return self.invoke_zero_arg_direct(callee);
-        }
-        self.invoke_zero_arg_as_main_fiber(callee)
+        // 测试运行器逐用例经本入口调用，而非 run_module；这里同样要进入 VM 重入桥
+        // 窗口（with_vm 可嵌套、后进先出），否则用例内 FFI 回调找不到引擎 hook。
+        crate::bridge::with_vm(self as *mut Self, || {
+            if self.scheduler.current().is_some() {
+                return self.invoke_zero_arg_direct(callee);
+            }
+            self.invoke_zero_arg_as_main_fiber(callee)
+        })
     }
 
     /// 非并发快速路径：建帧后驱动到帧深度回落，不进入协程事件循环（既有零回归行为）。

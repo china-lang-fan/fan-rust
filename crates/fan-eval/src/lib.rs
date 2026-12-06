@@ -6,6 +6,7 @@
 //! fan-ast → fan-lexer → fan-parser → fan-object → fan-eval → fan-native → fan-cli
 //! ```
 
+pub(crate) mod bridge;
 pub mod error;
 pub mod eval;
 pub mod module;
