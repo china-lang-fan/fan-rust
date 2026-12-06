@@ -7,6 +7,7 @@ use crate::token::{lookup_keyword, Token, TokenType};
 use std::collections::VecDeque;
 
 /// 词法分析器。
+#[derive(Clone)]
 pub struct Lexer {
     src: Vec<char>,
     pos: usize,
@@ -242,6 +243,8 @@ impl Lexer {
             '=' => {
                 if next == Some('=') {
                     self.emit_advance_n(TokenType::Eq, "==", 2)
+                } else if next == Some('>') {
+                    self.emit_advance_n(TokenType::FatArrow, "=>", 2)
                 } else {
                     self.emit_advance(TokenType::Assign, "=")
                 }
@@ -1018,6 +1021,9 @@ mod tests {
         assert_eq!(types("<<"), vec![TokenType::Shl]);
         assert_eq!(types(">>"), vec![TokenType::Shr]);
         assert_eq!(types("->"), vec![TokenType::Arrow]);
+        assert_eq!(types("=>"), vec![TokenType::FatArrow]);
+        // => 必须整体成词，不能切成 = 与 >
+        assert_eq!(types("=>"), vec![TokenType::FatArrow]);
         assert_eq!(types("++"), vec![TokenType::Inc]);
         assert_eq!(types("--"), vec![TokenType::Dec]);
         assert_eq!(types("+="), vec![TokenType::PlusEq]);

@@ -61,6 +61,34 @@ impl Parser {
         &self.errors
     }
 
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            lexer: self.lexer.clone(),
+            cur: self.cur.clone(),
+            peek: self.peek.clone(),
+            peek2: self.peek2.clone(),
+            peek3: self.peek3.clone(),
+            errors: self.errors.clone(),
+            paren_depth: self.paren_depth,
+            block_depth: self.block_depth,
+            expr_depth: self.expr_depth,
+            implicit_call_ok: self.implicit_call_ok,
+        }
+    }
+
+    fn restore(&mut self, cp: Checkpoint) {
+        self.lexer = cp.lexer;
+        self.cur = cp.cur;
+        self.peek = cp.peek;
+        self.peek2 = cp.peek2;
+        self.peek3 = cp.peek3;
+        self.errors = cp.errors;
+        self.paren_depth = cp.paren_depth;
+        self.block_depth = cp.block_depth;
+        self.expr_depth = cp.expr_depth;
+        self.implicit_call_ok = cp.implicit_call_ok;
+    }
+
     /// 前进一个记号。`paren_depth > 0` 时跳过换行，以支持括号内折行。
     fn next(&mut self) {
         self.cur = std::mem::replace(
@@ -1138,6 +1166,139 @@ impl Parser {
             tags: Vec::new(),
             native: None,
         }))
+    }
+
+    /// 尝试解析箭头 lambda：`(参数) => 表达式`。
+    /// 仅当 `)` 后确为 `=>` 时成功，否则返回 None（调用方据此回溯）。
+    /// 表达式体被包成单条 `返回` 的函数体，复用现有函数值的求值与编译路径。
+    fn try_parse_lambda(&mut self) -> Option<ast::Expr> {
+        if self.cur.type_ != TokenType::LParen {
+            return None;
+        }
+        let pos = self.cur_pos();
+        let params = self.parse_lambda_params()?;
+        // 关键判定：右括号后必须紧跟胖箭头，否则不是 lambda。
+        if self.cur.type_ != TokenType::FatArrow {
+            return None;
+        }
+        self.next();
+        let body_expr = self.parse_expression(LOWEST)?;
+        let body = ast::BlockStmt {
+            pos,
+            statements: vec![Stmt::Return(ast::ReturnStmt {
+                pos,
+                values: vec![body_expr],
+            })],
+        };
+        Some(ast::Expr::Function(ast::FunctionLit {
+            pos,
+            params,
+            body,
+            name: String::new(),
+            name_segments: Vec::new(),
+            connectors: Vec::new(),
+            group_sizes: Vec::new(),
+            signature: String::new(),
+            return_types: Vec::new(),
+            tags: Vec::new(),
+            native: None,
+        }))
+    }
+
+    /// 解析 lambda 参数表，支持两档：
+    /// - 带类型：`(整数 x, 字符串 y)`，复用类型在前的规则；
+    /// - 裸标识符：`(x, y)`，按未标注动态类型（任意）处理。
+    fn parse_lambda_params(&mut self) -> Option<Vec<ast::Parameter>> {
+        if self.cur.type_ != TokenType::LParen {
+            return None;
+        }
+        self.paren_depth += 1;
+        self.next();
+        let mut params: Vec<ast::Parameter> = Vec::new();
+        loop {
+            if self.cur.type_ == TokenType::RParen {
+                self.paren_depth -= 1;
+                self.next();
+                return Some(params);
+            }
+            let param = if is_type_position_token(self.cur.type_) {
+                // 普通标识符既可能是裸参数名 `(x)`，也可能是「类型 名字」里的类型名。
+                // 以前瞻区分：标识符后紧跟 ) 或 , 说明它本身就是裸参数名。
+                let bare_ident = self.cur.type_ == TokenType::Ident
+                    && matches!(self.peek.type_, TokenType::RParen | TokenType::Comma);
+                if bare_ident {
+                    let name = self.cur.literal.clone();
+                    self.next();
+                    ast::Parameter {
+                        name,
+                        type_: DeclType::any(),
+                        variadic: false,
+                        default: None,
+                    }
+                } else {
+                    // 带类型参数：类型在前、名字在后。
+                    let dt = self.parse_type_union();
+                    if dt.is_union() {
+                        let t = self.cur.clone();
+                        self.add_error(
+                            &t,
+                            "lambda 参数不允许匿名联合类型，请先用「定义 类型」起别名",
+                        );
+                        self.paren_depth -= 1;
+                        return None;
+                    }
+                    if self.cur.type_ != TokenType::Ident && self.cur.type_ != TokenType::Self_ {
+                        let t = self.cur.clone();
+                        self.add_error(&t, "类型后应为参数名（标识符）");
+                        self.paren_depth -= 1;
+                        return None;
+                    }
+                    let name = self.cur.literal.clone();
+                    self.next();
+                    ast::Parameter {
+                        name,
+                        type_: dt,
+                        variadic: false,
+                        default: None,
+                    }
+                }
+            } else if self.cur.type_ == TokenType::Ident {
+                // 裸标识符参数：动态类型。
+                let name = self.cur.literal.clone();
+                self.next();
+                ast::Parameter {
+                    name,
+                    type_: DeclType::any(),
+                    variadic: false,
+                    default: None,
+                }
+            } else {
+                let t = self.cur.clone();
+                self.add_error(
+                    &t,
+                    "lambda 参数应为「类型 名字」或裸标识符（如 (整数 x) 或 (x)）",
+                );
+                self.paren_depth -= 1;
+                return None;
+            };
+            params.push(param);
+            match self.cur.type_ {
+                TokenType::Comma => {
+                    self.next();
+                }
+                TokenType::RParen => {
+                    self.paren_depth -= 1;
+                    self.next();
+                    return Some(params);
+                }
+                _ => {
+                    let t = self.cur.clone();
+                    self.add_error(&t, "lambda 参数列表应以 , 分隔或以 ) 结束");
+                    self.paren_depth -= 1;
+                    return None;
+                }
+            }
+        }
     }
 
     fn parse_param_list(&mut self) -> Option<Vec<ast::Parameter>> {
@@ -2464,6 +2625,39 @@ impl Parser {
                     self.next();
                     return self.parse_expression(LOWEST);
                 }
+                // 档位 3：单参数省略括号的 lambda，`x => 表达式`。
+                // 仅当标识符后紧跟胖箭头时成立，普通标识符表达式不受影响。
+                if self.peek.type_ == TokenType::FatArrow {
+                    let name = self.cur.literal.clone();
+                    self.next(); // 吃掉标识符
+                    self.next(); // 吃掉 =>
+                    let body_expr = self.parse_expression(LOWEST)?;
+                    let body = ast::BlockStmt {
+                        pos,
+                        statements: vec![Stmt::Return(ast::ReturnStmt {
+                            pos,
+                            values: vec![body_expr],
+                        })],
+                    };
+                    return Some(ast::Expr::Function(ast::FunctionLit {
+                        pos,
+                        params: vec![ast::Parameter {
+                            name,
+                            type_: DeclType::any(),
+                            variadic: false,
+                            default: None,
+                        }],
+                        body,
+                        name: String::new(),
+                        name_segments: Vec::new(),
+                        connectors: Vec::new(),
+                        group_sizes: Vec::new(),
+                        signature: String::new(),
+                        return_types: Vec::new(),
+                        tags: Vec::new(),
+                        native: None,
+                    }));
+                }
                 let name = self.cur.literal.clone();
                 self.next();
                 Some(ast::Expr::Ident(ast::Ident { pos, name }))
@@ -2533,24 +2727,32 @@ impl Parser {
             }
             TokenType::Function => self.parse_function_literal(),
             TokenType::LParen => {
-                self.paren_depth += 1;
-                self.next();
-                let expr = match self.parse_expression(LOWEST) {
-                    Some(e) => e,
-                    None => {
+                // 先尝试按箭头 lambda `(参数) => 表达式` 解析；若 `)` 后不是 =>，
+                // 回溯到起点按普通括号表达式处理。
+                let cp = self.checkpoint();
+                if let Some(lam) = self.try_parse_lambda() {
+                    Some(lam)
+                } else {
+                    self.restore(cp);
+                    self.paren_depth += 1;
+                    self.next();
+                    let expr = match self.parse_expression(LOWEST) {
+                        Some(e) => e,
+                        None => {
+                            self.paren_depth -= 1;
+                            return None;
+                        }
+                    };
+                    if self.cur.type_ != TokenType::RParen {
+                        let t = self.cur.clone();
+                        self.add_error(&t, "缺少右括号 )");
                         self.paren_depth -= 1;
                         return None;
                     }
-                };
-                if self.cur.type_ != TokenType::RParen {
-                    let t = self.cur.clone();
-                    self.add_error(&t, "缺少右括号 )");
                     self.paren_depth -= 1;
-                    return None;
+                    self.next();
+                    Some(expr)
                 }
-                self.paren_depth -= 1;
-                self.next();
-                Some(expr)
             }
             _ => {
                 let t = self.cur.clone();
@@ -2969,6 +3171,22 @@ impl Parser {
 }
 
 // ---------------------------------------------------------------- 自由函数
+
+/// 解析快照：用于在 `( ... ) =>` 箭头 lambda 与普通括号表达式之间做有限回溯。
+/// Lexer 已派生 Clone，故可整体保存/恢复解析现场。
+#[derive(Clone)]
+struct Checkpoint {
+    lexer: Lexer,
+    cur: Token,
+    peek: Token,
+    peek2: Token,
+    peek3: Token,
+    errors: Errors,
+    paren_depth: usize,
+    block_depth: usize,
+    expr_depth: usize,
+    implicit_call_ok: bool,
+}
 
 /// 解析带进制前缀的整数。`base` 为 0 时按 `0b/0o/0x` 自动识别。
 fn parse_int_with_base(lit: &str, base: u32) -> Option<i64> {
@@ -4681,5 +4899,83 @@ mod tests {
         // 阈值内的嵌套（远小于 MAX_EXPR_DEPTH）不应被误伤
         let src = format!("变量 x = {}1{}", "(".repeat(50), ")".repeat(50));
         parse_ok(&src);
+    }
+
+    // ----------------------------------------------------- 箭头 lambda
+
+    #[test]
+    fn lambda带类型参数() {
+        let prog = parse_ok("变量 f = (整数 x) => x * 2");
+        let f = first_function(&prog);
+        assert_eq!(f.params.len(), 1);
+        assert_eq!(f.params[0].name, "x");
+        assert_eq!(f.params[0].type_.0, "整数");
+        assert_eq!(f.body.statements.len(), 1);
+        assert!(matches!(f.body.statements[0], Stmt::Return(_)));
+    }
+
+    #[test]
+    fn lambda裸标识符参数按任意处理() {
+        let prog = parse_ok("变量 f = (x, y) => x + y");
+        let f = first_function(&prog);
+        assert_eq!(f.params.len(), 2);
+        assert_eq!(f.params[0].name, "x");
+        assert!(f.params[0].type_.is_any());
+        assert_eq!(f.params[1].name, "y");
+        assert!(f.params[1].type_.is_any());
+    }
+
+    #[test]
+    fn lambda单参数省括号() {
+        let prog = parse_ok("变量 f = x => x + 1");
+        let f = first_function(&prog);
+        assert_eq!(f.params.len(), 1);
+        assert_eq!(f.params[0].name, "x");
+        assert!(f.params[0].type_.is_any());
+    }
+
+    #[test]
+    fn lambda无参数() {
+        let prog = parse_ok("变量 f = () => 42");
+        let f = first_function(&prog);
+        assert!(f.params.is_empty());
+    }
+
+    #[test]
+    fn lambda混合带类型与裸参() {
+        let prog = parse_ok("变量 f = (整数 a, b) => a + b");
+        let f = first_function(&prog);
+        assert_eq!(f.params[0].type_.0, "整数");
+        assert!(f.params[1].type_.is_any());
+    }
+
+    #[test]
+    fn 普通括号表达式不被误判为lambda() {
+        // 括号内非参数表、且其后不是 =>，必须按括号表达式解析。
+        let prog = parse_ok("变量 x = (1 + 2) * 4");
+        let Stmt::VarDecl(v) = &prog.statements[0] else {
+            panic!("应为变量声明")
+        };
+        assert!(matches!(v.value.as_ref().unwrap(), ast::Expr::Binary(_)));
+    }
+
+    #[test]
+    fn lambda可立即调用() {
+        let prog = parse_ok("变量 y = ((整数 x) => x * x)(9)");
+        let Stmt::VarDecl(v) = &prog.statements[0] else {
+            panic!("应为变量声明")
+        };
+        assert!(matches!(v.value.as_ref().unwrap(), ast::Expr::Call(_)));
+    }
+
+    #[test]
+    fn lambda畸形参数表报错并回退() {
+        // 无法构成合法参数表时整体解析失败（回溯后按括号表达式仍无法成立）。
+        parse_err("变量 f = (整数 | 小数 x) => x");
+    }
+
+    #[test]
+    fn lambda后缺少表达式报错() {
+        parse_err("变量 f = (整数 x) =>");
     }
 }
