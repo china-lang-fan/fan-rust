@@ -1,0 +1,19 @@
+[package]
+name = "fan-hir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "凡语言后端中立的高级中间表示（HIR）：AST 降级与版本化契约（不含执行逻辑）"
+
+[lib]
+name = "fan_hir"
+path = "src/lib.rs"
+
+[dependencies]
+fan-ast = { workspace = true }
+
+# 仅测试期用于把源码解析成 AST，不进入本 crate 的生产依赖图，
+# 因此不破坏「fan-hir 生产依赖仅 fan-ast」的单向边界。
+[dev-dependencies]
+fan-parser = { workspace = true }

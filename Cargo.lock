@@ -120,6 +120,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fan-hir"
+version = "0.10.0"
+dependencies = [
+ "fan-ast",
+ "fan-parser",
+]
+
+[[package]]
 name = "fan-lexer"
 version = "0.10.0"
 dependencies = [

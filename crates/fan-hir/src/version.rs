@@ -1,0 +1,34 @@
+//! HIR 版本号。
+//!
+//! 三套版本号职责平行、互不混用（见 `language-stability` 规格）：
+//!
+//! - **语言契约版本**：管对外语言接口的稳定性（FROZEN/EVOLVING）。
+//! - **`HirVersion`（本模块）**：管 HIR 数据结构自身的兼容性。
+//! - **`BYTECODE_VERSION`**：管字节码产物的兼容（魔数 + 版本头）。
+//!
+//! H1 阶段 HIR 仅在内存中传递、不做序列化，版本号先作为常量与未来序列化的
+//! 兼容锚点：结构不兼容变更提升 `major`，仅追加节点的兼容变更提升 `minor`。
+
+/// HIR 结构版本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HirVersion {
+    /// 主版本：HIR 结构不兼容变更时递增。
+    pub major: u16,
+    /// 次版本：仅追加节点、向后兼容时递增。
+    pub minor: u16,
+}
+
+impl HirVersion {
+    pub const fn new(major: u16, minor: u16) -> Self {
+        HirVersion { major, minor }
+    }
+}
+
+impl std::fmt::Display for HirVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+/// 当前 HIR 版本。H1 最小垂直切片，从 `0.1` 起。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 1);

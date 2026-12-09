@@ -16,6 +16,7 @@ members = [
     "crates/fan-code",
     "crates/fan-vm",
     "crates/fan-derive",
+    "crates/fan-hir",
 ]
 
 [workspace.package]
@@ -39,6 +40,7 @@ fan-mod = { path = "crates/fan-mod" }
 fan-code = { path = "crates/fan-code" }
 fan-vm = { path = "crates/fan-vm" }
 fan-derive = { path = "crates/fan-derive" }
+fan-hir = { path = "crates/fan-hir" }
 
 thiserror = "1"
 serde = { version = "1", features = ["derive"] }

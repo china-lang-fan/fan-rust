@@ -1,0 +1,242 @@
+//! AST → HIR 降级器。
+//!
+//! H1 仅覆盖 FROZEN 最小切片：顶层函数声明（可被可见性包裹）、返回语句、
+//! 表达式语句、整数字面量与普通（非分段）函数调用。命中任何 EVOLVING 或
+//! 切片外构造时返回 [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
+
+use fan_ast::expr::{Expr, FunctionLit};
+use fan_ast::stmt::Stmt;
+use fan_ast::Program;
+
+use crate::error::LowerError;
+use crate::node::{HirExpr, HirFunction, HirParam, HirProgram, HirStmt};
+
+/// 降级结果别名。
+pub type LowerResult<T> = Result<T, LowerError>;
+
+/// 把一份 AST 程序降级为 HIR 程序。
+pub fn lower_program(program: &Program) -> LowerResult<HirProgram> {
+    let mut functions = Vec::new();
+    for stmt in &program.statements {
+        if let Some(func) = lower_top_level(stmt)? {
+            functions.push(func);
+        }
+    }
+    Ok(HirProgram { functions })
+}
+
+/// 降级顶层语句：仅接受（可见性包裹的）函数声明，其余顶层构造拒绝。
+/// 返回 `None` 保留给未来合法但 H1 不收集的顶层项；当前所有非函数项均报错。
+fn lower_top_level(stmt: &Stmt) -> LowerResult<Option<HirFunction>> {
+    match stmt {
+        Stmt::VarDecl(decl) => match &decl.value {
+            Some(Expr::Function(func)) => Ok(Some(lower_function(&decl.name, func)?)),
+            Some(other) => Err(LowerError::unsupported(
+                other.pos(),
+                stmt_name(stmt),
+                "H1 顶层仅支持函数声明，带初值的变量声明暂不支持",
+            )),
+            None => Err(LowerError::unsupported(
+                decl.pos,
+                "Stmt::VarDecl",
+                "H1 顶层仅支持函数声明，无初值变量声明暂不支持",
+            )),
+        },
+        // 穿透 `公开`/`私有` 包裹，校验被修饰的确实是函数声明。
+        Stmt::Visibility(v) => lower_top_level(&v.inner),
+        other => Err(LowerError::unsupported(
+            other.pos(),
+            stmt_name(other),
+            "H1 顶层仅支持函数声明，该语句构造暂不支持（或属演进中特性）",
+        )),
+    }
+}
+
+/// 降级一个函数字面量为 HIR 函数。
+fn lower_function(name: &str, func: &FunctionLit) -> LowerResult<HirFunction> {
+    // 原生绑定函数属 FFI/宿主契约面，H1 不建模。
+    if func.native.is_some() {
+        return Err(LowerError::unsupported(
+            func.pos,
+            "FunctionLit.native",
+            "带 原生(\"...\") 绑定的函数属宿主契约面，H1 暂不支持",
+        ));
+    }
+    // 分段（mixfix）函数属 EVOLVING 的高级分派面。
+    if func.is_segmented() {
+        return Err(LowerError::unsupported(
+            func.pos,
+            "FunctionLit(segmented)",
+            "分段/混fix 函数属演进中的高级分派，H1 暂不支持",
+        ));
+    }
+
+    let mut params = Vec::with_capacity(func.params.len());
+    for p in &func.params {
+        if p.default.is_some() {
+            return Err(LowerError::unsupported(
+                func.pos,
+                "Parameter.default",
+                "带默认值的参数 H1 暂不支持",
+            ));
+        }
+        params.push(HirParam {
+            name: p.name.clone(),
+            type_name: p.type_.0.clone(),
+            variadic: p.variadic,
+        });
+    }
+
+    let body = lower_block(&func.body.statements)?;
+    let return_types = func.return_types.iter().map(|t| t.0.clone()).collect();
+
+    Ok(HirFunction {
+        name: name.to_string(),
+        params,
+        body,
+        return_types,
+        pos: func.pos,
+    })
+}
+
+/// 降级函数体语句序列。
+fn lower_block(statements: &[Stmt]) -> LowerResult<Vec<HirStmt>> {
+    statements.iter().map(lower_stmt).collect()
+}
+
+/// 降级单条语句。
+fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
+    match stmt {
+        Stmt::Return(ret) => {
+            let values = ret
+                .values
+                .iter()
+                .map(lower_expr)
+                .collect::<LowerResult<Vec<_>>>()?;
+            Ok(HirStmt::Return(values, ret.pos))
+        }
+        Stmt::Expr(e) => Ok(HirStmt::Expr(lower_expr(&e.expr)?)),
+        other => Err(LowerError::unsupported(
+            other.pos(),
+            stmt_name(other),
+            "H1 函数体仅支持 返回 语句与表达式语句，该语句暂不支持（若为 启动 则属演进中的并发调度面）",
+        )),
+    }
+}
+
+/// 降级表达式。
+fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
+    match expr {
+        Expr::Integer(lit) => Ok(HirExpr::Int(lit.value, lit.pos)),
+        Expr::Call(call) => {
+            // 分段/混fix 调用：mixfix 非空即属 EVOLVING，拒绝当普通调用降级。
+            if call.mixfix.is_some() {
+                return Err(LowerError::unsupported(
+                    call.pos,
+                    "Expr::Call(mixfix)",
+                    "分段/混fix 调用属演进中的高级分派，H1 暂不支持",
+                ));
+            }
+            // H1 仅接受标识符 callee；成员调用、匿名调用等暂不支持。
+            let name = match &*call.callee {
+                Expr::Ident(id) => id.name.clone(),
+                other => {
+                    return Err(LowerError::unsupported(
+                        other.pos(),
+                        "CallExpr.callee",
+                        "H1 仅支持按名字的普通函数调用，成员/复合 callee 暂不支持",
+                    ));
+                }
+            };
+            let args = call
+                .args
+                .iter()
+                .map(lower_expr)
+                .collect::<LowerResult<Vec<_>>>()?;
+            Ok(HirExpr::Call {
+                name,
+                args,
+                pos: call.pos,
+            })
+        }
+        // 并发派生属 EVOLVING，给出明确原因。
+        Expr::Spawn(inner) => Err(LowerError::unsupported(
+            inner.pos(),
+            "Expr::Spawn",
+            "启动 派生协程属演进中的并发调度面，H1 暂不支持",
+        )),
+        other => Err(LowerError::unsupported(
+            other.pos(),
+            expr_name(other),
+            "该表达式构造不在 H1 最小切片内，暂不支持",
+        )),
+    }
+}
+
+/// 取语句变体名用于诊断。
+fn stmt_name(stmt: &Stmt) -> &'static str {
+    match stmt {
+        Stmt::VarDecl(_) => "Stmt::VarDecl",
+        Stmt::Assign(_) => "Stmt::Assign",
+        Stmt::CompoundAssign(_) => "Stmt::CompoundAssign",
+        Stmt::MultiDecl(_) => "Stmt::MultiDecl",
+        Stmt::MultiAssign(_) => "Stmt::MultiAssign",
+        Stmt::Expr(_) => "Stmt::Expr",
+        Stmt::Block(_) => "Stmt::Block",
+        Stmt::If(_) => "Stmt::If",
+        Stmt::Switch(_) => "Stmt::Switch",
+        Stmt::While(_) => "Stmt::While",
+        Stmt::Repeat(_) => "Stmt::Repeat",
+        Stmt::Times(_) => "Stmt::Times",
+        Stmt::ForEach(_) => "Stmt::ForEach",
+        Stmt::Break(_) => "Stmt::Break",
+        Stmt::Continue(_) => "Stmt::Continue",
+        Stmt::Return(_) => "Stmt::Return",
+        Stmt::Defer(_) => "Stmt::Defer",
+        Stmt::Spawn(_) => "Stmt::Spawn",
+        Stmt::Import(_) => "Stmt::Import",
+        Stmt::Visibility(_) => "Stmt::Visibility",
+        Stmt::Class(_) => "Stmt::Class",
+        Stmt::MethodDef(_) => "Stmt::MethodDef",
+        Stmt::Interface(_) => "Stmt::Interface",
+        Stmt::TypeDef(_) => "Stmt::TypeDef",
+        Stmt::FieldAssign(_) => "Stmt::FieldAssign",
+        Stmt::IndexAssign(_) => "Stmt::IndexAssign",
+    }
+}
+
+/// 取表达式变体名用于诊断。
+fn expr_name(expr: &Expr) -> &'static str {
+    match expr {
+        Expr::Integer(_) => "Expr::Integer",
+        Expr::Float(_) => "Expr::Float",
+        Expr::Str(_) => "Expr::Str",
+        Expr::InterpStr(_) => "Expr::InterpStr",
+        Expr::Char(_) => "Expr::Char",
+        Expr::Bool(_) => "Expr::Bool",
+        Expr::Nil(_) => "Expr::Nil",
+        Expr::Ident(_) => "Expr::Ident",
+        Expr::Unary(_) => "Expr::Unary",
+        Expr::Binary(_) => "Expr::Binary",
+        Expr::Ternary(_) => "Expr::Ternary",
+        Expr::Update(_) => "Expr::Update",
+        Expr::MaybeCall(_) => "Expr::MaybeCall",
+        Expr::Call(_) => "Expr::Call",
+        Expr::Index(_) => "Expr::Index",
+        Expr::Slice(_) => "Expr::Slice",
+        Expr::Member(_) => "Expr::Member",
+        Expr::ImplicitReceiverCall(_) => "Expr::ImplicitReceiverCall",
+        Expr::Array(_) => "Expr::Array",
+        Expr::Dict(_) => "Expr::Dict",
+        Expr::Spread(_) => "Expr::Spread",
+        Expr::Tuple(_) => "Expr::Tuple",
+        Expr::Function(_) => "Expr::Function",
+        Expr::Composite(_) => "Expr::Composite",
+        Expr::TypeTest(_) => "Expr::TypeTest",
+        Expr::TypeCast(_) => "Expr::TypeCast",
+        Expr::Check(_) => "Expr::Check",
+        Expr::Through(_) => "Expr::Through",
+        Expr::Tag(_) => "Expr::Tag",
+        Expr::Spawn(_) => "Expr::Spawn",
+    }
+}
