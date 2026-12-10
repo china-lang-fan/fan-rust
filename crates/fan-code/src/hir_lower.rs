@@ -304,12 +304,69 @@ impl LowerCtx {
                 ctx.continues.push(builder.emit(Opcode::Jump(0)));
                 Ok(())
             }
+            HirStmt::Times {
+                count,
+                body,
+                pos: _,
+            } => self.lower_times(count, body, builder, scope),
             HirStmt::Switch {
                 subject,
                 branches,
                 pos: _,
             } => self.lower_switch(subject, branches, builder, scope),
         }
+    }
+
+    /// 降级 `重复 N 次`：计数存入当前作用域的隐藏槽，每轮 `<=0` 判断、`-1` 递减
+    /// （与 AST 直降 compile_times 逐指令同构，不额外 push 作用域、不新增 opcode）。
+    fn lower_times(
+        &mut self,
+        count: &HirExpr,
+        body: &[HirStmt],
+        builder: &mut ChunkBuilder,
+        scope: &mut ScopeTracker,
+    ) -> HirLowerResult<()> {
+        // 次数只求值一次，存入当前作用域的固定名隐藏槽（对用户不可见）。
+        self.lower_expr(count, builder, scope)?;
+        let counter = scope.declare("__times_counter__");
+        builder.emit(Opcode::StoreLocal(counter));
+
+        let loop_start = builder.code_len();
+        self.loops.push(LoopCtx {
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+        // 退出判断：counter <= 0。
+        builder.emit(Opcode::LoadLocal(counter));
+        let zero = builder.add_constant(ConstValue::Int(0));
+        builder.emit(Opcode::Const(zero));
+        let le_op = builder.add_constant(ConstValue::Str("小于等于".to_string()));
+        builder.emit(Opcode::BinOp(le_op));
+        let exit = builder.emit(Opcode::JumpIfTrue(0));
+        builder.emit(Opcode::Pop);
+
+        self.lower_block(body, builder, scope)?;
+
+        // 递减：counter = counter - 1。
+        builder.emit(Opcode::LoadLocal(counter));
+        let one = builder.add_constant(ConstValue::Int(1));
+        builder.emit(Opcode::Const(one));
+        let sub_op = builder.add_constant(ConstValue::Str("减".to_string()));
+        builder.emit(Opcode::BinOp(sub_op));
+        builder.emit(Opcode::StoreLocal(counter));
+        builder.emit(Opcode::Jump(loop_start as u32));
+
+        builder.patch_jump(exit);
+        builder.emit(Opcode::Pop); // 退出时弹出条件真值
+        let after_pop = builder.code_len();
+        let ctx = self.loops.pop().expect("循环上下文存在");
+        for jump in ctx.continues {
+            builder.patch_jump_to(jump, loop_start);
+        }
+        for jump in ctx.breaks {
+            builder.patch_jump_to(jump, after_pop);
+        }
+        Ok(())
     }
 
     /// 降级 `判断`：subject 只求值一次存入合成槽，三类分支翻译为线性分支链
@@ -989,5 +1046,93 @@ mod tests {
             hir_err.contains("判断 值匹配分支缺少匹配对象"),
             "实际错误：{hir_err}"
         );
+    }
+
+    #[test]
+    fn 定次循环字面量次数对拍() {
+        let source = "\
+定义 函数 数到五() -> 整数
+    变量 和 = 0
+    重复 5 次
+        和 = 和 + 1
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 次数为标识符与表达式对拍() {
+        let source = "\
+定义 函数 计次(整数 上限) -> 整数
+    变量 和 = 0
+    重复 上限 次
+        和 = 和 + 1
+    结束
+    重复 上限 加 1 次
+        和 = 和 + 1
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn times内break与continue对拍() {
+        let source = "\
+定义 函数 跳次(整数 上限) -> 整数
+    变量 和 = 0
+    变量 计数 = 0
+    重复 上限 次
+        计数 = 计数 + 1
+        如果 计数 等于 2 那么
+            继续
+        结束
+        如果 计数 大于 4 那么
+            跳出
+        结束
+        和 = 和 + 计数
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 嵌套times同名计数器独立槽对拍() {
+        let source = "\
+定义 函数 嵌套() -> 整数
+    变量 和 = 0
+    重复 3 次
+        重复 2 次
+            和 = 和 + 1
+        结束
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 零次与非正次数首判即退对拍() {
+        // 注：负数字面量 `-3` 解析为 Expr::Unary，尚未纳入 HIR 切片，
+        // 这里用次数 0 与「甲 减 100」这类求值为非正的二元表达式覆盖首判即退。
+        let source = "\
+定义 函数 边界(整数 甲) -> 整数
+    变量 和 = 0
+    重复 0 次
+        和 = 和 + 100
+    结束
+    重复 甲 减 100 次
+        和 = 和 + 1
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
     }
 }

@@ -8,8 +8,8 @@
 //!   不区分 core 原生与用户函数。
 //! - **携带源码位置**：所有节点保留 [`fan_ast::Position`]，为诊断与 LSP 留痕。
 //! - 当前覆盖切片：顶层函数、整数字面量、普通调用、返回/表达式语句、局部声明/赋值、
-//!   控制流（Block/If/While/Repeat/Break/Continue）、Switch 多分支判断与二元运算
-//!   （含短路逻辑）。Times/ForEach、Unary 及其余构造仍由降级器 fail-fast 拒绝。
+//!   控制流（Block/If/While/Repeat/Times/Break/Continue）、Switch 多分支判断与二元运算
+//!   （含短路逻辑）。ForEach、Unary 及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -115,6 +115,18 @@ pub enum HirStmt {
     Break(Position),
     /// `继续`：进入最内层循环的下一轮。
     Continue(Position),
+    /// 定次循环 `重复 N 次 ... 结束`。
+    ///
+    /// 隐藏计数器、`<=0` 退出判断与 `-1` 递减均属后端降级细节，
+    /// HIR 仅保留次数表达式与循环体。
+    Times {
+        /// 次数表达式（运行期须求值为整数）。
+        count: HirExpr,
+        /// 循环体语句序列。
+        body: Vec<HirStmt>,
+        /// 语句位置。
+        pos: Position,
+    },
     /// 多分支判断 `判断 [subject] ... 结束`。
     ///
     /// subject 只求值一次的缓存、`等于` 比较与跳转回填均属后端降级细节，

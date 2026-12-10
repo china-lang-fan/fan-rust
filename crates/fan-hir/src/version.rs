@@ -39,4 +39,5 @@ impl std::fmt::Display for HirVersion {
 ///   `HirBranch` 与 `Binary` 表达式，仍为兼容追加，major 不变。
 /// - `0.4`（H2-2 判断档）：minor 追加 `Switch` 语句、`HirSwitchBranch` 与
 ///   `HirSwitchKind`（守卫/值匹配/默认三态），major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 4);
+/// - `0.5`（H2-2 计数循环档）：minor 追加 `Times` 定次循环语句，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 5);

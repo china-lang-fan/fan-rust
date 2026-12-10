@@ -2,8 +2,8 @@
 //!
 //! 覆盖切片：顶层函数声明（可被可见性包裹）、模块入口语句、局部声明/赋值、
 //! 标识符引用、返回语句、表达式语句、整数字面量、普通（非分段）函数调用、
-//! 二元运算（含短路逻辑）、控制流（Block/If/While/Repeat/Break/Continue）与
-//! Switch 多分支判断。命中任何 EVOLVING 或切片外构造（Times/ForEach、Unary 等）时返回
+//! 二元运算（含短路逻辑）、控制流（Block/If/While/Repeat/Times/Break/Continue）与
+//! Switch 多分支判断。命中任何 EVOLVING 或切片外构造（ForEach、Unary 等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
@@ -217,6 +217,11 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
         // 由后端 lower_hir 在循环栈为空时报错（与 AST 直降同文）。
         Stmt::Break(b) => Ok(HirStmt::Break(b.pos)),
         Stmt::Continue(c) => Ok(HirStmt::Continue(c.pos)),
+        Stmt::Times(t) => Ok(HirStmt::Times {
+            count: lower_expr(&t.count)?,
+            body: lower_block(&t.body.statements)?,
+            pos: t.pos,
+        }),
         Stmt::Switch(switch) => {
             let subject = match &switch.subject {
                 Some(expr) => Some(lower_expr(expr)?),

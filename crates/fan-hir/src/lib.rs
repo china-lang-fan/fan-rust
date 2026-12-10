@@ -49,9 +49,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点四() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 4));
-        assert_eq!(HIR_VERSION.to_string(), "0.4");
+    fn 初始版本为零点五() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 5));
+        assert_eq!(HIR_VERSION.to_string(), "0.5");
     }
 
     #[test]
@@ -309,29 +309,58 @@ mod tests {
     }
 
     #[test]
-    fn 专用循环仍显式报错() {
-        let cases = [
-            "\
-定义 函数 测次数()
-    重复 3 次
-        print(1)
-    结束
-结束
-",
-            "\
+    fn 遍历循环仍显式报错() {
+        let cases = ["\
 定义 函数 测遍历(数组 数据)
     遍历 数据 中的 元素
         print(元素)
     结束
 结束
-",
-        ];
+"];
         for source in cases {
             let (program, errors) = parse_program(source);
             assert!(errors.is_empty(), "{errors:?}");
-            let err = lower_program(&program).expect_err("Times/ForEach 应被拒绝");
+            let err = lower_program(&program).expect_err("ForEach 应被拒绝");
             assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
         }
+    }
+
+    #[test]
+    fn 降级计数循环为结构化times节点() {
+        let source = "\
+定义 函数 计次(整数 上限) -> 整数
+    变量 和 = 0
+    重复 5 次
+        和 = 和 + 1
+    结束
+    重复 上限 加 1 次
+        变量 内 = 1
+        和 = 和 + 内
+    结束
+    返回 和
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        // 第二条（Let 之后）是字面量次数的 Times。
+        match &func.body[1] {
+            HirStmt::Times { count, body, .. } => {
+                assert!(matches!(count, HirExpr::Int(5, _)));
+                assert_eq!(body.len(), 1);
+            }
+            other => panic!("应为 Times，实际 {other:?}"),
+        }
+        // 第三条是表达式次数（Binary）的 Times，HIR 不预求值、不含计数器细节。
+        match &func.body[2] {
+            HirStmt::Times { count, body, .. } => {
+                assert!(matches!(count, HirExpr::Binary { .. }));
+                assert_eq!(body.len(), 2, "循环体应承载两条语句");
+            }
+            other => panic!("应为 Times，实际 {other:?}"),
+        }
+        // 节点不内嵌计数器名/槽位：HIR 文本中不应出现合成计数器。
+        let dbg = format!("{:?}", hir);
+        assert!(!dbg.contains("__times_counter__"), "HIR 不应含隐藏计数器名");
     }
 
     #[test]
