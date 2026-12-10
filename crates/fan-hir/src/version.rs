@@ -30,5 +30,9 @@ impl std::fmt::Display for HirVersion {
     }
 }
 
-/// 当前 HIR 版本。H1 最小垂直切片，从 `0.1` 起。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 1);
+/// 当前 HIR 版本。
+///
+/// - `0.1`（H1）：最小垂直切片（Int/Call/Return/Expr + 顶层函数）。
+/// - `0.2`（H2-1）：minor 追加 `Ident` 表达式与 `Let`/`Assign` 语句、模块入口 entry，
+///   仅追加节点、不改既有语义，故 major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 2);

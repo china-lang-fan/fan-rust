@@ -1,8 +1,9 @@
 //! AST → HIR 降级器。
 //!
-//! H1 仅覆盖 FROZEN 最小切片：顶层函数声明（可被可见性包裹）、返回语句、
-//! 表达式语句、整数字面量与普通（非分段）函数调用。命中任何 EVOLVING 或
-//! 切片外构造时返回 [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
+//! 覆盖 FROZEN 切片：顶层函数声明（可被可见性包裹）、模块入口语句、局部声明/赋值、
+//! 标识符引用、返回语句、表达式语句、整数字面量与普通（非分段）函数调用。
+//! 命中任何 EVOLVING 或切片外构造时返回 [`LowerError::UnsupportedConstruct`]，
+//! fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
 use fan_ast::stmt::Stmt;
@@ -17,39 +18,59 @@ pub type LowerResult<T> = Result<T, LowerError>;
 /// 把一份 AST 程序降级为 HIR 程序。
 pub fn lower_program(program: &Program) -> LowerResult<HirProgram> {
     let mut functions = Vec::new();
+    let mut entry = Vec::new();
     for stmt in &program.statements {
-        if let Some(func) = lower_top_level(stmt)? {
-            functions.push(func);
-        }
+        lower_top_level(stmt, &mut functions, &mut entry)?;
     }
-    Ok(HirProgram { functions })
+    Ok(HirProgram { entry, functions })
 }
 
-/// 降级顶层语句：仅接受（可见性包裹的）函数声明，其余顶层构造拒绝。
-/// 返回 `None` 保留给未来合法但 H1 不收集的顶层项；当前所有非函数项均报错。
-fn lower_top_level(stmt: &Stmt) -> LowerResult<Option<HirFunction>> {
+/// 降级顶层语句：函数声明收集进 `functions`，其余受支持语句进入模块入口 `entry`。
+fn lower_top_level(
+    stmt: &Stmt,
+    functions: &mut Vec<HirFunction>,
+    entry: &mut Vec<HirStmt>,
+) -> LowerResult<()> {
     match stmt {
         Stmt::VarDecl(decl) => match &decl.value {
-            Some(Expr::Function(func)) => Ok(Some(lower_function(&decl.name, func)?)),
-            Some(other) => Err(LowerError::unsupported(
-                other.pos(),
-                stmt_name(stmt),
-                "H1 顶层仅支持函数声明，带初值的变量声明暂不支持",
-            )),
+            Some(Expr::Function(func)) => {
+                functions.push(lower_function(&decl.name, func)?);
+                Ok(())
+            }
+            // 顶层非函数变量声明：作为模块入口的局部声明。
+            Some(_) => {
+                entry.push(lower_var_decl(decl)?);
+                Ok(())
+            }
             None => Err(LowerError::unsupported(
                 decl.pos,
                 "Stmt::VarDecl",
-                "H1 顶层仅支持函数声明，无初值变量声明暂不支持",
+                "无初值变量声明暂不支持",
             )),
         },
-        // 穿透 `公开`/`私有` 包裹，校验被修饰的确实是函数声明。
-        Stmt::Visibility(v) => lower_top_level(&v.inner),
+        // 穿透 `公开`/`私有` 包裹。
+        Stmt::Visibility(v) => lower_top_level(&v.inner, functions, entry),
+        // 模块入口允许的普通语句。
+        Stmt::Assign(_) | Stmt::Expr(_) | Stmt::Return(_) => {
+            entry.push(lower_stmt(stmt)?);
+            Ok(())
+        }
         other => Err(LowerError::unsupported(
             other.pos(),
             stmt_name(other),
-            "H1 顶层仅支持函数声明，该语句构造暂不支持（或属演进中特性）",
+            "该顶层构造暂不支持（或属演进中特性）",
         )),
     }
+}
+
+/// 把一个非函数的 `变量/定义` 声明降级为 `Let`。
+fn lower_var_decl(decl: &fan_ast::stmt::VarDecl) -> LowerResult<HirStmt> {
+    let value = lower_expr(decl.value.as_ref().expect("已确认带初值"))?;
+    Ok(HirStmt::Let {
+        name: decl.name.clone(),
+        value,
+        pos: decl.pos,
+    })
 }
 
 /// 降级一个函数字面量为 HIR 函数。
@@ -116,10 +137,26 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             Ok(HirStmt::Return(values, ret.pos))
         }
         Stmt::Expr(e) => Ok(HirStmt::Expr(lower_expr(&e.expr)?)),
+        // 函数体内的局部声明。
+        Stmt::VarDecl(decl) => {
+            if decl.value.is_none() {
+                return Err(LowerError::unsupported(
+                    decl.pos,
+                    "Stmt::VarDecl",
+                    "无初值局部声明暂不支持",
+                ));
+            }
+            lower_var_decl(decl)
+        }
+        Stmt::Assign(a) => Ok(HirStmt::Assign {
+            name: a.name.clone(),
+            value: lower_expr(&a.value)?,
+            pos: a.pos,
+        }),
         other => Err(LowerError::unsupported(
             other.pos(),
             stmt_name(other),
-            "H1 函数体仅支持 返回 语句与表达式语句，该语句暂不支持（若为 启动 则属演进中的并发调度面）",
+            "该语句暂不支持（若为 启动 则属演进中的并发调度面）",
         )),
     }
 }
@@ -128,6 +165,10 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
 fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
     match expr {
         Expr::Integer(lit) => Ok(HirExpr::Int(lit.value, lit.pos)),
+        Expr::Ident(id) => Ok(HirExpr::Ident {
+            name: id.name.clone(),
+            pos: id.pos,
+        }),
         Expr::Call(call) => {
             // 分段/混fix 调用：mixfix 非空即属 EVOLVING，拒绝当普通调用降级。
             if call.mixfix.is_some() {

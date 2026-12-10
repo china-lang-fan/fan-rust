@@ -96,6 +96,8 @@ name = "fan-code"
 version = "0.10.0"
 dependencies = [
  "fan-ast",
+ "fan-hir",
+ "fan-parser",
 ]
 
 [[package]]

@@ -13,6 +13,7 @@ pub mod artifact;
 pub mod chunk;
 pub mod compiler;
 pub mod disasm;
+pub mod hir_lower;
 pub mod opcode;
 pub mod serialize;
 
@@ -22,6 +23,7 @@ pub use chunk::{
     BYTECODE_VERSION, MAGIC, MANIFEST_MARKER,
 };
 pub use disasm::{disassemble, DisasmLine};
+pub use hir_lower::lower_hir;
 pub use opcode::Opcode;
 pub use serialize::{decode_module, encode_module, CodeResult};
 

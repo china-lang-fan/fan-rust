@@ -14,7 +14,9 @@ use fan_ast::Position;
 /// 一个 HIR 程序（对应一个源文件降级后的结果）。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HirProgram {
-    /// 顶层函数集合。H1 只收集函数声明，其余顶层构造由降级器拒绝。
+    /// 模块入口（顶层）语句序列，对应字节码的 entry 块。
+    pub entry: Vec<HirStmt>,
+    /// 顶层函数集合。
     pub functions: Vec<HirFunction>,
 }
 
@@ -44,26 +46,51 @@ pub struct HirParam {
     pub variadic: bool,
 }
 
-/// HIR 语句。H1 仅覆盖返回与表达式语句。
+/// HIR 语句。
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirStmt {
     /// `返回 ...`，支持多返回值。
     Return(Vec<HirExpr>, Position),
     /// 单独的表达式语句。
     Expr(HirExpr),
+    /// 显式局部声明 `变量 名 = 值`（HIR 不预判绑定层级，槽位由后端分配）。
+    Let {
+        /// 被声明的名字。
+        name: String,
+        /// 初值表达式。
+        value: HirExpr,
+        /// 声明位置。
+        pos: Position,
+    },
+    /// 对已声明名字的赋值 `名 = 值`。
+    Assign {
+        /// 被赋值的名字。
+        name: String,
+        /// 值表达式。
+        value: HirExpr,
+        /// 赋值位置。
+        pos: Position,
+    },
 }
 
-/// HIR 表达式。H1 仅覆盖整数字面量与普通函数调用。
+/// HIR 表达式。
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirExpr {
     /// 整数字面量。
     Int(i64, Position),
+    /// 标识符引用（局部/参数/全局名；HIR 只存名字，绑定层级由后端解析）。
+    Ident {
+        /// 名字。
+        name: String,
+        /// 引用位置。
+        pos: Position,
+    },
     /// 普通函数调用 `名字(参数...)`。
     ///
     /// 不标记 callee 是否为原生函数——该判定属于后续名字解析阶段，
     /// HIR 保持后端中立。
     Call {
-        /// 被调用函数名（H1 仅接受标识符 callee）。
+        /// 被调用函数名（H2-1 仅接受标识符 callee）。
         name: String,
         /// 实参表达式。
         args: Vec<HirExpr>,
@@ -77,6 +104,7 @@ impl HirExpr {
     pub fn pos(&self) -> Position {
         match self {
             HirExpr::Int(_, pos) => *pos,
+            HirExpr::Ident { pos, .. } => *pos,
             HirExpr::Call { pos, .. } => *pos,
         }
     }

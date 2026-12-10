@@ -4,7 +4,8 @@
 //! 覆盖最小命令式子集：字面量、变量、运算、if/while、普通函数与原生调用；
 //! 闭包、对象系统、标签、defer 等在后续里程碑逐步加入。
 
-mod scope;
+// 供并行的 HIR 降级器（hir_lower）复用同一套槽位分配规则，保持两路径一致。
+pub(crate) mod scope;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

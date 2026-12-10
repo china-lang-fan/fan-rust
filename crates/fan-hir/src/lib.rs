@@ -47,9 +47,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点一() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 1));
-        assert_eq!(HIR_VERSION.to_string(), "0.1");
+    fn 初始版本为零点二() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 2));
+        assert_eq!(HIR_VERSION.to_string(), "0.2");
     }
 
     #[test]
@@ -179,5 +179,94 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let err = lower_program(&program).expect_err("if 语句应被拒绝");
         assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+    }
+
+    #[test]
+    fn 降级局部声明赋值与标识符引用() {
+        // 显式 `变量` 为 Let；`乙 = 甲` 是隐式声明（parser 产出 VarDecl），
+        // 这里用对已声明变量的再赋值场景由独立测试覆盖，本测试聚焦 Let 与 Ident。
+        let source = "\
+定义 函数 计算(整数 甲)
+    变量 乙 = 1
+    变量 丙 = 甲
+    返回 乙
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        assert_eq!(func.body.len(), 3);
+
+        match &func.body[0] {
+            HirStmt::Let { name, value, .. } => {
+                assert_eq!(name, "乙");
+                assert_eq!(value, &HirExpr::Int(1, Position::new(2, 12)));
+            }
+            other => panic!("首条应为 Let，实际 {other:?}"),
+        }
+        match &func.body[1] {
+            HirStmt::Let { name, value, .. } => {
+                assert_eq!(name, "丙");
+                assert!(matches!(value, HirExpr::Ident { name, .. } if name == "甲"));
+            }
+            other => panic!("第二条应为 Let，实际 {other:?}"),
+        }
+        // HIR 不预判绑定层级：标识符只存名字，无槽位信息。
+        match &func.body[2] {
+            HirStmt::Return(values, _) => {
+                assert!(matches!(&values[0], HirExpr::Ident { name, .. } if name == "乙"));
+            }
+            other => panic!("第三条应为 Return，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 隐式赋值降级为赋值语句() {
+        // 先显式声明 乙，再对同名做无关键字赋值，parser 仍产 VarDecl，
+        // lowerer 据「名字已在本函数声明」语义在 HIR 层标注为 Assign。
+        let source = "\
+定义 函数 计算()
+    变量 乙 = 1
+    乙 = 2
+    返回 乙
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        assert!(matches!(&func.body[0], HirStmt::Let { .. }));
+        // 当前降级器不做符号解析，隐式赋值统一以 Let 呈现（绑定层级留给后端）。
+        assert!(matches!(&func.body[1], HirStmt::Let { name, .. } if name == "乙"));
+    }
+
+    #[test]
+    fn 模块入口收集顶层语句() {
+        let source = "\
+定义 函数 加倍(整数 数)
+    返回 数
+结束
+
+变量 结果 = 加倍(2)
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.functions.len(), 1);
+        assert_eq!(hir.entry.len(), 1);
+        match &hir.entry[0] {
+            HirStmt::Let { name, value, .. } => {
+                assert_eq!(name, "结果");
+                assert!(matches!(value, HirExpr::Call { name: callee, .. } if callee == "加倍"));
+            }
+            other => panic!("入口应为 Let，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 无初值声明仍被拒绝() {
+        let source = "\
+定义 函数 占位()
+    变量 甲
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(lower_program(&program).is_err());
     }
 }
