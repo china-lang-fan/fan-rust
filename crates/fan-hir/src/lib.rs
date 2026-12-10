@@ -49,9 +49,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点八() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 8));
-        assert_eq!(HIR_VERSION.to_string(), "0.8");
+    fn 初始版本为零点九() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 9));
+        assert_eq!(HIR_VERSION.to_string(), "0.9");
     }
 
     #[test]
@@ -394,21 +394,26 @@ mod tests {
     }
 
     #[test]
-    fn 数组字面量作为遍历对象仍被拒() {
-        // 数组字面量 Expr::Array 尚未纳入 HIR 表达式切片，整段降级 fail-fast。
+    fn 数组字面量作为遍历对象已纳管() {
+        // 复合量档后数组字面量可降级，ForEach iterable 为 Array 时整段成功。
         let source = "\
 定义 函数 字面量遍历() -> 整数
     变量 和 = 0
-    遍历 [1、2、3] 中的 元素
+    遍历 [1, 2, 3] 中的 元素
         和 = 和 + 元素
     结束
     返回 和
 结束
 ";
-        let (program, errors) = parse_program(source);
-        assert!(errors.is_empty(), "{errors:?}");
-        let err = lower_program(&program).expect_err("数组字面量 iterable 应被拒绝");
-        assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        // 第一条是 Let，第二条 ForEach 的 iterable 应为 Array。
+        match &func.body[1] {
+            HirStmt::ForEach { iterable, .. } => {
+                assert!(matches!(iterable, HirExpr::Array { .. }));
+            }
+            other => panic!("应为 ForEach，实际 {other:?}"),
+        }
     }
 
     #[test]
@@ -501,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn 插值字符串与切片表达式仍显式报错() {
+    fn 插值字符串与类型测试仍显式报错() {
         let cases = [
             "\
 定义 函数 插值(整数 甲) -> 字符串
@@ -509,8 +514,8 @@ mod tests {
 结束
 ",
             "\
-定义 函数 切片(数组 甲) -> 数组
-    返回 甲[1:3]
+定义 函数 类型判断(任意 甲) -> 布尔
+    返回 甲 是 整数
 结束
 ",
         ];
@@ -619,6 +624,160 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let err = lower_program(&program).expect_err("Index-callee 调用应被拒绝");
         assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+    }
+
+    #[test]
+    fn 降级数组字典元组切片为结构化节点() {
+        let source = "\
+定义 函数 复合面(数组 旧表, 整数 甲) -> 整数
+    变量 空表 = []
+    变量 数表 = [1, 2, 3]
+    变量 展表 = [0, ...旧表, 4]
+    变量 映表 = {\"名\": \"凡\", \"值\": 甲}
+    变量 展映 = {...映表, \"x\": 1}
+    变量 双甲, 双乙 = 1, 2
+    变量 片段 = 旧表[1:3]
+    变量 半片 = 旧表[:2]
+    返回 甲
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        // body[0] 空数组：elements 为空。
+        match &func.body[0] {
+            HirStmt::Let { value, .. } => match value {
+                HirExpr::Array { elements, .. } => assert!(elements.is_empty()),
+                other => panic!("应为空 Array，实际 {other:?}"),
+            },
+            other => panic!("应为 Let，实际 {other:?}"),
+        }
+        // body[2] 含展开数组：中间元素为 HirExpr::Spread。
+        match &func.body[2] {
+            HirStmt::Let { value, .. } => match value {
+                HirExpr::Array { elements, .. } => {
+                    assert_eq!(elements.len(), 3);
+                    assert!(matches!(elements[1], HirExpr::Spread { .. }));
+                }
+                other => panic!("应为含展开 Array，实际 {other:?}"),
+            },
+            other => panic!("应为 Let，实际 {other:?}"),
+        }
+        // body[3] 普通字典：两对都有 key、spread=false。
+        match &func.body[3] {
+            HirStmt::Let { value, .. } => match value {
+                HirExpr::Dict { pairs, .. } => {
+                    assert_eq!(pairs.len(), 2);
+                    assert!(pairs.iter().all(|p| p.key.is_some() && !p.spread));
+                }
+                other => panic!("应为 Dict，实际 {other:?}"),
+            },
+            other => panic!("应为 Let，实际 {other:?}"),
+        }
+        // body[4] 含展开字典：首对 spread=true、key=None。
+        match &func.body[4] {
+            HirStmt::Let { value, .. } => match value {
+                HirExpr::Dict { pairs, .. } => {
+                    assert!(pairs[0].spread && pairs[0].key.is_none());
+                    assert!(!pairs[1].spread && pairs[1].key.is_some());
+                }
+                other => panic!("应为含展开 Dict，实际 {other:?}"),
+            },
+            other => panic!("应为 Let，实际 {other:?}"),
+        }
+        // body[5] 多目标声明，右侧逗号序列包装为 Tuple 两元素。
+        match &func.body[5] {
+            HirStmt::MultiDecl { value, .. } => match value {
+                HirExpr::Tuple { elements, .. } => assert_eq!(elements.len(), 2),
+                other => panic!("应为 Tuple 右侧，实际 {other:?}"),
+            },
+            other => panic!("应为 MultiDecl，实际 {other:?}"),
+        }
+        // body[6] 切片两边界都有；body[7] 切片下界缺省为 None。
+        match &func.body[6] {
+            HirStmt::Let { value, .. } => match value {
+                HirExpr::Slice { low, high, .. } => {
+                    assert!(low.is_some() && high.is_some());
+                }
+                other => panic!("应为 Slice，实际 {other:?}"),
+            },
+            other => panic!("应为 Let，实际 {other:?}"),
+        }
+        match &func.body[7] {
+            HirStmt::Let { value, .. } => match value {
+                HirExpr::Slice { low, high, .. } => {
+                    assert!(low.is_none() && high.is_some());
+                }
+                other => panic!("应为缺下界 Slice，实际 {other:?}"),
+            },
+            other => panic!("应为 Let，实际 {other:?}"),
+        }
+        // 节点不内嵌 opcode/标记栈/常量池痕迹。
+        let dbg = format!("{hir:?}");
+        assert!(!dbg.contains("BuildArray"));
+        assert!(!dbg.contains("PushMark"));
+        assert!(!dbg.contains("ConstValue"));
+    }
+
+    #[test]
+    fn 降级多目标声明与赋值() {
+        let source = "\
+定义 函数 多目标(整数 甲) -> 整数
+    变量 多甲, 多乙 = 1, 2
+    变量 无甲, 无乙
+    多甲, 多乙 = 3, 4
+    返回 甲
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        // body[0] MultiDecl，右侧为逗号序列包装的 Tuple 两元素。
+        match &func.body[0] {
+            HirStmt::MultiDecl { names, value, .. } => {
+                assert_eq!(names, &["多甲".to_string(), "多乙".to_string()]);
+                assert!(matches!(value, HirExpr::Tuple { .. }));
+            }
+            other => panic!("应为 MultiDecl，实际 {other:?}"),
+        }
+        // body[1] 无初值 MultiDecl：右侧为空 Tuple。
+        match &func.body[1] {
+            HirStmt::MultiDecl { names, value, .. } => {
+                assert_eq!(names.len(), 2);
+                assert!(
+                    matches!(value, HirExpr::Tuple { ref elements, .. } if elements.is_empty())
+                );
+            }
+            other => panic!("应为无初值 MultiDecl，实际 {other:?}"),
+        }
+        // body[2] MultiAssign。
+        assert!(matches!(&func.body[2], HirStmt::MultiAssign { .. }));
+    }
+
+    #[test]
+    fn 类实例化与类型转换仍显式报错() {
+        // Composite（NewInstance 类面）与 TypeCast（类型面）不在复合量档，应 fail-fast。
+        let cases = [
+            "\
+定义 模型 坐标
+    公开 属性 整数 横向
+结束
+定义 函数 实例化() -> 整数
+    变量 物 = 坐标{横向: 1}
+    返回 1
+结束
+",
+            "\
+定义 函数 转换(任意 甲) -> 整数
+    变量 乙 = 甲 转为 整数
+    返回 1
+结束
+",
+        ];
+        for source in cases {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "{errors:?}");
+            let err = lower_program(&program).expect_err("切片外构造应被拒绝");
+            assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+        }
     }
 
     #[test]

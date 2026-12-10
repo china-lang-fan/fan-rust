@@ -16,7 +16,9 @@ use fan_hir::{HirExpr, HirProgram, HirStmt, HirSwitchKind};
 
 use crate::chunk::{Arity, ChunkBuilder, FunctionChunk, ModuleChunk};
 use crate::compiler::scope::ScopeTracker;
-use crate::opcode::{Opcode, FOR_NO_INDEX_SLOT, FOR_TAG_DYNAMIC};
+use crate::opcode::{
+    Opcode, FOR_NO_INDEX_SLOT, FOR_TAG_ARRAY, FOR_TAG_DICT, FOR_TAG_DYNAMIC, FOR_TAG_STRING,
+};
 use crate::ConstValue;
 
 /// HIR 降级结果。
@@ -347,6 +349,39 @@ impl LowerCtx {
                 builder.emit(Opcode::SetIndex);
                 Ok(())
             }
+            HirStmt::MultiDecl { names, value, .. } => {
+                // 空元组无初值：逐名逆序压 Nil + 声明槽位 + StoreLocal（对齐老 is_empty_tuple）。
+                let is_empty_tuple = matches!(
+                    value,
+                    HirExpr::Tuple { elements, .. } if elements.is_empty()
+                );
+                if is_empty_tuple {
+                    let nil = builder.add_constant(ConstValue::Nil);
+                    for name in names.iter().rev() {
+                        let slot = scope.declare(name);
+                        builder.emit(Opcode::Const(nil));
+                        builder.emit(Opcode::StoreLocal(slot));
+                    }
+                    return Ok(());
+                }
+                // 有值：降级右侧后 UnpackTuple，再逆序声明并 StoreLocal。
+                self.lower_expr(value, builder, scope)?;
+                builder.emit(Opcode::UnpackTuple(names.len() as u16));
+                for name in names.iter().rev() {
+                    let slot = scope.declare(name);
+                    builder.emit(Opcode::StoreLocal(slot));
+                }
+                Ok(())
+            }
+            HirStmt::MultiAssign { names, value, .. } => {
+                // 降级右侧后 UnpackTuple，逆序按名写入（命中局部 StoreLocal，否则 StoreGlobal）。
+                self.lower_expr(value, builder, scope)?;
+                builder.emit(Opcode::UnpackTuple(names.len() as u16));
+                for name in names.iter().rev() {
+                    self.emit_store_name(name, builder, scope);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -413,8 +448,14 @@ impl LowerCtx {
         builder: &mut ChunkBuilder,
         scope: &mut ScopeTracker,
     ) -> HirLowerResult<()> {
-        // 当前切片下可达 iterable（标识符/调用/二元结果）在 AST 直降路径同样为动态标签。
-        let tag = FOR_TAG_DYNAMIC;
+        // 按 iterable 的 HIR 变体选静态类型标签，与 AST 直降 compile_foreach 同规则：
+        // 数组字面量→ARRAY、字符串/字符→STRING、字典→DICT，其余（标识符/调用等）→DYNAMIC。
+        let tag = match iterable {
+            HirExpr::Array { .. } => FOR_TAG_ARRAY,
+            HirExpr::Str(..) | HirExpr::Char(..) => FOR_TAG_STRING,
+            HirExpr::Dict { .. } => FOR_TAG_DICT,
+            _ => FOR_TAG_DYNAMIC,
+        };
 
         // 求值可迭代对象并保存到隐藏槽。
         self.lower_expr(iterable, builder, scope)?;
@@ -584,13 +625,30 @@ impl LowerCtx {
                 Ok(())
             }
             HirExpr::Call { name, args, .. } => {
-                // 参数先压栈，再压 callee，最后发 Call（与老编译器普通调用一致）。
-                for arg in args {
-                    self.lower_expr(arg, builder, scope)?;
+                let has_spread = args.iter().any(|a| matches!(a, HirExpr::Spread { .. }));
+                if has_spread {
+                    // 含展开实参：压标记，逐项摊平，压 callee，最后 CallMarked（无 argc）。
+                    builder.emit(Opcode::PushMark);
+                    for arg in args {
+                        match arg {
+                            HirExpr::Spread { value, .. } => {
+                                self.lower_expr(value, builder, scope)?;
+                                builder.emit(Opcode::Spread);
+                            }
+                            other => self.lower_expr(other, builder, scope)?,
+                        }
+                    }
+                    self.emit_load_name(name, builder, scope);
+                    builder.emit(Opcode::CallMarked);
+                } else {
+                    // 参数先压栈，再压 callee，最后发 Call（与老编译器普通调用一致）。
+                    for arg in args {
+                        self.lower_expr(arg, builder, scope)?;
+                    }
+                    // callee 标识符走与裸标识符相同的名字解析（命中局部发 LoadLocal）。
+                    self.emit_load_name(name, builder, scope);
+                    builder.emit(Opcode::Call(args.len() as u8));
                 }
-                // callee 标识符走与裸标识符相同的名字解析（命中局部发 LoadLocal）。
-                self.emit_load_name(name, builder, scope);
-                builder.emit(Opcode::Call(args.len() as u8));
                 Ok(())
             }
             HirExpr::Binary {
@@ -682,6 +740,10 @@ impl LowerCtx {
                 args,
                 pos: _,
             } => {
+                // 方法调用的展开实参无真实样本，本档不实现其 Marked 序列，显式 fail-fast。
+                if args.iter().any(|a| matches!(a, HirExpr::Spread { .. })) {
+                    return Err("方法调用的展开实参（...）暂不支持".to_string());
+                }
                 // 栈序对齐 compile_call：实参先压栈，再压接收者，GetMember 取可调用值，最后 Call。
                 for arg in args {
                     self.lower_expr(arg, builder, scope)?;
@@ -696,6 +758,93 @@ impl LowerCtx {
                 // 压入被引用值，运行期是函数才零参调用，否则原样保留。
                 self.lower_expr(callee, builder, scope)?;
                 builder.emit(Opcode::CallIfFunc);
+                Ok(())
+            }
+            HirExpr::Array { elements, .. } => {
+                let has_spread = elements.iter().any(|e| matches!(e, HirExpr::Spread { .. }));
+                if has_spread {
+                    // 含展开：压标记，逐项摊平，最后按标记结算数组。
+                    builder.emit(Opcode::PushMark);
+                    for element in elements {
+                        match element {
+                            HirExpr::Spread { value, .. } => {
+                                self.lower_expr(value, builder, scope)?;
+                                builder.emit(Opcode::Spread);
+                            }
+                            other => self.lower_expr(other, builder, scope)?,
+                        }
+                    }
+                    builder.emit(Opcode::BuildArrayMarked);
+                } else {
+                    for element in elements {
+                        self.lower_expr(element, builder, scope)?;
+                    }
+                    builder.emit(Opcode::BuildArray(elements.len() as u16));
+                }
+                Ok(())
+            }
+            HirExpr::Tuple { elements, .. } => {
+                for element in elements {
+                    self.lower_expr(element, builder, scope)?;
+                }
+                builder.emit(Opcode::BuildTuple(elements.len() as u16));
+                Ok(())
+            }
+            HirExpr::Dict { pairs, .. } => {
+                let has_spread = pairs.iter().any(|p| p.spread);
+                if has_spread {
+                    // 含字典展开：压标记，普通对压 key/value，展开对压 value 后 SpreadDict。
+                    builder.emit(Opcode::PushMark);
+                    for pair in pairs {
+                        if pair.spread {
+                            self.lower_expr(&pair.value, builder, scope)?;
+                            builder.emit(Opcode::SpreadDict);
+                        } else {
+                            let key = pair.key.as_ref().expect("非展开字典对必须有键表达式");
+                            self.lower_expr(key, builder, scope)?;
+                            self.lower_expr(&pair.value, builder, scope)?;
+                        }
+                    }
+                    builder.emit(Opcode::BuildDictMarked);
+                } else {
+                    for pair in pairs {
+                        let key = pair.key.as_ref().expect("非展开字典对必须有键表达式");
+                        self.lower_expr(key, builder, scope)?;
+                        self.lower_expr(&pair.value, builder, scope)?;
+                    }
+                    builder.emit(Opcode::BuildDict(pairs.len() as u16));
+                }
+                Ok(())
+            }
+            HirExpr::Slice {
+                target,
+                low,
+                high,
+                pos: _,
+            } => {
+                // target、low、high 依次压栈；缺省边界压 Nil 哨兵，最后 GetSlice。
+                self.lower_expr(target, builder, scope)?;
+                match low {
+                    Some(e) => self.lower_expr(e, builder, scope)?,
+                    None => {
+                        let nil = builder.add_constant(ConstValue::Nil);
+                        builder.emit(Opcode::Const(nil));
+                    }
+                }
+                match high {
+                    Some(e) => self.lower_expr(e, builder, scope)?,
+                    None => {
+                        let nil = builder.add_constant(ConstValue::Nil);
+                        builder.emit(Opcode::Const(nil));
+                    }
+                }
+                builder.emit(Opcode::GetSlice);
+                Ok(())
+            }
+            HirExpr::Spread { value, .. } => {
+                // 独立展开（数组元素/实参上下文已由父节点处理）；兜底压 value 后 Spread。
+                self.lower_expr(value, builder, scope)?;
+                builder.emit(Opcode::Spread);
                 Ok(())
             }
         }
@@ -1096,11 +1245,11 @@ mod tests {
 
     #[test]
     fn 切片外构造在ast到hir阶段即被拒绝() {
-        // 切片表达式（Expr::Slice）仍不在 HIR 切片内：lower_program 直接报错，
-        // HIR 降级不被触发。成员/下标/方法调用现已纳管，其正向覆盖见同档对拍用例。
+        // 类型测试（Expr::TypeTest）仍不在 HIR 切片内：lower_program 直接报错，
+        // HIR 降级不被触发。数组/字典/切片/多目标现已纳管，其正向覆盖见同档对拍用例。
         let source = "\
-定义 函数 取片(数组 甲) -> 数组
-    返回 甲[1:3]
+定义 函数 类型判断(任意 甲) -> 布尔
+    返回 甲 是 整数
 结束
 ";
         let (program, errors) = parse_program(source);
@@ -1579,5 +1728,150 @@ mod tests {
 结束
 ";
         assert_parity(source);
+    }
+
+    #[test]
+    fn 数组与字典字面量对拍() {
+        let source = "\
+定义 函数 字面量(整数 甲) -> 整数
+    变量 空表 = []
+    变量 数表 = [1, 2, 甲, 4]
+    变量 空映 = {}
+    变量 映表 = {\"名\": \"凡\", \"值\": 甲}
+    返回 数表[0]
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 含展开数组与字典对拍() {
+        // PushMark/Spread/BuildArrayMarked 与 SpreadDict/BuildDictMarked 序列。
+        let source = "\
+定义 函数 展开面(数组 旧表, 字典 旧映) -> 整数
+    变量 展表 = [0, ...旧表, 4]
+    变量 副本 = [...旧表]
+    变量 展映 = {...旧映, \"x\": 1}
+    返回 展表[0]
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 元组与四种切片边界对拍() {
+        let source = "\
+定义 函数 切片面(数组 数列, 字符串 文本) -> 整数
+    变量 双甲, 双乙 = 1, 2
+    变量 全片 = 数列[:]
+    变量 起片 = 数列[2:]
+    变量 止片 = 数列[:3]
+    变量 间片 = 数列[1:3]
+    变量 字符片 = 文本[2:4]
+    返回 双甲
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 多目标声明与赋值对拍() {
+        // 空元组无初值（逐名 Nil+StoreLocal）、Tuple 右侧（UnpackTuple）、MultiAssign。
+        let source = "\
+定义 函数 多目标(整数 甲) -> 整数
+    变量 有甲, 有乙 = 1, 2
+    变量 无甲, 无乙
+    有甲, 有乙 = 3, 4
+    无甲 = 甲
+    返回 有甲
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 多返回值元组右侧多声明对拍() {
+        // 单函数内：Tuple 右侧经 UnpackTuple 解构（规避跨函数 upvalue 边界，
+        // Call 右侧的 MultiDecl 由 fan-sdk 全量测试与结构单测另覆盖）。
+        let source = "\
+定义 函数 消费(整数 甲) -> 整数
+    变量 双甲, 双乙 = 甲, 2
+    变量 无甲, 无乙
+    双甲, 双乙 = 3, 4
+    返回 双甲 加 双乙
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 按名调用实参展开对拍() {
+        // 可变参数调用：PushMark/Spread/CallMarked（无 argc），对齐 compile_call。
+        // 被调函数在同函数内仅以名字引用，规避跨函数 upvalue；实参展开序列是本档重点。
+        let source = "\
+定义 函数 调用面(整数 甲) -> 整数
+    变量 表 = [甲, 2]
+    变量 果 = 打印(...[1, 2, 3], ...表)
+    返回 甲
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 复合量嵌入遍历与成员下标对拍() {
+        let source = "\
+定义 函数 组合面(数组 名单) -> 整数
+    变量 和 = 0
+    遍历 [1, 2, 3] 中的 元素
+        如果 元素 大于 0 那么
+            和 = 和 加 元素
+        结束
+    结束
+    变量 映表 = {\"k\": 名单}
+    变量 取 = 映表[\"k\"][0]
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn foreach静态类型标签两路径一致() {
+        // 仅当 iterable 是字面量本身时才命中静态标签：数组字面量→ARRAY(0)、
+        // 字符串字面量→STRING(1)、字典字面量→DICT(2)；标识符 iterable 两路径均为 DYNAMIC(3)。
+        let source = "\
+定义 函数 标签面() -> 整数
+    变量 和 = 0
+    遍历 [1, 2, 3] 中的 元素
+        和 = 和 加 元素
+    结束
+    遍历 \"凡语言\" 中的 字
+        和 = 和 加 1
+    结束
+    遍历 {\"a\": 1, \"b\": 2} 中的 键
+        和 = 和 加 1
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk: ModuleChunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        for chunk in [&ast_chunk, &hir_chunk] {
+            let texts = op_texts(&chunk.functions[0].body);
+            let tags: Vec<&str> = texts
+                .iter()
+                .filter_map(|t| {
+                    t.strip_prefix("FOR_STEP tag=")
+                        .map(|rest| rest.split(' ').next().unwrap_or(""))
+                })
+                .collect();
+            // 依次为数组字面量(0)、字符串字面量(1)、字典字面量(2)。
+            assert_eq!(tags, vec!["0", "1", "2"], "静态标签序列不符：{tags:?}");
+        }
     }
 }

@@ -3,9 +3,10 @@
 //! 覆盖切片：顶层函数声明（可被可见性包裹）、模块入口语句、局部声明/赋值、
 //! 标识符引用、返回语句、表达式语句、整数字面量、普通（非分段）函数调用、
 //! 二元运算（含短路逻辑）、控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、
-//! Switch 多分支判断、基础字面量（字符串/布尔/空值/小数/字符）、一元运算，以及成员/下标
-//! 访问、方法调用、无括号零参调用与字段/下标赋值。命中任何 EVOLVING 或切片外构造
-//! （插值字符串、切片、复合字面量、隐式接收者调用等）时返回
+//! Switch 多分支判断、基础字面量（字符串/布尔/空值/小数/字符）、一元运算，成员/下标
+//! 访问、方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片字面量、
+//! 展开与多目标声明/赋值。命中任何 EVOLVING 或切片外构造（插值字符串、类实例化复合
+//! 字面量、类型转换、隐式接收者调用等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
@@ -14,7 +15,8 @@ use fan_ast::Program;
 
 use crate::error::LowerError;
 use crate::node::{
-    HirBranch, HirExpr, HirFunction, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind,
+    HirBranch, HirDictPair, HirExpr, HirFunction, HirParam, HirProgram, HirStmt, HirSwitchBranch,
+    HirSwitchKind,
 };
 
 /// 降级结果别名。
@@ -259,6 +261,18 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             value: lower_expr(&a.value)?,
             pos: a.pos,
         }),
+        // 多目标声明：names 透传，右侧递归（含 TypeCast 等切片外构造时自然 fail-fast）。
+        Stmt::MultiDecl(d) => Ok(HirStmt::MultiDecl {
+            names: d.names.clone(),
+            value: lower_expr(&d.value)?,
+            pos: d.pos,
+        }),
+        // 多目标赋值：names 透传，右侧递归。
+        Stmt::MultiAssign(a) => Ok(HirStmt::MultiAssign {
+            names: a.names.clone(),
+            value: lower_expr(&a.value)?,
+            pos: a.pos,
+        }),
         other => Err(LowerError::unsupported(
             other.pos(),
             stmt_name(other),
@@ -366,6 +380,60 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
                 pos: mc.pos,
             })
         }
+        // 数组字面量：元素递归（含展开项），标记栈摊平留后端。
+        Expr::Array(a) => Ok(HirExpr::Array {
+            elements: a
+                .elements
+                .iter()
+                .map(lower_expr)
+                .collect::<LowerResult<Vec<_>>>()?,
+            pos: a.pos,
+        }),
+        // 元组：元素递归；空元组供多目标无初值声明识别。
+        Expr::Tuple(t) => Ok(HirExpr::Tuple {
+            elements: t
+                .elements
+                .iter()
+                .map(lower_expr)
+                .collect::<LowerResult<Vec<_>>>()?,
+            pos: t.pos,
+        }),
+        // 字典字面量：逐对映射，spread 透传、key 为 Option、value 递归。
+        Expr::Dict(d) => Ok(HirExpr::Dict {
+            pairs: d
+                .pairs
+                .iter()
+                .map(|p| {
+                    Ok(HirDictPair {
+                        key: match &p.key {
+                            Some(k) => Some(Box::new(lower_expr(k)?)),
+                            None => None,
+                        },
+                        value: lower_expr(&p.value)?,
+                        spread: p.spread,
+                    })
+                })
+                .collect::<LowerResult<Vec<_>>>()?,
+            pos: d.pos,
+        }),
+        // 切片：target/low/high 递归，缺省边界保留 None（Nil 哨兵留后端）。
+        Expr::Slice(s) => Ok(HirExpr::Slice {
+            target: Box::new(lower_expr(&s.target)?),
+            low: match &s.low {
+                Some(e) => Some(Box::new(lower_expr(e)?)),
+                None => None,
+            },
+            high: match &s.high {
+                Some(e) => Some(Box::new(lower_expr(e)?)),
+                None => None,
+            },
+            pos: s.pos,
+        }),
+        // 展开表达式：作数组元素或按名调用实参，value 递归。
+        Expr::Spread(sp) => Ok(HirExpr::Spread {
+            value: Box::new(lower_expr(&sp.value)?),
+            pos: sp.pos,
+        }),
         // 并发派生属 EVOLVING，给出明确原因。
         Expr::Spawn(inner) => Err(LowerError::unsupported(
             inner.pos(),

@@ -10,8 +10,9 @@
 //! - 当前覆盖切片：顶层函数、整数字面量、普通调用、返回/表达式语句、局部声明/赋值、
 //!   控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、
 //!   二元运算（含短路逻辑）、基础字面量（字符串/布尔/空值/小数/字符）、一元运算，
-//!   以及成员/下标访问、方法调用、无括号零参调用与字段/下标赋值。
-//!   插值字符串、切片、复合字面量、隐式接收者调用及其余构造仍由降级器 fail-fast 拒绝。
+//!   成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片
+//!   字面量、展开与多目标声明/赋值。
+//!   插值字符串、类实例化复合字面量、类型转换及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -181,6 +182,24 @@ pub enum HirStmt {
         /// 语句位置。
         pos: Position,
     },
+    /// 多目标声明 `变量 甲、乙 = 值`；空元组 value 表达无初值多声明。
+    MultiDecl {
+        /// 被声明的名字（按源码顺序）。
+        names: Vec<String>,
+        /// 右侧值表达式（多返回值调用、元组或空元组）。
+        value: HirExpr,
+        /// 语句位置。
+        pos: Position,
+    },
+    /// 多目标赋值 `甲、乙 = 值`。
+    MultiAssign {
+        /// 被赋值的名字（按源码顺序）。
+        names: Vec<String>,
+        /// 右侧值表达式。
+        value: HirExpr,
+        /// 语句位置。
+        pos: Position,
+    },
 }
 
 /// `判断` 语句的一个分支：分支种类 + 块体语句序列。
@@ -203,6 +222,17 @@ pub enum HirSwitchKind {
     Match(Vec<HirExpr>),
     /// `其他` 默认分支，不携带条件或候选值。
     Default,
+}
+
+/// 字典字面量中的一个键值对。`spread` 为真时表示 `...值` 展开，此时 key 恒为 `None`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirDictPair {
+    /// 键表达式；展开对为 `None`。
+    pub key: Option<Box<HirExpr>>,
+    /// 值表达式（普通对为值，展开对为被展开的字典）。
+    pub value: HirExpr,
+    /// 是否为字典展开对。
+    pub spread: bool,
 }
 
 /// HIR 表达式。
@@ -307,6 +337,45 @@ pub enum HirExpr {
         /// 引用起始位置。
         pos: Position,
     },
+    /// 数组字面量 `[元素, ...]`；元素可为 [`HirExpr::Spread`] 展开项。
+    Array {
+        /// 按源码顺序排列的元素。
+        elements: Vec<HirExpr>,
+        /// 字面量起始位置。
+        pos: Position,
+    },
+    /// 元组表达式 `(元素, ...)`，亦作多目标右侧的逗号序列；空元组表达无初值多声明。
+    Tuple {
+        /// 按源码顺序排列的元素。
+        elements: Vec<HirExpr>,
+        /// 表达式起始位置。
+        pos: Position,
+    },
+    /// 字典字面量 `{键: 值, ...}`；展开对以 `spread=true、key=None` 表达。
+    Dict {
+        /// 键值对/展开对序列。
+        pairs: Vec<HirDictPair>,
+        /// 字面量起始位置。
+        pos: Position,
+    },
+    /// 切片 `target[low:high]`；缺省边界为 `None`，Nil 哨兵压栈属后端细节。
+    Slice {
+        /// 被切片的目标表达式。
+        target: Box<HirExpr>,
+        /// 下界；省略为 `None`。
+        low: Option<Box<HirExpr>>,
+        /// 上界；省略为 `None`。
+        high: Option<Box<HirExpr>>,
+        /// 切片起始位置。
+        pos: Position,
+    },
+    /// 展开 `...值`，作数组元素或按名调用实参；标记栈摊平属后端细节。
+    Spread {
+        /// 被展开的表达式。
+        value: Box<HirExpr>,
+        /// 展开起始位置。
+        pos: Position,
+    },
 }
 
 impl HirExpr {
@@ -327,6 +396,11 @@ impl HirExpr {
             HirExpr::Index { pos, .. } => *pos,
             HirExpr::MethodCall { pos, .. } => *pos,
             HirExpr::MaybeCall { pos, .. } => *pos,
+            HirExpr::Array { pos, .. } => *pos,
+            HirExpr::Tuple { pos, .. } => *pos,
+            HirExpr::Dict { pos, .. } => *pos,
+            HirExpr::Slice { pos, .. } => *pos,
+            HirExpr::Spread { pos, .. } => *pos,
         }
     }
 }
