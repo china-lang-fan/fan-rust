@@ -31,8 +31,8 @@ pub mod version;
 pub use error::LowerError;
 pub use lower::{lower_program, LowerResult};
 pub use node::{
-    HirBranch, HirExpr, HirFunction, HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch,
-    HirSwitchKind, HirTopItem, HirVisibility,
+    HirBranch, HirExpr, HirFunction, HirMixfix, HirNativeDecl, HirParam, HirProgram, HirStmt,
+    HirSwitchBranch, HirSwitchKind, HirTopItem, HirVisibility,
 };
 pub use version::{HirVersion, HIR_VERSION};
 
@@ -50,9 +50,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点十一() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 11));
-        assert_eq!(HIR_VERSION.to_string(), "0.11");
+    fn 初始版本为零点十二() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 12));
+        assert_eq!(HIR_VERSION.to_string(), "0.12");
     }
 
     #[test]
@@ -144,8 +144,8 @@ mod tests {
     }
 
     #[test]
-    fn 命中混fix调用显式报错() {
-        // 分段调用 `修改(1)的状态为("x")` 的 CallExpr.mixfix 非空。
+    fn 分段函数定义与调用被承接为结构化节点() {
+        // 分段定义 `修改(..)的状态为(..)` 与分段调用 `修改(1)的状态为("x")`。
         let source = "\
 定义 函数 修改(整数 值)的状态为(字符串 状态) -> 字符串
     返回 状态
@@ -157,15 +157,38 @@ mod tests {
 ";
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "{errors:?}");
-        let err = lower_program(&program).expect_err("分段函数应被拒绝");
-        match err {
-            LowerError::UnsupportedConstruct { what, .. } => {
-                assert!(
-                    what.contains("segmented") || what.contains("mixfix"),
-                    "实际 {what}"
-                );
-            }
-        }
+        let hir = lower_program(&program).expect("分段函数本档应被承接");
+        // 定义侧：HirFunction.mixfix 承载两段结构，name 为拼接全名。
+        let seg = hir
+            .functions
+            .iter()
+            .find(|f| f.mixfix.is_some())
+            .expect("应存在分段函数");
+        let mix = seg.mixfix.as_ref().unwrap();
+        assert_eq!(mix.root, "修改");
+        assert_eq!(mix.segments, vec!["修改".to_string(), "状态为".to_string()]);
+        assert_eq!(mix.group_sizes, vec![1, 1]);
+        // HirFunction.name 保留源码声明名（含连接词）；函数表名由后端按 segments 拼接。
+        assert_eq!(seg.name, "修改的状态为");
+        // 调用侧：函数体内的 HirExpr::Call 携带 mixfix。
+        let main_fn = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "主")
+            .expect("应存在主函数");
+        let has_mixfix_call = main_fn.body.iter().any(|s| match s {
+            HirStmt::Return(vals, _) => vals.iter().any(|e| {
+                matches!(
+                    e,
+                    HirExpr::Call {
+                        mixfix: Some(_),
+                        ..
+                    }
+                )
+            }),
+            _ => false,
+        });
+        assert!(has_mixfix_call, "主函数应含分段调用");
     }
 
     #[test]
@@ -1004,32 +1027,37 @@ mod tests {
     }
 
     #[test]
-    fn 导入与默认参数分段函数仍显式报错() {
-        // 本档切片外：Import、Param.default、segmented 继续 fail-fast。
-        let cases = [
-            "\
-定义 函数 入口()
-    导入 \"基础/系统\" 作为 系统
+    fn 默认参数降级为后端中立表达式() {
+        // 单默认 + 双默认参数；右值为 HIR 已支持的字面量。
+        let source = "\
+定义 函数 截取(数组 列表，整数 开始，整数 数量 = 5) -> 数组
+    返回 列表
+结束
+定义 函数 运行(字符串 命令，任意 参数 = 空，任意 选项 = 空)
     返回 空
 结束
-",
-            "\
-定义 函数 带缺省(字符串 消息 = \"x\") -> 字符串
-    返回 消息
-结束
-",
-            "\
-函数 标记(字符串 值)的状态为无效() -> 字符串
-    返回 值
-结束
-",
-        ];
-        for source in cases {
-            let (program, errors) = parse_program(source);
-            assert!(errors.is_empty(), "{errors:?}");
-            let err = lower_program(&program).expect_err("切片外构造应被拒绝");
-            assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
-        }
+";
+        let hir = lower_src(source);
+        let f1 = &hir.functions[0];
+        assert_eq!(f1.params[0].default, None);
+        assert!(f1.params[2].default.is_some());
+        assert!(matches!(
+            f1.params[2].default.as_ref().unwrap().as_ref(),
+            HirExpr::Int(5, _)
+        ));
+        let f2 = &hir.functions[1];
+        assert!(f2.params[1].default.is_some());
+        assert!(f2.params[2].default.is_some());
+        assert!(matches!(
+            f2.params[1].default.as_ref().unwrap().as_ref(),
+            HirExpr::Nil(_)
+        ));
+        // 后端中立：不含 ArgCount/跳转/槽位。
+        let debug = format!("{hir:?}");
+        assert!(!debug.contains("ArgCount"));
+        assert!(!debug.contains("JumpIfFalse"));
+        // 普通函数不带 mixfix。
+        assert!(f1.mixfix.is_none());
     }
 
     #[test]
@@ -1121,7 +1149,10 @@ mod tests {
             hir.top_order,
             vec![
                 Entry(0), // 导入
-                Function("甲".to_string()),
+                Function {
+                    name: "甲".to_string(),
+                    func_index: 0
+                },
                 Entry(1), // 顶层变量
             ]
         );

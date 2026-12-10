@@ -52,4 +52,6 @@ impl std::fmt::Display for HirVersion {
 ///   exports/native_exports 模块导出承载，major 不变。
 /// - `0.11`（导入档）：minor 追加 HirStmt::Import 与 HirProgram.imports 静态路径承载，
 ///   major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 11);
+/// - `0.12`（默认参数分段档）：minor 追加 HirParam.default、HirMixfix 与 HirFunction/
+///   HirExpr::Call 的 mixfix 承载，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 12);

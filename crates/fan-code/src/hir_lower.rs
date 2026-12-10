@@ -14,12 +14,14 @@
 
 use fan_hir::{HirExpr, HirProgram, HirStmt, HirSwitchKind};
 
-use crate::chunk::{Arity, ChunkBuilder, FunctionChunk, ModuleChunk};
+use crate::chunk::{Arity, ChunkBuilder, FunctionChunk, MixfixChunk, ModuleChunk};
 use crate::compiler::scope::ScopeTracker;
 use crate::opcode::{
     Opcode, FOR_NO_INDEX_SLOT, FOR_TAG_ARRAY, FOR_TAG_DICT, FOR_TAG_DYNAMIC, FOR_TAG_STRING,
 };
 use crate::ConstValue;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// HIR 降级结果。
 pub type HirLowerResult<T> = Result<T, String>;
@@ -40,26 +42,30 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         }
     }
 
+    // 模块级分段调用段结构表，跨全部函数共享，MixfixCall 以索引引用（对齐老编译器）。
+    let mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>> = Rc::new(RefCell::new(Vec::new()));
+
     // 先编译各普通函数体（函数表顺序即声明顺序，MakeClosure 以索引引用）。
     // native 函数跳过，不占函数表索引。
     for func in &program.functions {
         if func.native.is_some() {
             continue;
         }
-        let chunk = compile_function(func, &native_aliases)?;
+        let chunk = compile_function(func, &native_aliases, Rc::clone(&mixfix_calls))?;
         functions.push(chunk);
     }
 
-    // 建立函数名 → 函数表索引（仅普通函数；native 不进表）。
-    let mut function_index_by_name: std::collections::HashMap<&str, u16> =
-        std::collections::HashMap::new();
+    // 建立 program.functions 下标 → 函数表索引（仅普通函数占表项；native 不进表，记 None）。
+    // 用位置而非名字映射，规避同根分段重载声明名相同导致的 HashMap 键冲突。
+    let mut function_index: Vec<Option<u16>> = Vec::with_capacity(program.functions.len());
     let mut next_index: u16 = 0;
     for func in &program.functions {
         if func.native.is_some() {
-            continue;
+            function_index.push(None);
+        } else {
+            function_index.push(Some(next_index));
+            next_index += 1;
         }
-        function_index_by_name.insert(func.name.as_str(), next_index);
-        next_index += 1;
     }
 
     // 模块入口按顶层源码顺序（top_order）内联：函数发 MakeClosure 绑定，native 仅占槽，
@@ -71,22 +77,21 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         root_scope.declare_or_reuse_root(&func.name);
     }
 
-    let mut ctx = LowerCtx::new(true, native_aliases);
+    let mut ctx = LowerCtx::new(true, native_aliases, Rc::clone(&mixfix_calls));
     for item in &program.top_order {
         match item {
-            fan_hir::HirTopItem::Function(name) => {
+            fan_hir::HirTopItem::Function { name, func_index } => {
                 let slot = root_scope.declare_or_reuse_root(name);
-                // native 函数栈上无函数值，仅占槽，不发 MakeClosure。
-                let is_native = program
+                let func = program
                     .functions
-                    .iter()
-                    .any(|f| f.name == *name && f.native.is_some());
-                if is_native {
+                    .get(*func_index)
+                    .expect("top_order 的函数下标应有效");
+                // native 函数栈上无函数值，仅占槽，不发 MakeClosure。
+                if func.native.is_some() {
                     continue;
                 }
-                let function_index = *function_index_by_name
-                    .get(name.as_str())
-                    .expect("普通函数应在函数表中有索引");
+                let function_index =
+                    function_index[*func_index].expect("普通函数应在函数表中有索引");
                 entry.emit(Opcode::MakeClosure(function_index));
                 entry.emit(Opcode::StoreLocal(slot));
                 // 与老编译器一致：具名函数绑定后再把函数值留在栈上（声明表达式有值）。
@@ -106,6 +111,9 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     entry.emit(Opcode::Halt);
 
     let top_slots = root_scope.root_slots();
+    // 各 compile_function/LowerCtx 持有的 Rc clone 在此后随函数结束释放；直接借表克隆取出，
+    // 避免 try_unwrap 对存活弱/强引用计数的依赖（表内容即最终模块段结构）。
+    let mixfix_calls = mixfix_calls.borrow().clone();
     Ok(ModuleChunk {
         entry: entry.build(),
         functions,
@@ -113,6 +121,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         exports: program.exports.clone(),
         native_exports: program.native_exports.clone(),
         imports: program.imports.clone(),
+        mixfix_calls,
         ..ModuleChunk::default()
     })
 }
@@ -121,6 +130,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
 fn compile_function(
     func: &fan_hir::HirFunction,
     native_aliases: &std::collections::HashMap<String, String>,
+    mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
 ) -> HirLowerResult<FunctionChunk> {
     let mut builder = ChunkBuilder::new();
     let mut scope = ScopeTracker::new();
@@ -138,7 +148,31 @@ fn compile_function(
         }
     }
 
-    let mut ctx = LowerCtx::new(false, native_aliases.clone());
+    // 默认值序言：与 AST 直降 compile_function_literal 逐条同构。对每个带默认值参数，
+    // 在实参不足（argc <= idx）时求值默认表达式写回槽位；Dup/双 Pop 维持两路径栈平衡。
+    let mut ctx = LowerCtx::new(false, native_aliases.clone(), mixfix_calls);
+    for (idx, param) in func.params.iter().enumerate() {
+        if let Some(default) = &param.default {
+            builder.emit(Opcode::ArgCount);
+            let idx_const = builder.add_constant(ConstValue::Int(idx as i64));
+            builder.emit(Opcode::Const(idx_const));
+            let op = builder.add_constant(ConstValue::Str("小于等于".to_string()));
+            builder.emit(Opcode::BinOp(op));
+            builder.emit(Opcode::Dup);
+            let skip_default = builder.emit(Opcode::JumpIfFalse(0));
+            builder.emit(Opcode::Pop); // 缺省路径：弹出比较值副本
+            ctx.lower_expr(default, &mut builder, &mut scope)?;
+            let slot = if param.variadic {
+                func.params.len() as u16 - 1
+            } else {
+                idx as u16
+            };
+            builder.emit(Opcode::StoreLocal(slot));
+            builder.patch_jump(skip_default);
+            builder.emit(Opcode::Pop); // 已传参路径：弹出原始比较值
+        }
+    }
+
     for stmt in &func.body {
         ctx.lower_func_stmt(stmt, &mut builder, &mut scope)?;
     }
@@ -148,19 +182,35 @@ fn compile_function(
     builder.emit(Opcode::Const(nil));
     builder.emit(Opcode::Return);
 
+    // 分段函数：段结构写入 FunctionChunk.mixfix（signature 留空，与调用侧/老调用臂一致）。
+    let mixfix = func.mixfix.as_ref().map(|m| MixfixChunk {
+        root: m.root.clone(),
+        segments: m.segments.clone(),
+        connectors: m.connectors.clone(),
+        group_sizes: m.group_sizes.clone(),
+        signature: String::new(),
+    });
+
+    // FunctionChunk.name 对齐 AST 直降：分段函数取各段名拼接（不含连接词），普通用声明名。
+    // 注意：模块入口的槽位绑定仍用源码声明名 func.name（含连接词），与此处函数表名不同。
+    let chunk_name = match &func.mixfix {
+        Some(m) => m.segments.join(""),
+        None => func.name.clone(),
+    };
+
     Ok(FunctionChunk {
-        name: func.name.clone(),
+        name: chunk_name,
         arity: Arity {
             fixed: fixed_count,
             variadic: func.params.iter().any(|p| p.variadic),
-            optional: 0,
+            optional: func.params.iter().filter(|p| p.default.is_some()).count(),
         },
         params: func.params.iter().map(|p| p.name.clone()).collect(),
         param_types: func.params.iter().map(|p| p.type_name.clone()).collect(),
         return_types: func.return_types.clone(),
         body: builder.build(),
         upvalues: Vec::new(),
-        mixfix: None,
+        mixfix,
     })
 }
 
@@ -169,6 +219,8 @@ struct LowerCtx {
     in_module: bool,
     /// native 别名表（凡语名 → Runtime 原生 spec），按名调用命中时改写为 CallNative。
     native_aliases: std::collections::HashMap<String, String>,
+    /// 模块级分段调用段结构表，跨全部函数共享，MixfixCall 以索引引用（与老编译器同构）。
+    mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
     /// 嵌套循环的跳转回填栈，与 AST 直降编译器的 LoopCtx 同构。
     loops: Vec<LoopCtx>,
 }
@@ -182,10 +234,15 @@ struct LoopCtx {
 }
 
 impl LowerCtx {
-    fn new(in_module: bool, native_aliases: std::collections::HashMap<String, String>) -> Self {
+    fn new(
+        in_module: bool,
+        native_aliases: std::collections::HashMap<String, String>,
+        mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
+    ) -> Self {
         LowerCtx {
             in_module,
             native_aliases,
+            mixfix_calls,
             loops: Vec::new(),
         }
     }
@@ -694,7 +751,42 @@ impl LowerCtx {
                 self.emit_load_name(name, builder, scope);
                 Ok(())
             }
-            HirExpr::Call { name, args, .. } => {
+            HirExpr::Call {
+                name, args, mixfix, ..
+            } => {
+                // 分段（mixfix）调用最优先：段结构在编译期确定，登记模块表后发 MixfixCall，
+                // 不走 native/普通分派。与 AST 直降 compile_call 的 mixfix 臂同构。
+                if let Some(info) = mixfix {
+                    if args.iter().any(|a| matches!(a, HirExpr::Spread { .. })) {
+                        return Err("分段函数调用不支持展开参数 ...".to_string());
+                    }
+                    let chunk_info = MixfixChunk {
+                        root: info.root.clone(),
+                        segments: info.segments.clone(),
+                        connectors: info.connectors.clone(),
+                        group_sizes: info.group_sizes.clone(),
+                        signature: String::new(),
+                    };
+                    let info_index = {
+                        let mut table = self.mixfix_calls.borrow_mut();
+                        if let Some(existing) = table.iter().position(|m| {
+                            m.segments == chunk_info.segments
+                                && m.connectors == chunk_info.connectors
+                                && m.group_sizes == chunk_info.group_sizes
+                        }) {
+                            existing as u16
+                        } else {
+                            let idx = table.len() as u16;
+                            table.push(chunk_info);
+                            idx
+                        }
+                    };
+                    for arg in args {
+                        self.lower_expr(arg, builder, scope)?;
+                    }
+                    builder.emit(Opcode::MixfixCall(info_index, args.len() as u8));
+                    return Ok(());
+                }
                 let has_spread = args.iter().any(|a| matches!(a, HirExpr::Spread { .. }));
                 // 与 AST 直降 compile_call 一致：native 别名查询无条件、不检查局部遮蔽
                 // （别名表只登记顶层 定义 原生 名；遮蔽语义由运行期名字解析负责）。
@@ -1069,6 +1161,17 @@ mod tests {
             assert_eq!(a.params, h.params, "{} 参数表不一致", a.name);
             assert_eq!(a.param_types, h.param_types, "{} 参数类型不一致", a.name);
             assert_eq!(a.return_types, h.return_types, "{} 返回类型不一致", a.name);
+            // 分段结构只比对四个确定性段字段；signature 为运行期注册派生串，两路径可不同。
+            assert_eq!(
+                a.mixfix
+                    .as_ref()
+                    .map(|m| (&m.root, &m.segments, &m.connectors, &m.group_sizes)),
+                h.mixfix
+                    .as_ref()
+                    .map(|m| (&m.root, &m.segments, &m.connectors, &m.group_sizes)),
+                "{} mixfix 段结构不一致",
+                a.name
+            );
             assert_eq!(
                 op_texts(&a.body),
                 op_texts(&h.body),
@@ -1093,6 +1196,21 @@ mod tests {
             "native_exports 不一致"
         );
         assert_eq!(ast_chunk.imports, hir_chunk.imports, "imports 不一致");
+
+        // 分段调用段结构表：按确定性四字段排序后比对内容集合（表索引经助记符归一消除噪音）。
+        let mixfix_key = |m: &crate::chunk::MixfixChunk| {
+            (
+                m.root.clone(),
+                m.segments.clone(),
+                m.connectors.clone(),
+                m.group_sizes.clone(),
+            )
+        };
+        let mut a_mix: Vec<_> = ast_chunk.mixfix_calls.iter().map(mixfix_key).collect();
+        let mut h_mix: Vec<_> = hir_chunk.mixfix_calls.iter().map(mixfix_key).collect();
+        a_mix.sort();
+        h_mix.sort();
+        assert_eq!(a_mix, h_mix, "mixfix_calls 段结构表不一致");
 
         // 常量池：去重后的值集合相等（不要求索引/顺序一致）。
         let mut a_consts = ast_chunk.entry.constants.clone();
@@ -2211,5 +2329,119 @@ mod tests {
         // 导入别名不进 exports/native_exports。
         assert!(hir_chunk.exports.is_empty());
         assert!(hir_chunk.native_exports.is_empty());
+    }
+
+    #[test]
+    fn 单默认与双默认参数对拍() {
+        // 单默认 + 双默认；默认值为字面量，序言发 ArgCount/Const/BinOp/Dup/JumpIfFalse/...。
+        let source = "\
+定义 函数 截取(数组 列表，整数 开始，整数 数量 = 5) -> 数组
+    返回 列表
+结束
+定义 函数 运行(字符串 命令，任意 参数 = 空，任意 选项 = 空)
+    返回 空
+结束
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let f1 = &hir_chunk.functions[0];
+        assert_eq!(f1.arity.optional, 1);
+        assert_eq!(f1.arity.fixed, 3);
+        let f2 = &hir_chunk.functions[1];
+        assert_eq!(f2.arity.optional, 2);
+        // 函数体序言含 ArgCount 与跳转。
+        let texts = op_texts(&f1.body);
+        assert!(
+            texts.iter().any(|t| t.starts_with("ARG_COUNT")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.starts_with("JUMP_IF_FALSE")));
+    }
+
+    #[test]
+    fn 分段函数定义与同根重载调用对拍() {
+        // 同根名两个分段重载 + 空末段分段；定义侧 mixfix、调用侧 MixfixCall 与模块表去重。
+        let source = "\
+定义 函数 修改(字符串 值)的状态为(字符串 状态) -> 字符串
+    返回 状态
+结束
+定义 函数 修改(整数 值)的状态为(字符串 状态) -> 字符串
+    返回 状态
+结束
+定义 函数 标记(字符串 值)的状态为无效() -> 字符串
+    返回 值
+结束
+定义 函数 主()
+    变量 甲 = 修改(1)的状态为(\"x\")
+    变量 乙 = 标记(\"a\")的状态为无效()
+    返回 甲
+结束
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk: ModuleChunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        // 两个分段定义带 mixfix，普通函数主()不带。
+        let seg_count = hir_chunk
+            .functions
+            .iter()
+            .filter(|f| f.mixfix.is_some())
+            .count();
+        assert_eq!(seg_count, 3);
+        // 模块段结构表两路径内容集合一致（去重后）。
+        assert_eq!(ast_chunk.mixfix_calls.len(), hir_chunk.mixfix_calls.len());
+        // 主函数体发出 MIXFIX_CALL。
+        let main_fn = hir_chunk
+            .functions
+            .iter()
+            .find(|f| f.name == "主")
+            .expect("应有主函数");
+        assert!(
+            mnemonics(&main_fn.body).iter().any(|m| m == "MIXFIX_CALL"),
+            "主函数应发 MixfixCall"
+        );
+    }
+
+    #[test]
+    fn 分段与普通native函数混合不扰动函数表() {
+        // 分段 + native + 普通函数混合，验证函数表/槽位/arity 不回归。
+        let source = "\
+定义 原生(\"print\") 函数 打印(任意... 值)
+    返回 空
+结束
+定义 函数 问好(字符串 名)的问候() -> 字符串
+    打印(名)
+    返回 名
+结束
+定义 函数 普通(整数 甲) -> 整数
+    返回 甲
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 分段调用展开实参两路径同文报错() {
+        // 分段调用不支持展开实参，两路径都拒绝且错误消息一致。
+        let source = "\
+定义 函数 修改(整数 值)的状态为(字符串 状态) -> 字符串
+    返回 状态
+结束
+定义 函数 主(数组 入参)
+    返回 修改(...入参)的状态为(\"x\")
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_err = compile_program(&program).expect_err("AST 直降应拒绝展开实参");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_err = lower_hir(&hir).expect_err("HIR 路径应拒绝展开实参");
+        assert_eq!(ast_err, hir_err);
+        assert!(ast_err.contains("分段函数调用不支持展开参数"));
     }
 }

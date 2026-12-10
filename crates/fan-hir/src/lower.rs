@@ -1,16 +1,16 @@
 //! AST → HIR 降级器。
 //!
-//! 覆盖切片：顶层函数声明（可被可见性包裹，含 `定义 原生(...) 函数` 原生绑定）、
+//! 覆盖切片：顶层函数声明（可被可见性包裹，含 `定义 原生(...) 函数` 原生绑定、
+//! 默认参数 `HirParam.default` 与分段/混fix 函数 `HirMixfix`）、
 //! 模块入口语句、局部声明/赋值、标识符引用、返回语句、表达式语句、整数字面量、
-//! 普通（非分段）函数调用、二元运算（含短路逻辑）、控制流（Block/If/While/Repeat/
-//! Times/ForEach/Break/Continue）、Switch 多分支判断、基础字面量（字符串/布尔/空值/
-//! 小数/字符）、一元运算，成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，
+//! 普通函数调用与分段（mixfix）调用、二元运算（含短路逻辑）、控制流（Block/If/While/
+//! Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、基础字面量（字符串/布尔/
+//! 空值/小数/字符）、一元运算，成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，
 //! 以及数组/字典/元组/切片字面量、展开与多目标声明/赋值；顶层公开（`公开`）绑定与
 //! 公开原生别名被收集进 HirProgram 的 exports/native_exports，顶层导入被承接为
-//! HirStmt::Import 并收集静态路径到 imports。命中任何 EVOLVING 或切片外构造（函数体内
-//! 导入、默认参数、分段函数、插值字符串、类实例化复合字面量、类型转换、隐式接收者
-//! 调用、非 VarDecl/非 Public 的可见性包裹等）时返回
-//! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
+//! HirStmt::Import 并收集静态路径到 imports。命中任何切片外构造（函数体内导入、
+//! 插值字符串、类实例化复合字面量、类型转换、隐式接收者调用、非 VarDecl/非 Public
+//! 的可见性包裹等）时返回 [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
 use fan_ast::stmt::{Stmt, Visibility};
@@ -18,8 +18,8 @@ use fan_ast::Program;
 
 use crate::error::LowerError;
 use crate::node::{
-    HirBranch, HirDictPair, HirExpr, HirFunction, HirNativeDecl, HirParam, HirProgram, HirStmt,
-    HirSwitchBranch, HirSwitchKind, HirTopItem, HirVisibility,
+    HirBranch, HirDictPair, HirExpr, HirFunction, HirMixfix, HirNativeDecl, HirParam, HirProgram,
+    HirStmt, HirSwitchBranch, HirSwitchKind, HirTopItem, HirVisibility,
 };
 
 /// 降级结果别名。
@@ -142,8 +142,14 @@ fn lower_var_decl_top(
                     exports.push(decl.name.clone());
                 }
             }
+            // 先记下将占用的 functions 下标，再 push；top_order 同时保留源码声明名（槽位绑定用）
+            // 与函数表下标（后端稳定定位，规避同根分段重载的同名冲突）。
+            let func_index = functions.len();
             functions.push(lowered);
-            top_order.push(HirTopItem::Function(decl.name.clone()));
+            top_order.push(HirTopItem::Function {
+                name: decl.name.clone(),
+                func_index,
+            });
             Ok(())
         }
         // 顶层非函数变量声明：作为模块入口的局部声明。
@@ -198,28 +204,31 @@ fn lower_function(
     func: &FunctionLit,
     visibility: Visibility,
 ) -> LowerResult<HirFunction> {
-    // 分段（mixfix）函数属 EVOLVING 的高级分派面。
-    if func.is_segmented() {
-        return Err(LowerError::unsupported(
-            func.pos,
-            "FunctionLit(segmented)",
-            "分段/混fix 函数属演进中的高级分派，本档暂不支持",
-        ));
-    }
+    // 分段（mixfix）函数：后端中立承载段结构（root 取首段）。
+    let mixfix = if func.is_segmented() {
+        Some(HirMixfix {
+            root: func.name_segments[0].clone(),
+            segments: func.name_segments.clone(),
+            connectors: func.connectors.clone(),
+            group_sizes: func.group_sizes.clone(),
+        })
+    } else {
+        None
+    };
 
     let mut params = Vec::with_capacity(func.params.len());
     for p in &func.params {
-        if p.default.is_some() {
-            return Err(LowerError::unsupported(
-                func.pos,
-                "Parameter.default",
-                "带默认值的参数本档暂不支持",
-            ));
-        }
+        // 默认值表达式走与函数体相同的降级通路；未支持的表达式由 lower_expr 拦截。
+        let default = p
+            .default
+            .as_ref()
+            .map(|d| Ok(Box::new(lower_expr(d)?)))
+            .transpose()?;
         params.push(HirParam {
             name: p.name.clone(),
             type_name: p.type_.0.clone(),
             variadic: p.variadic,
+            default,
         });
     }
 
@@ -234,6 +243,7 @@ fn lower_function(
         body,
         return_types,
         native,
+        mixfix,
         visibility: map_visibility(visibility),
         pos: func.pos,
     })
@@ -402,14 +412,6 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             pos: id.pos,
         }),
         Expr::Call(call) => {
-            // 分段/混fix 调用：mixfix 非空即属 EVOLVING，拒绝当普通调用降级。
-            if call.mixfix.is_some() {
-                return Err(LowerError::unsupported(
-                    call.pos,
-                    "Expr::Call(mixfix)",
-                    "分段/混fix 调用属演进中的高级分派，H1 暂不支持",
-                ));
-            }
             // 方法调用：callee 为成员访问时转 MethodCall（后端按 实参→接收者→
             // GetMember→Call 降级）；下标/其他 callee 仍 fail-fast。
             if let Expr::Member(m) = &*call.callee {
@@ -441,9 +443,23 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
                 .iter()
                 .map(lower_expr)
                 .collect::<LowerResult<Vec<_>>>()?;
+            // 分段（mixfix）调用：段结构后端中立承载，普通调用为 None。
+            let mixfix = call
+                .mixfix
+                .as_ref()
+                .map(|info| {
+                    Ok::<Box<HirMixfix>, LowerError>(Box::new(HirMixfix {
+                        root: info.root.clone(),
+                        segments: info.segments.clone(),
+                        connectors: info.connectors.clone(),
+                        group_sizes: info.group_sizes.clone(),
+                    }))
+                })
+                .transpose()?;
             Ok(HirExpr::Call {
                 name,
                 args,
+                mixfix,
                 pos: call.pos,
             })
         }

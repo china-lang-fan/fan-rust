@@ -12,9 +12,9 @@
 //!   二元运算（含短路逻辑）、基础字面量（字符串/布尔/空值/小数/字符）、一元运算，
 //!   成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片
 //!   字面量、展开与多目标声明/赋值；另承载原生绑定（`定义 原生("...") 函数`）、
-//!   顶层可见性/公开导出（`公开`）与模块导入（`导入 "..." 作为 ...`）。
-//!   插值字符串、类实例化复合字面量、类型转换、默认参数、分段函数及其余
-//!   构造仍由降级器 fail-fast 拒绝。
+//!   顶层可见性/公开导出（`公开`）、模块导入（`导入 "..." 作为 ...`）、默认参数
+//!   （`HirParam.default`）与分段/混fix 函数（`HirMixfix`，定义与调用两处承载）。
+//!   插值字符串、类实例化复合字面量、类型转换及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -36,12 +36,21 @@ pub struct HirProgram {
     pub top_order: Vec<HirTopItem>,
 }
 
-/// 顶层声明顺序项：函数以名字引用 [`HirProgram::functions`] 中的同名项，
+/// 顶层声明顺序项：函数引用 [`HirProgram::functions`] 中的对应项，
 /// 入口语句以索引引用 [`HirProgram::entry`] 中的语句（按推入顺序）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirTopItem {
-    /// 顶层函数（含原生绑定函数），承载其在 `functions` 中的名字。
-    Function(String),
+    /// 顶层函数（含原生绑定函数）。
+    ///
+    /// `name` 为源码声明名（用于根作用域槽位绑定/导出，分段函数含连接词）；
+    /// `func_index` 为其在 `HirProgram.functions` 中的下标，供后端稳定定位函数表，
+    /// 避免同根分段重载（声明名相同）靠名字查表冲突。
+    Function {
+        /// 源码声明名（分段函数含连接词，与根作用域绑定名一致）。
+        name: String,
+        /// 在 `HirProgram.functions` 中的下标。
+        func_index: usize,
+    },
     /// 一条模块入口语句（导入、顶层变量声明、表达式/赋值/返回等），承载其在 entry 的索引。
     Entry(usize),
 }
@@ -86,6 +95,8 @@ pub struct HirFunction {
     /// 原生绑定；`Some` 表示 `定义 原生(...)`，后端不生成函数体、按 spec 改写调用点。
     /// 兜底函数体仍保留在 `body`，供找不到原生实现时回退执行的运行期语义使用。
     pub native: Option<HirNativeDecl>,
+    /// 分段（mixfix）函数的段结构；普通函数为 `None`。
+    pub mixfix: Option<HirMixfix>,
     /// 顶层声明的可见性（默认文件级）。
     pub visibility: HirVisibility,
     /// 函数在源码中的起始位置。
@@ -93,7 +104,7 @@ pub struct HirFunction {
 }
 
 /// 函数形参。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HirParam {
     /// 形参名。
     pub name: String,
@@ -101,6 +112,23 @@ pub struct HirParam {
     pub type_name: String,
     /// 是否为可变参数。
     pub variadic: bool,
+    /// 默认值表达式；无默认值为 `None`。序言代码生成（ArgCount/跳转/槽位）属后端职责。
+    pub default: Option<Box<HirExpr>>,
+}
+
+/// 分段（mixfix）函数的后端中立段结构，函数定义与调用共用。
+///
+/// 不含注册签名串（派生产物）与模块表索引（后端代码生成细节）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirMixfix {
+    /// 根段名（即 `segments[0]`）。
+    pub root: String,
+    /// 各段名，`segments[0]` 即根段名。
+    pub segments: Vec<String>,
+    /// 各段连接词，`connectors[0]` 恒为空串。
+    pub connectors: Vec<String>,
+    /// 各段参数个数，长度与 `segments` 一致。
+    pub group_sizes: Vec<usize>,
 }
 
 /// `如果` 语句的一个分支（条件 + 块体语句序列）。
@@ -319,6 +347,8 @@ pub enum HirExpr {
         name: String,
         /// 实参表达式。
         args: Vec<HirExpr>,
+        /// 分段（mixfix）调用的段结构；普通调用为 `None`。
+        mixfix: Option<Box<HirMixfix>>,
         /// 调用起始位置。
         pos: Position,
     },
