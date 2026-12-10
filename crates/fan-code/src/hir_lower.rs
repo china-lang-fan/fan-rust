@@ -108,11 +108,24 @@ fn compile_function(func: &fan_hir::HirFunction) -> HirLowerResult<FunctionChunk
 /// 降级上下文：区分模块入口与函数体（决定表达式语句是否 Pop）。
 struct LowerCtx {
     in_module: bool,
+    /// 嵌套循环的跳转回填栈，与 AST 直降编译器的 LoopCtx 同构。
+    loops: Vec<LoopCtx>,
+}
+
+/// 一个循环的控制流回填点（待回填跳转指令的字节偏移）。
+struct LoopCtx {
+    /// 循环内 `跳出` 的跳转偏移，循环结束时统一回填到出口。
+    breaks: Vec<usize>,
+    /// `继续` 的跳转偏移，回填到循环的条件/步进起点。
+    continues: Vec<usize>,
 }
 
 impl LowerCtx {
     fn new(in_module: bool) -> Self {
-        LowerCtx { in_module }
+        LowerCtx {
+            in_module,
+            loops: Vec::new(),
+        }
     }
 
     /// 模块入口语句降级。
@@ -192,7 +205,121 @@ impl LowerCtx {
                 }
                 Ok(())
             }
+            // 独立块：进块 push 作用域、逐条降级、出块 pop（槽位只增不复用）。
+            HirStmt::Block(stmts) => self.lower_block(stmts, builder, scope),
+            HirStmt::If {
+                branches,
+                else_,
+                pos: _,
+            } => {
+                let mut end_jumps = Vec::new();
+                let branch_count = branches.len();
+                for (idx, branch) in branches.iter().enumerate() {
+                    self.lower_expr(&branch.condition, builder, scope)?;
+                    let jump_if_false = builder.emit(Opcode::JumpIfFalse(0));
+                    builder.emit(Opcode::Pop); // 弹出条件值
+                    self.lower_block(&branch.body, builder, scope)?;
+                    if idx + 1 < branch_count || else_.is_some() {
+                        end_jumps.push(builder.emit(Opcode::Jump(0)));
+                    }
+                    builder.patch_jump(jump_if_false);
+                }
+                if let Some(else_block) = else_ {
+                    self.lower_block(else_block, builder, scope)?;
+                }
+                for jump in end_jumps {
+                    builder.patch_jump(jump);
+                }
+                Ok(())
+            }
+            HirStmt::While {
+                condition,
+                body,
+                pos: _,
+            } => {
+                let loop_start = builder.code_len();
+                self.loops.push(LoopCtx {
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                });
+                self.lower_expr(condition, builder, scope)?;
+                let exit = builder.emit(Opcode::JumpIfFalse(0));
+                builder.emit(Opcode::Pop);
+                self.lower_block(body, builder, scope)?;
+                builder.emit(Opcode::Jump(loop_start as u32));
+                builder.patch_jump(exit);
+                builder.emit(Opcode::Pop); // 退出时弹出条件假值
+                let after_pop = builder.code_len();
+                let ctx = self.loops.pop().expect("循环上下文存在");
+                for jump in ctx.continues {
+                    builder.patch_jump_to(jump, loop_start);
+                }
+                for jump in ctx.breaks {
+                    builder.patch_jump_to(jump, after_pop);
+                }
+                Ok(())
+            }
+            HirStmt::Repeat {
+                body,
+                until,
+                pos: _,
+            } => {
+                let loop_start = builder.code_len();
+                self.loops.push(LoopCtx {
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                });
+                // 体先执行；体（含 break）运行时栈上尚无布尔残留。
+                self.lower_block(body, builder, scope)?;
+                let cond_start = builder.code_len();
+                self.lower_expr(until, builder, scope)?;
+                let exit = builder.emit(Opcode::JumpIfTrue(0));
+                builder.emit(Opcode::Pop);
+                builder.emit(Opcode::Jump(loop_start as u32));
+                builder.patch_jump(exit);
+                builder.emit(Opcode::Pop);
+                let after_pop = builder.code_len();
+                let ctx = self.loops.pop().expect("循环上下文存在");
+                for jump in ctx.continues {
+                    builder.patch_jump_to(jump, cond_start);
+                }
+                for jump in ctx.breaks {
+                    builder.patch_jump_to(jump, after_pop);
+                }
+                Ok(())
+            }
+            HirStmt::Break(_) => {
+                let ctx = self
+                    .loops
+                    .last_mut()
+                    .ok_or_else(|| "跳出 只能出现在循环内".to_string())?;
+                ctx.breaks.push(builder.emit(Opcode::Jump(0)));
+                Ok(())
+            }
+            HirStmt::Continue(_) => {
+                let ctx = self
+                    .loops
+                    .last_mut()
+                    .ok_or_else(|| "继续 只能出现在循环内".to_string())?;
+                ctx.continues.push(builder.emit(Opcode::Jump(0)));
+                Ok(())
+            }
         }
+    }
+
+    /// 块降级：进入 push 作用域、逐条降级、退出 pop（与 AST 直降 compile_block 同构）。
+    fn lower_block(
+        &mut self,
+        stmts: &[HirStmt],
+        builder: &mut ChunkBuilder,
+        scope: &mut ScopeTracker,
+    ) -> HirLowerResult<()> {
+        scope.push();
+        for s in stmts {
+            self.lower_stmt(s, builder, scope)?;
+        }
+        scope.pop();
+        Ok(())
     }
 
     fn lower_expr(
@@ -220,6 +347,35 @@ impl LowerCtx {
                 self.emit_load_name(name, builder, scope);
                 builder.emit(Opcode::Call(args.len() as u8));
                 Ok(())
+            }
+            HirExpr::Binary {
+                op,
+                left,
+                right,
+                pos: _,
+            } => {
+                // 短路逻辑：左值保留在栈上，满足条件时直接作为结果，不计算右值。
+                if op == "且" || op == "&&" {
+                    self.lower_expr(left, builder, scope)?;
+                    let skip = builder.emit(Opcode::JumpIfFalse(0));
+                    builder.emit(Opcode::Pop); // 左值为真：弹出后求右值
+                    self.lower_expr(right, builder, scope)?;
+                    builder.patch_jump(skip);
+                    Ok(())
+                } else if op == "或" || op == "||" {
+                    self.lower_expr(left, builder, scope)?;
+                    let skip = builder.emit(Opcode::JumpIfTrue(0));
+                    builder.emit(Opcode::Pop); // 左值为假：弹出后求右值
+                    self.lower_expr(right, builder, scope)?;
+                    builder.patch_jump(skip);
+                    Ok(())
+                } else {
+                    self.lower_expr(left, builder, scope)?;
+                    self.lower_expr(right, builder, scope)?;
+                    let idx = builder.add_constant(ConstValue::Str(op.clone()));
+                    builder.emit(Opcode::BinOp(idx));
+                    Ok(())
+                }
             }
         }
     }
@@ -260,13 +416,55 @@ mod tests {
     use fan_hir::lower_program;
     use fan_parser::parse_program;
 
-    /// 反汇编一个块，仅保留指令文本（已把常量索引渲染成值），忽略源码行与偏移，
+    /// 反汇编一个块，仅保留指令文本（已把常量索引渲染成值），忽略源码行，
     /// 从而消除两路径常量池索引/插入顺序差异造成的噪音。
+    ///
+    /// 控制流档额外把跳转目标从**字节偏移**归一为**目标指令序号（0-based）**：
+    /// 等价程序可能因常量池/布局差异具有不同字节偏移，但跳转连到的「第几条指令」
+    /// 必须相同。渲染形如 `JUMP => 标号#7`。
     fn op_texts(chunk: &crate::Chunk) -> Vec<String> {
-        disassemble(chunk)
-            .expect("反汇编应成功")
+        let lines = disassemble(chunk).expect("反汇编应成功");
+        // 字节偏移 → 指令序号映射（跳转操作数存的是目标指令的字节偏移）。
+        let mut offset_to_index = std::collections::HashMap::new();
+        for (index, line) in lines.iter().enumerate() {
+            offset_to_index.insert(line.offset, index);
+        }
+        lines
             .into_iter()
-            .map(|line| line.text)
+            .map(|line| normalize_jump(&line.text, &offset_to_index))
+            .collect()
+    }
+
+    /// 把单条反汇编文本中的跳转字节偏移替换为目标指令序号；非跳转指令原样返回。
+    fn normalize_jump(
+        text: &str,
+        offset_to_index: &std::collections::HashMap<usize, usize>,
+    ) -> String {
+        for (mnemonic, arrow) in [
+            ("JUMP -> ", "JUMP => 标号#"),
+            ("JUMP_IF_FALSE -> ", "JUMP_IF_FALSE => 标号#"),
+            ("JUMP_IF_TRUE -> ", "JUMP_IF_TRUE => 标号#"),
+        ] {
+            if let Some(rest) = text.strip_prefix(mnemonic) {
+                let byte_offset: usize = rest
+                    .trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("跳转目标应解析为字节偏移，实际文本：{text}"));
+                let target = offset_to_index
+                    .get(&byte_offset)
+                    .copied()
+                    .unwrap_or_else(|| panic!("跳转目标偏移 {byte_offset} 未命中任何指令"));
+                return format!("{arrow}{target}");
+            }
+        }
+        text.to_string()
+    }
+
+    /// 剥离全部操作数，仅保留操作码助记符序列，兜底捕捉指令形态/数量/顺序差异。
+    fn mnemonics(chunk: &crate::Chunk) -> Vec<String> {
+        op_texts(chunk)
+            .into_iter()
+            .map(|text| text.split([' ', '；']).next().unwrap_or("").to_string())
             .collect()
     }
 
@@ -279,13 +477,19 @@ mod tests {
         let hir = lower_program(&program).expect("AST→HIR 应成功");
         let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
 
-        // 入口块指令序列等价（忽略行号/偏移/常量索引数值）。
+        // 入口块指令序列等价（忽略行号/偏移/常量索引数值，跳转归一为目标指令序号）。
         assert_eq!(
             op_texts(&ast_chunk.entry),
             op_texts(&hir_chunk.entry),
             "入口块指令不等价\nAST: {:?}\nHIR: {:?}",
             op_texts(&ast_chunk.entry),
             op_texts(&hir_chunk.entry)
+        );
+        // 助记符序列兜底：剥去操作数后操作码形态/数量/顺序必须一致。
+        assert_eq!(
+            mnemonics(&ast_chunk.entry),
+            mnemonics(&hir_chunk.entry),
+            "入口块助记符序列不一致"
         );
 
         // 函数表：数量、名字、arity、参数与每函数指令序列等价。
@@ -307,6 +511,12 @@ mod tests {
                 a.name,
                 op_texts(&a.body),
                 op_texts(&h.body)
+            );
+            assert_eq!(
+                mnemonics(&a.body),
+                mnemonics(&h.body),
+                "{} 函数体助记符序列不一致",
+                a.name
             );
         }
 
@@ -382,17 +592,218 @@ mod tests {
     }
 
     #[test]
-    fn 切片外构造在ast到hir阶段即被拒绝() {
-        // if 语句不在 H2-1 切片内：lower_program 直接报错，HIR 降级不被触发。
+    fn 单分支if对拍() {
         let source = "\
-定义 函数 选择(整数 甲)
+定义 函数 选(整数 甲) -> 整数
+    变量 乙 = 0
     如果 甲 大于 0 那么
-        返回 甲
+        乙 = 甲
+    结束
+    返回 乙
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn if_else与否则如果链对拍() {
+        let source = "\
+定义 函数 选(整数 甲) -> 整数
+    变量 乙 = 0
+    如果 甲 大于 10 那么
+        乙 = 1
+    否则如果 甲 大于 0 那么
+        乙 = 2
+    否则
+        乙 = 3
+    结束
+    返回 乙
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 嵌套if与块作用域槽位对拍() {
+        let source = "\
+定义 函数 选(整数 甲) -> 整数
+    变量 外 = 1
+    如果 甲 大于 0 那么
+        变量 内 = 甲
+        外 = 内
+    结束
+    变量 尾 = 外
+    返回 尾
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn while加break对拍() {
+        let source = "\
+定义 函数 数到三(整数 甲) -> 整数
+    变量 计数 = 甲
+    当 计数 小于 10 循环
+        如果 计数 等于 3 那么
+            跳出
+        结束
+        计数 = 计数 + 1
+    结束
+    返回 计数
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn while加continue对拍() {
+        let source = "\
+定义 函数 跳过偶数(整数 甲) -> 整数
+    变量 和 = 0
+    变量 计数 = 0
+    当 计数 小于 甲 循环
+        计数 = 计数 + 1
+        如果 计数 等于 2 那么
+            继续
+        结束
+        和 = 和 + 计数
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn repeat_until对拍() {
+        let source = "\
+定义 函数 至少一次() -> 整数
+    变量 乙 = 0
+    重复
+        乙 = 乙 + 1
+    直到 乙 大于 3 结束
+    返回 乙
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn repeat加continue与break对拍() {
+        let source = "\
+定义 函数 混跳() -> 整数
+    变量 乙 = 0
+    重复
+        乙 = 乙 + 1
+        如果 乙 等于 1 那么
+            继续
+        结束
+        如果 乙 大于 4 那么
+            跳出
+        结束
+    直到 乙 大于 10 结束
+    返回 乙
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 嵌套循环break只打内层对拍() {
+        let source = "\
+定义 函数 嵌套(整数 上限) -> 整数
+    变量 外 = 0
+    当 外 小于 3 循环
+        变量 内 = 0
+        当 内 小于 上限 循环
+            如果 内 等于 1 那么
+                跳出
+            结束
+            内 = 内 + 1
+        结束
+        外 = 外 + 1
+    结束
+    返回 外
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 且或短路逻辑对拍() {
+        let source = "\
+定义 函数 判(整数 甲, 整数 乙) -> 布尔
+    变量 果 = 甲 大于 0 且 乙 大于 0
+    变量 另 = 甲 等于 0 或 乙 等于 0
+    返回 果 或 另
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 符号形式短路与算术比较对拍() {
+        let source = "\
+定义 函数 算(整数 甲, 整数 乙) -> 整数
+    变量 和 = 甲 + 乙
+    如果 甲 > 0 && 乙 > 0 或 甲 == 0 那么
+        和 = 和 - 1
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 循环外跳转两路径都报错() {
+        let source = "\
+定义 函数 越界()
+    跳出
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        // AST 直降与 HIR 路径都应拒绝循环外的 跳出，且错误文案对齐。
+        let ast_err = compile_program(&program).expect_err("AST 直降应拒绝循环外 跳出");
+        let hir = lower_program(&program).expect("AST→HIR 纯结构翻译应成功");
+        let hir_err = lower_hir(&hir).expect_err("HIR 降级应拒绝循环外 跳出");
+        assert_eq!(ast_err, hir_err, "两路径循环外跳转错误文案应一致");
+        assert!(hir_err.contains("跳出 只能出现在循环内"));
+    }
+
+    #[test]
+    fn 切片外构造在ast到hir阶段即被拒绝() {
+        // 遍历(ForEach) 不在控制流档切片内：lower_program 直接报错，HIR 降级不被触发。
+        let source = "\
+定义 函数 选择(数组 数据)
+    遍历 数据 中的 元素
+        print(元素)
     结束
 结束
 ";
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "{errors:?}");
         assert!(lower_program(&program).is_err());
+    }
+
+    #[test]
+    fn 跳转偏移归一为目标指令序号() {
+        // 构造含前向跳转的块：JUMP 越过一条 CONST 落到 HALT。
+        let mut builder = crate::chunk::ChunkBuilder::new();
+        let jump = builder.emit(Opcode::Jump(0));
+        let const_idx = builder.add_constant(ConstValue::Int(7));
+        builder.emit(Opcode::Const(const_idx));
+        builder.patch_jump(jump); // 回填到当前末尾（HALT 的偏移）
+        builder.emit(Opcode::Halt);
+        let chunk = builder.build();
+
+        let texts = op_texts(&chunk);
+        // 指令序号：0=JUMP，1=CONST，2=Halt；JUMP 目标是 Halt（序号 2）。
+        assert_eq!(texts[0], "JUMP => 标号#2");
+        assert_eq!(texts[2], "Halt");
+        // 助记符序列剥去操作数。
+        assert_eq!(mnemonics(&chunk), vec!["JUMP", "CONST", "Halt"]);
     }
 }

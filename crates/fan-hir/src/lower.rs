@@ -1,16 +1,17 @@
 //! AST → HIR 降级器。
 //!
-//! 覆盖 FROZEN 切片：顶层函数声明（可被可见性包裹）、模块入口语句、局部声明/赋值、
-//! 标识符引用、返回语句、表达式语句、整数字面量与普通（非分段）函数调用。
-//! 命中任何 EVOLVING 或切片外构造时返回 [`LowerError::UnsupportedConstruct`]，
-//! fail-fast、不静默跳过。
+//! 覆盖切片：顶层函数声明（可被可见性包裹）、模块入口语句、局部声明/赋值、
+//! 标识符引用、返回语句、表达式语句、整数字面量、普通（非分段）函数调用、
+//! 二元运算（含短路逻辑），以及控制流（Block/If/While/Repeat/Break/Continue）。
+//! 命中任何 EVOLVING 或切片外构造（Times/ForEach/Switch、Unary 等）时返回
+//! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
 use fan_ast::stmt::Stmt;
 use fan_ast::Program;
 
 use crate::error::LowerError;
-use crate::node::{HirExpr, HirFunction, HirParam, HirProgram, HirStmt};
+use crate::node::{HirBranch, HirExpr, HirFunction, HirParam, HirProgram, HirStmt};
 
 /// 降级结果别名。
 pub type LowerResult<T> = Result<T, LowerError>;
@@ -153,6 +154,43 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             value: lower_expr(&a.value)?,
             pos: a.pos,
         }),
+        // 独立块：纯结构翻译，作用域开闭由后端据块结构推导。
+        Stmt::Block(block) => Ok(HirStmt::Block(lower_block(&block.statements)?)),
+        Stmt::If(if_stmt) => {
+            let branches = if_stmt
+                .branches
+                .iter()
+                .map(|br| {
+                    Ok(HirBranch {
+                        condition: lower_expr(&br.condition)?,
+                        body: lower_block(&br.body.statements)?,
+                    })
+                })
+                .collect::<LowerResult<Vec<_>>>()?;
+            let else_ = match &if_stmt.else_ {
+                Some(block) => Some(lower_block(&block.statements)?),
+                None => None,
+            };
+            Ok(HirStmt::If {
+                branches,
+                else_,
+                pos: if_stmt.pos,
+            })
+        }
+        Stmt::While(w) => Ok(HirStmt::While {
+            condition: lower_expr(&w.condition)?,
+            body: lower_block(&w.body.statements)?,
+            pos: w.pos,
+        }),
+        Stmt::Repeat(r) => Ok(HirStmt::Repeat {
+            body: lower_block(&r.body.statements)?,
+            until: lower_expr(&r.until)?,
+            pos: r.pos,
+        }),
+        // 循环外的 跳出/继续 在此不做上下文判定，HIR 仅做纯结构翻译，
+        // 由后端 lower_hir 在循环栈为空时报错（与 AST 直降同文）。
+        Stmt::Break(b) => Ok(HirStmt::Break(b.pos)),
+        Stmt::Continue(c) => Ok(HirStmt::Continue(c.pos)),
         other => Err(LowerError::unsupported(
             other.pos(),
             stmt_name(other),
@@ -200,6 +238,13 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
                 pos: call.pos,
             })
         }
+        // 二元运算：op 字符串如实保留（含短路 且/或、&&/||），不预标短路。
+        Expr::Binary(b) => Ok(HirExpr::Binary {
+            op: b.op.clone(),
+            left: Box::new(lower_expr(&b.left)?),
+            right: Box::new(lower_expr(&b.right)?),
+            pos: b.pos,
+        }),
         // 并发派生属 EVOLVING，给出明确原因。
         Expr::Spawn(inner) => Err(LowerError::unsupported(
             inner.pos(),

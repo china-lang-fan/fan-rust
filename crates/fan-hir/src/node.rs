@@ -7,7 +7,9 @@
 //! - **后端中立**：不引用任何运行时注册表，函数调用统一表示为 [`HirExpr::Call`]，
 //!   不区分 core 原生与用户函数。
 //! - **携带源码位置**：所有节点保留 [`fan_ast::Position`]，为诊断与 LSP 留痕。
-//! - H1 仅覆盖最小 FROZEN 切片：顶层函数、整数字面量、普通调用、返回/表达式语句。
+//! - 当前覆盖切片：顶层函数、整数字面量、普通调用、返回/表达式语句、局部声明/赋值、
+//!   控制流（Block/If/While/Repeat/Break/Continue）与二元运算（含短路逻辑）。
+//!   Times/ForEach/Switch、Unary 及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -46,6 +48,15 @@ pub struct HirParam {
     pub variadic: bool,
 }
 
+/// `如果` 语句的一个分支（条件 + 块体语句序列）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirBranch {
+    /// 分支条件表达式。
+    pub condition: HirExpr,
+    /// 分支块体语句序列。
+    pub body: Vec<HirStmt>,
+}
+
 /// HIR 语句。
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirStmt {
@@ -71,6 +82,39 @@ pub enum HirStmt {
         /// 赋值位置。
         pos: Position,
     },
+    /// 独立块作用域，携带块内语句序列；作用域开闭由后端据块结构推导。
+    Block(Vec<HirStmt>),
+    /// 条件分支 `如果 ... 那么 ... [否则如果 ...] [否则 ...] 结束`。
+    If {
+        /// 顺序排列的 `如果`/`否则如果` 分支。
+        branches: Vec<HirBranch>,
+        /// 可选的 `否则` 默认块体。
+        else_: Option<Vec<HirStmt>>,
+        /// 语句位置。
+        pos: Position,
+    },
+    /// 当型循环 `当 条件 循环 ... 结束`。
+    While {
+        /// 循环条件。
+        condition: HirExpr,
+        /// 循环体语句序列。
+        body: Vec<HirStmt>,
+        /// 语句位置。
+        pos: Position,
+    },
+    /// 后判断循环 `重复 ... 直到 条件 结束`，体至少执行一次。
+    Repeat {
+        /// 循环体语句序列。
+        body: Vec<HirStmt>,
+        /// 停止条件，为真时退出。
+        until: HirExpr,
+        /// 语句位置。
+        pos: Position,
+    },
+    /// `跳出`：跳出最内层循环（合法性由后端按循环上下文判定）。
+    Break(Position),
+    /// `继续`：进入最内层循环的下一轮。
+    Continue(Position),
 }
 
 /// HIR 表达式。
@@ -97,6 +141,20 @@ pub enum HirExpr {
         /// 调用起始位置。
         pos: Position,
     },
+    /// 二元运算 `左 op 右`。
+    ///
+    /// `op` 如实保留源码运算符字符串（算术/比较/逻辑，含短路 `且`/`或`、`&&`/`||`）；
+    /// HIR 不预标是否短路，短路判定交由后端按运算符完成。
+    Binary {
+        /// 运算符字符串。
+        op: String,
+        /// 左操作数。
+        left: Box<HirExpr>,
+        /// 右操作数。
+        right: Box<HirExpr>,
+        /// 运算起始位置。
+        pos: Position,
+    },
 }
 
 impl HirExpr {
@@ -106,6 +164,7 @@ impl HirExpr {
             HirExpr::Int(_, pos) => *pos,
             HirExpr::Ident { pos, .. } => *pos,
             HirExpr::Call { pos, .. } => *pos,
+            HirExpr::Binary { pos, .. } => *pos,
         }
     }
 }

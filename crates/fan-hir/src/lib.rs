@@ -30,7 +30,7 @@ pub mod version;
 
 pub use error::LowerError;
 pub use lower::{lower_program, LowerResult};
-pub use node::{HirExpr, HirFunction, HirParam, HirProgram, HirStmt};
+pub use node::{HirBranch, HirExpr, HirFunction, HirParam, HirProgram, HirStmt};
 pub use version::{HirVersion, HIR_VERSION};
 
 #[cfg(test)]
@@ -47,9 +47,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点二() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 2));
-        assert_eq!(HIR_VERSION.to_string(), "0.2");
+    fn 初始版本为零点三() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 3));
+        assert_eq!(HIR_VERSION.to_string(), "0.3");
     }
 
     #[test]
@@ -166,19 +166,178 @@ mod tests {
     }
 
     #[test]
-    fn 命中切片外语句显式报错且不产出部分程序() {
-        // if 语句不在 H1 切片内。
+    fn 降级控制流与二元运算节点() {
         let source = "\
-定义 函数 选择(整数 甲)
+定义 函数 选择(整数 甲) -> 整数
+    变量 乙 = 0
     如果 甲 大于 0 那么
-        返回 甲
+        乙 = 甲
+    否则如果 甲 小于 0 那么
+        乙 = 0
+    否则
+        乙 = 1
     结束
+    当 甲 大于 0 循环
+        如果 甲 等于 1 那么
+            跳出
+        结束
+        继续
+    结束
+    重复
+        乙 = 乙 + 1
+    直到 乙 大于 3 结束
+    返回 乙
 结束
 ";
-        let (program, errors) = parse_program(source);
-        assert!(errors.is_empty(), "{errors:?}");
-        let err = lower_program(&program).expect_err("if 语句应被拒绝");
-        assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+
+        // 第一条是 Let，控制流从第二条开始。
+        match &func.body[1] {
+            HirStmt::If {
+                branches, else_, ..
+            } => {
+                assert_eq!(branches.len(), 2, "应有 如果 + 否则如果 两个分支");
+                assert!(else_.is_some(), "应有 否则 块");
+                // 分支条件是比较二元运算，运算符字符串如实保留。
+                match &branches[0].condition {
+                    HirExpr::Binary { op, .. } => assert_eq!(op, "大于"),
+                    other => panic!("分支条件应为 Binary，实际 {other:?}"),
+                }
+            }
+            other => panic!("第二条应为 If，实际 {other:?}"),
+        }
+
+        // 第三条：当型循环，条件为 Binary，体含嵌套 If（其分支体内含 跳出）与顶层 继续。
+        match &func.body[2] {
+            HirStmt::While {
+                condition, body, ..
+            } => {
+                assert!(matches!(condition, HirExpr::Binary { .. }));
+                // 继续 在循环体顶层。
+                assert!(body.iter().any(|s| matches!(s, HirStmt::Continue(_))));
+                // 跳出 嵌套在 If 分支体内。
+                let nested_if = body
+                    .iter()
+                    .find(|s| matches!(s, HirStmt::If { .. }))
+                    .expect("循环体应含嵌套 If");
+                let has_break = match nested_if {
+                    HirStmt::If { branches, .. } => branches
+                        .iter()
+                        .any(|br| br.body.iter().any(|s| matches!(s, HirStmt::Break(_)))),
+                    _ => false,
+                };
+                assert!(has_break, "嵌套 If 分支体应含 Break");
+            }
+            other => panic!("第三条应为 While，实际 {other:?}"),
+        }
+
+        // 第四条：后判断循环，until 为 Binary。
+        match &func.body[3] {
+            HirStmt::Repeat { body, until, .. } => {
+                assert!(!body.is_empty());
+                assert!(matches!(until, HirExpr::Binary { op, .. } if op == "大于"));
+            }
+            other => panic!("第四条应为 Repeat，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 分支与循环体承载块语句序列() {
+        // 语言无独立块语句（parser 不产生顶层 Stmt::Block），块作用域经 If/While 的
+        // body 字段承载；这里验证多条语句的块体被完整翻译为 Vec<HirStmt>。
+        let source = "\
+定义 函数 含块(整数 甲)
+    如果 甲 大于 0 那么
+        变量 内 = 1
+        print(内)
+    结束
+    返回 甲
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        match &func.body[0] {
+            HirStmt::If { branches, .. } => {
+                assert_eq!(branches[0].body.len(), 2, "分支块体应含两条语句");
+                assert!(matches!(branches[0].body[0], HirStmt::Let { .. }));
+                assert!(matches!(branches[0].body[1], HirStmt::Expr(_)));
+            }
+            other => panic!("首条应为 If，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 短路逻辑运算符如实保留且不预标短路() {
+        let source = "\
+定义 函数 逻辑(整数 甲, 整数 乙) -> 布尔
+    返回 甲 大于 0 且 乙 大于 0 或 甲 等于 0
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        match &func.body[0] {
+            HirStmt::Return(values, _) => match &values[0] {
+                // 外层 或
+                HirExpr::Binary {
+                    op, left, right, ..
+                } => {
+                    assert_eq!(op, "或");
+                    // 左子树为 且
+                    assert!(matches!(&**left, HirExpr::Binary { op, .. } if op == "且"));
+                    assert!(matches!(&**right, HirExpr::Binary { .. }));
+                }
+                other => panic!("应为 Binary，实际 {other:?}"),
+            },
+            other => panic!("应为 Return，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 循环外跳转仍可纯结构翻译为hir() {
+        // HIR 不做循环上下文判定：循环外 跳出/继续 也翻译为节点，
+        // 由后端 lower_hir 在循环栈为空时报错（与 AST 直降同文）。
+        let source = "\
+定义 函数 越界()
+    跳出
+结束
+";
+        let hir = lower_src(source);
+        assert!(matches!(hir.functions[0].body[0], HirStmt::Break(_)));
+    }
+
+    #[test]
+    fn 专用循环与判断仍显式报错() {
+        let cases = [
+            "\
+定义 函数 测次数()
+    重复 3 次
+        print(1)
+    结束
+结束
+",
+            "\
+定义 函数 测遍历(数组 数据)
+    遍历 数据 中的 元素
+        print(元素)
+    结束
+结束
+",
+            "\
+定义 函数 测判断(整数 甲)
+    判断 甲
+        为 1
+            print(1)
+    结束
+结束
+",
+        ];
+        for source in cases {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "{errors:?}");
+            let err = lower_program(&program).expect_err("Times/ForEach/Switch 应被拒绝");
+            assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+        }
     }
 
     #[test]
