@@ -8,8 +8,8 @@
 //!   不区分 core 原生与用户函数。
 //! - **携带源码位置**：所有节点保留 [`fan_ast::Position`]，为诊断与 LSP 留痕。
 //! - 当前覆盖切片：顶层函数、整数字面量、普通调用、返回/表达式语句、局部声明/赋值、
-//!   控制流（Block/If/While/Repeat/Break/Continue）与二元运算（含短路逻辑）。
-//!   Times/ForEach/Switch、Unary 及其余构造仍由降级器 fail-fast 拒绝。
+//!   控制流（Block/If/While/Repeat/Break/Continue）、Switch 多分支判断与二元运算
+//!   （含短路逻辑）。Times/ForEach、Unary 及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -115,6 +115,40 @@ pub enum HirStmt {
     Break(Position),
     /// `继续`：进入最内层循环的下一轮。
     Continue(Position),
+    /// 多分支判断 `判断 [subject] ... 结束`。
+    ///
+    /// subject 只求值一次的缓存、`等于` 比较与跳转回填均属后端降级细节，
+    /// HIR 仅保留可选匹配目标与结构化分支列表。
+    Switch {
+        /// 匹配目标；纯守卫判断为 `None`。
+        subject: Option<HirExpr>,
+        /// 顺序排列的判断分支（default 按源码位置置于最后）。
+        branches: Vec<HirSwitchBranch>,
+        /// 语句位置。
+        pos: Position,
+    },
+}
+
+/// `判断` 语句的一个分支：分支种类 + 块体语句序列。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirSwitchBranch {
+    /// 分支种类（守卫/值匹配/默认）。
+    pub kind: HirSwitchKind,
+    /// 分支块体语句序列。
+    pub body: Vec<HirStmt>,
+    /// 分支位置。
+    pub pos: Position,
+}
+
+/// `判断` 分支的三种互斥种类。
+#[derive(Debug, Clone, PartialEq)]
+pub enum HirSwitchKind {
+    /// `当 布尔条件` 守卫分支。
+    Guard(HirExpr),
+    /// `为 候选1、候选2 ...` 值匹配分支（任一候选与 subject 相等即命中）。
+    Match(Vec<HirExpr>),
+    /// `其他` 默认分支，不携带条件或候选值。
+    Default,
 }
 
 /// HIR 表达式。

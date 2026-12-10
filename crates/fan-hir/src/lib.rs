@@ -30,7 +30,9 @@ pub mod version;
 
 pub use error::LowerError;
 pub use lower::{lower_program, LowerResult};
-pub use node::{HirBranch, HirExpr, HirFunction, HirParam, HirProgram, HirStmt};
+pub use node::{
+    HirBranch, HirExpr, HirFunction, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind,
+};
 pub use version::{HirVersion, HIR_VERSION};
 
 #[cfg(test)]
@@ -47,9 +49,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点三() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 3));
-        assert_eq!(HIR_VERSION.to_string(), "0.3");
+    fn 初始版本为零点四() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 4));
+        assert_eq!(HIR_VERSION.to_string(), "0.4");
     }
 
     #[test]
@@ -307,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn 专用循环与判断仍显式报错() {
+    fn 专用循环仍显式报错() {
         let cases = [
             "\
 定义 函数 测次数()
@@ -323,20 +325,86 @@ mod tests {
     结束
 结束
 ",
-            "\
-定义 函数 测判断(整数 甲)
-    判断 甲
-        为 1
-            print(1)
-    结束
-结束
-",
         ];
         for source in cases {
             let (program, errors) = parse_program(source);
             assert!(errors.is_empty(), "{errors:?}");
-            let err = lower_program(&program).expect_err("Times/ForEach/Switch 应被拒绝");
+            let err = lower_program(&program).expect_err("Times/ForEach 应被拒绝");
             assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+        }
+    }
+
+    #[test]
+    fn 降级判断为结构化switch节点() {
+        let source = "\
+定义 函数 分类(整数 甲) -> 整数
+    变量 结果 = 0
+    判断 甲
+        为 1
+            结果 = 10
+        为 2、3
+            结果 = 20
+        当 甲 大于 10
+            结果 = 30
+        其他
+            结果 = 99
+    结束
+    返回 结果
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        // 第二条（Let 之后）即 Switch。
+        let switch = match &func.body[1] {
+            HirStmt::Switch {
+                subject, branches, ..
+            } => {
+                assert!(matches!(subject, Some(HirExpr::Ident { name, .. }) if name == "甲"));
+                assert_eq!(branches.len(), 4);
+                (subject, branches)
+            }
+            other => panic!("应为 Switch，实际 {other:?}"),
+        };
+        let branches = switch.1;
+        // 单候选值匹配。
+        assert!(matches!(&branches[0].kind, HirSwitchKind::Match(v) if v.len() == 1));
+        // 多候选值匹配（短路或链）。
+        assert!(matches!(&branches[1].kind, HirSwitchKind::Match(v) if v.len() == 2));
+        // 守卫分支。
+        assert!(matches!(
+            &branches[2].kind,
+            HirSwitchKind::Guard(HirExpr::Binary { .. })
+        ));
+        // 默认分支无候选/条件。
+        assert!(matches!(&branches[3].kind, HirSwitchKind::Default));
+        // 分支块体被承载。
+        assert_eq!(branches[0].body.len(), 1);
+    }
+
+    #[test]
+    fn 无subject纯守卫判断的subject为空() {
+        let source = "\
+定义 函数 评级(整数 分) -> 整数
+    判断
+        当 分 大于等于 60
+            返回 1
+        其他
+            返回 0
+    结束
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        match &func.body[0] {
+            HirStmt::Switch {
+                subject, branches, ..
+            } => {
+                assert!(subject.is_none(), "纯守卫判断 subject 应为 None");
+                assert_eq!(branches.len(), 2);
+                assert!(matches!(&branches[0].kind, HirSwitchKind::Guard(_)));
+                assert!(matches!(&branches[1].kind, HirSwitchKind::Default));
+            }
+            other => panic!("应为 Switch，实际 {other:?}"),
         }
     }
 

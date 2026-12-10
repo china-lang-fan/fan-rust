@@ -12,7 +12,7 @@
 //! - 仅覆盖 H2-1 切片：Int/Ident/普通 Call，Let/Assign/Expr/Return，顶层函数与入口。
 //! - 不产生 upvalue（无嵌套函数）；不需要的复杂构造在 AST→HIR 阶段已被拒绝。
 
-use fan_hir::{HirExpr, HirProgram, HirStmt};
+use fan_hir::{HirExpr, HirProgram, HirStmt, HirSwitchKind};
 
 use crate::chunk::{Arity, ChunkBuilder, FunctionChunk, ModuleChunk};
 use crate::compiler::scope::ScopeTracker;
@@ -304,7 +304,92 @@ impl LowerCtx {
                 ctx.continues.push(builder.emit(Opcode::Jump(0)));
                 Ok(())
             }
+            HirStmt::Switch {
+                subject,
+                branches,
+                pos: _,
+            } => self.lower_switch(subject, branches, builder, scope),
         }
+    }
+
+    /// 降级 `判断`：subject 只求值一次存入合成槽，三类分支翻译为线性分支链
+    /// （与 AST 直降 compile_switch 逐指令同构）。
+    fn lower_switch(
+        &mut self,
+        subject: &Option<HirExpr>,
+        branches: &[fan_hir::HirSwitchBranch],
+        builder: &mut ChunkBuilder,
+        scope: &mut ScopeTracker,
+    ) -> HirLowerResult<()> {
+        // subject 只求值一次，存入编译器合成局部槽（独立作用域，名字对用户不可见）。
+        scope.push();
+        let subject_name = match subject {
+            Some(expr) => {
+                let name = format!("$判断目标@{:x}", builder.code_len());
+                let slot = scope.declare(&name);
+                self.lower_expr(expr, builder, scope)?;
+                builder.emit(Opcode::StoreLocal(slot));
+                Some(name)
+            }
+            None => None,
+        };
+
+        let has_default = branches
+            .iter()
+            .any(|b| matches!(b.kind, HirSwitchKind::Default));
+        let mut end_jumps = Vec::new();
+
+        for branch in branches {
+            if matches!(branch.kind, HirSwitchKind::Default) {
+                continue;
+            }
+            match &branch.kind {
+                HirSwitchKind::Guard(condition) => {
+                    self.lower_expr(condition, builder, scope)?;
+                }
+                HirSwitchKind::Match(candidates) => {
+                    let subject_name = subject_name
+                        .as_ref()
+                        .ok_or_else(|| "判断 值匹配分支缺少匹配对象".to_string())?;
+                    let eq_op = builder.add_constant(ConstValue::Str("等于".to_string()));
+                    let mut short_circuit = Vec::new();
+                    for (i, candidate) in candidates.iter().enumerate() {
+                        if i > 0 {
+                            // 前一个比较为假时弹出假值继续算下一候选；为真则跳过后续比较。
+                            short_circuit.push(builder.emit(Opcode::JumpIfTrue(0)));
+                            builder.emit(Opcode::Pop);
+                        }
+                        self.emit_load_name(subject_name, builder, scope);
+                        self.lower_expr(candidate, builder, scope)?;
+                        builder.emit(Opcode::BinOp(eq_op));
+                    }
+                    // 短路真跳转全部落到栈顶这个最终布尔上。
+                    for j in short_circuit {
+                        builder.patch_jump(j);
+                    }
+                }
+                HirSwitchKind::Default => unreachable!("default 已在上方跳过"),
+            }
+            let skip_body = builder.emit(Opcode::JumpIfFalse(0));
+            builder.emit(Opcode::Pop);
+            self.lower_block(&branch.body, builder, scope)?;
+            end_jumps.push(builder.emit(Opcode::Jump(0)));
+            builder.patch_jump(skip_body);
+            builder.emit(Opcode::Pop);
+        }
+
+        if has_default {
+            let default = branches
+                .iter()
+                .find(|b| matches!(b.kind, HirSwitchKind::Default))
+                .expect("已确认存在 default 分支");
+            self.lower_block(&default.body, builder, scope)?;
+        }
+        for j in end_jumps {
+            builder.patch_jump(j);
+        }
+        scope.pop();
+        Ok(())
     }
 
     /// 块降级：进入 push 作用域、逐条降级、退出 pop（与 AST 直降 compile_block 同构）。
@@ -805,5 +890,104 @@ mod tests {
         assert_eq!(texts[2], "Halt");
         // 助记符序列剥去操作数。
         assert_eq!(mnemonics(&chunk), vec!["JUMP", "CONST", "Halt"]);
+    }
+
+    #[test]
+    fn 判断纯值匹配含多候选短路对拍() {
+        let source = "\
+定义 函数 分类(整数 甲) -> 整数
+    变量 结果 = 0
+    判断 甲
+        为 1
+            结果 = 10
+        为 2、3
+            结果 = 20
+        其他
+            结果 = 99
+    结束
+    返回 结果
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 判断无subject纯守卫对拍() {
+        let source = "\
+定义 函数 评级(整数 分) -> 整数
+    变量 档 = 0
+    判断
+        当 分 大于等于 90
+            档 = 1
+        当 分 大于等于 60
+            档 = 2
+        其他
+            档 = 3
+    结束
+    返回 档
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 判断守卫与值匹配混合对拍() {
+        let source = "\
+定义 函数 混判(整数 甲) -> 整数
+    变量 结果 = 0
+    判断 甲
+        为 200
+            结果 = 1
+        当 甲 大于等于 500
+            结果 = 2
+        为 404
+            结果 = 3
+    结束
+    返回 结果
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 判断无default落空对拍() {
+        let source = "\
+定义 函数 可落空(整数 甲) -> 整数
+    变量 结果 = 0
+    判断 甲
+        为 1
+            结果 = 10
+        为 2
+            结果 = 20
+    结束
+    返回 结果
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 判断缺subject值匹配两路径同文报错() {
+        // 无 subject 却出现值匹配（Match）分支：parser 通常已拦，这里直接构造 HIR
+        // 验证 lower_hir 后端的 fail-fast 与 AST 直降错误文案对齐。
+        use fan_hir::{HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind};
+        let switch = HirStmt::Switch {
+            subject: None,
+            branches: vec![HirSwitchBranch {
+                kind: HirSwitchKind::Match(vec![HirExpr::Int(1, fan_ast::Position::new(1, 1))]),
+                body: Vec::new(),
+                pos: fan_ast::Position::new(1, 1),
+            }],
+            pos: fan_ast::Position::new(1, 1),
+        };
+        let program = HirProgram {
+            entry: vec![switch],
+            functions: Vec::new(),
+        };
+        let hir_err = lower_hir(&program).expect_err("缺 subject 的值匹配应报错");
+        assert!(
+            hir_err.contains("判断 值匹配分支缺少匹配对象"),
+            "实际错误：{hir_err}"
+        );
     }
 }

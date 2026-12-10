@@ -2,8 +2,8 @@
 //!
 //! 覆盖切片：顶层函数声明（可被可见性包裹）、模块入口语句、局部声明/赋值、
 //! 标识符引用、返回语句、表达式语句、整数字面量、普通（非分段）函数调用、
-//! 二元运算（含短路逻辑），以及控制流（Block/If/While/Repeat/Break/Continue）。
-//! 命中任何 EVOLVING 或切片外构造（Times/ForEach/Switch、Unary 等）时返回
+//! 二元运算（含短路逻辑）、控制流（Block/If/While/Repeat/Break/Continue）与
+//! Switch 多分支判断。命中任何 EVOLVING 或切片外构造（Times/ForEach、Unary 等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
@@ -11,7 +11,9 @@ use fan_ast::stmt::Stmt;
 use fan_ast::Program;
 
 use crate::error::LowerError;
-use crate::node::{HirBranch, HirExpr, HirFunction, HirParam, HirProgram, HirStmt};
+use crate::node::{
+    HirBranch, HirExpr, HirFunction, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind,
+};
 
 /// 降级结果别名。
 pub type LowerResult<T> = Result<T, LowerError>;
@@ -126,6 +128,30 @@ fn lower_block(statements: &[Stmt]) -> LowerResult<Vec<HirStmt>> {
     statements.iter().map(lower_stmt).collect()
 }
 
+/// 降级一个 `判断` 分支：按 AST 的 guard/default/候选值翻译为互斥的 HIR 分支种类。
+fn lower_switch_branch(branch: &fan_ast::stmt::SwitchBranch) -> LowerResult<HirSwitchBranch> {
+    let kind = if branch.default {
+        HirSwitchKind::Default
+    } else if branch.guard {
+        // 守卫分支的布尔条件存于 values[0]。
+        HirSwitchKind::Guard(lower_expr(
+            branch.values.first().expect("守卫分支必含一个条件表达式"),
+        )?)
+    } else {
+        let candidates = branch
+            .values
+            .iter()
+            .map(lower_expr)
+            .collect::<LowerResult<Vec<_>>>()?;
+        HirSwitchKind::Match(candidates)
+    };
+    Ok(HirSwitchBranch {
+        kind,
+        body: lower_block(&branch.body.statements)?,
+        pos: branch.pos,
+    })
+}
+
 /// 降级单条语句。
 fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
     match stmt {
@@ -191,6 +217,22 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
         // 由后端 lower_hir 在循环栈为空时报错（与 AST 直降同文）。
         Stmt::Break(b) => Ok(HirStmt::Break(b.pos)),
         Stmt::Continue(c) => Ok(HirStmt::Continue(c.pos)),
+        Stmt::Switch(switch) => {
+            let subject = match &switch.subject {
+                Some(expr) => Some(lower_expr(expr)?),
+                None => None,
+            };
+            let branches = switch
+                .branches
+                .iter()
+                .map(lower_switch_branch)
+                .collect::<LowerResult<Vec<_>>>()?;
+            Ok(HirStmt::Switch {
+                subject,
+                branches,
+                pos: switch.pos,
+            })
+        }
         other => Err(LowerError::unsupported(
             other.pos(),
             stmt_name(other),
