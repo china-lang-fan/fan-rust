@@ -8,8 +8,8 @@
 //!   不区分 core 原生与用户函数。
 //! - **携带源码位置**：所有节点保留 [`fan_ast::Position`]，为诊断与 LSP 留痕。
 //! - 当前覆盖切片：顶层函数、整数字面量、普通调用、返回/表达式语句、局部声明/赋值、
-//!   控制流（Block/If/While/Repeat/Times/Break/Continue）、Switch 多分支判断与二元运算
-//!   （含短路逻辑）。ForEach、Unary 及其余构造仍由降级器 fail-fast 拒绝。
+//!   控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断与
+//!   二元运算（含短路逻辑）。Unary、复合字面量及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -122,6 +122,22 @@ pub enum HirStmt {
     Times {
         /// 次数表达式（运行期须求值为整数）。
         count: HirExpr,
+        /// 循环体语句序列。
+        body: Vec<HirStmt>,
+        /// 语句位置。
+        pos: Position,
+    },
+    /// 遍历循环 `遍历 集合 中的 元素 [序号] ... 结束`。
+    ///
+    /// ForStep 类型标签、迭代/计数/元素/序号槽与作用域推进均属后端降级细节，
+    /// HIR 仅保留可迭代表达式、元素变量名、可选序号变量名与循环体。
+    ForEach {
+        /// 可迭代表达式（数组/字符串/字典，运行期按实际类型分派）。
+        iterable: HirExpr,
+        /// 元素变量名（字典单变量时为值）。
+        element: String,
+        /// 可选序号/键变量名；无第二迭代变量时为 `None`。
+        index: Option<String>,
         /// 循环体语句序列。
         body: Vec<HirStmt>,
         /// 语句位置。

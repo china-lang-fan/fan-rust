@@ -49,9 +49,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点五() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 5));
-        assert_eq!(HIR_VERSION.to_string(), "0.5");
+    fn 初始版本为零点六() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 6));
+        assert_eq!(HIR_VERSION.to_string(), "0.6");
     }
 
     #[test]
@@ -309,23 +309,6 @@ mod tests {
     }
 
     #[test]
-    fn 遍历循环仍显式报错() {
-        let cases = ["\
-定义 函数 测遍历(数组 数据)
-    遍历 数据 中的 元素
-        print(元素)
-    结束
-结束
-"];
-        for source in cases {
-            let (program, errors) = parse_program(source);
-            assert!(errors.is_empty(), "{errors:?}");
-            let err = lower_program(&program).expect_err("ForEach 应被拒绝");
-            assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
-        }
-    }
-
-    #[test]
     fn 降级计数循环为结构化times节点() {
         let source = "\
 定义 函数 计次(整数 上限) -> 整数
@@ -361,6 +344,71 @@ mod tests {
         // 节点不内嵌计数器名/槽位：HIR 文本中不应出现合成计数器。
         let dbg = format!("{:?}", hir);
         assert!(!dbg.contains("__times_counter__"), "HIR 不应含隐藏计数器名");
+    }
+
+    #[test]
+    fn 降级遍历为结构化foreach节点() {
+        let source = "\
+定义 函数 求和(数组 数据) -> 整数
+    变量 和 = 0
+    遍历 数据 中的 元素
+        和 = 和 + 元素
+    结束
+    遍历 数据 中的 值 序号
+        和 = 和 + 序号
+    结束
+    返回 和
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        // 第一条（Let 之后）是单变量遍历：index 为 None。
+        match &func.body[1] {
+            HirStmt::ForEach {
+                iterable,
+                element,
+                index,
+                body,
+                ..
+            } => {
+                assert!(matches!(iterable, HirExpr::Ident { name, .. } if name == "数据"));
+                assert_eq!(element, "元素");
+                assert!(index.is_none(), "单变量遍历 index 应为 None");
+                assert_eq!(body.len(), 1);
+            }
+            other => panic!("应为 ForEach，实际 {other:?}"),
+        }
+        // 第二条是双变量遍历：index 为 Some。
+        match &func.body[2] {
+            HirStmt::ForEach { element, index, .. } => {
+                assert_eq!(element, "值");
+                assert_eq!(index.as_deref(), Some("序号"));
+            }
+            other => panic!("应为 ForEach，实际 {other:?}"),
+        }
+        // 节点不内嵌 ForStep 标签/槽位/哨兵。
+        let dbg = format!("{:?}", hir);
+        assert!(!dbg.contains("ForStep"));
+        assert!(!dbg.contains("__foreach"));
+        assert!(!dbg.contains("65535"));
+    }
+
+    #[test]
+    fn 数组字面量作为遍历对象仍被拒() {
+        // 数组字面量 Expr::Array 尚未纳入 HIR 表达式切片，整段降级 fail-fast。
+        let source = "\
+定义 函数 字面量遍历() -> 整数
+    变量 和 = 0
+    遍历 [1、2、3] 中的 元素
+        和 = 和 + 元素
+    结束
+    返回 和
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let err = lower_program(&program).expect_err("数组字面量 iterable 应被拒绝");
+        assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
     }
 
     #[test]

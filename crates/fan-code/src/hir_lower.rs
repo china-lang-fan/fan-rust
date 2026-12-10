@@ -16,7 +16,7 @@ use fan_hir::{HirExpr, HirProgram, HirStmt, HirSwitchKind};
 
 use crate::chunk::{Arity, ChunkBuilder, FunctionChunk, ModuleChunk};
 use crate::compiler::scope::ScopeTracker;
-use crate::opcode::Opcode;
+use crate::opcode::{Opcode, FOR_NO_INDEX_SLOT, FOR_TAG_DYNAMIC};
 use crate::ConstValue;
 
 /// HIR 降级结果。
@@ -314,6 +314,13 @@ impl LowerCtx {
                 branches,
                 pos: _,
             } => self.lower_switch(subject, branches, builder, scope),
+            HirStmt::ForEach {
+                iterable,
+                element,
+                index,
+                body,
+                pos: _,
+            } => self.lower_foreach(iterable, element, index.as_deref(), body, builder, scope),
         }
     }
 
@@ -358,6 +365,76 @@ impl LowerCtx {
 
         builder.patch_jump(exit);
         builder.emit(Opcode::Pop); // 退出时弹出条件真值
+        let after_pop = builder.code_len();
+        let ctx = self.loops.pop().expect("循环上下文存在");
+        for jump in ctx.continues {
+            builder.patch_jump_to(jump, loop_start);
+        }
+        for jump in ctx.breaks {
+            builder.patch_jump_to(jump, after_pop);
+        }
+        Ok(())
+    }
+
+    /// 降级 `遍历 集合 中的 元素 [序号]`：可迭代对象与计数器存隐藏槽，ForStep 在
+    /// 运行期按动态类型推进并绑定迭代变量（与 AST 直降 compile_foreach 逐指令同构）。
+    fn lower_foreach(
+        &mut self,
+        iterable: &HirExpr,
+        element: &str,
+        index: Option<&str>,
+        body: &[HirStmt],
+        builder: &mut ChunkBuilder,
+        scope: &mut ScopeTracker,
+    ) -> HirLowerResult<()> {
+        // 当前切片下可达 iterable（标识符/调用/二元结果）在 AST 直降路径同样为动态标签。
+        let tag = FOR_TAG_DYNAMIC;
+
+        // 求值可迭代对象并保存到隐藏槽。
+        self.lower_expr(iterable, builder, scope)?;
+        let iter_slot = scope.declare("__foreach_iter__");
+        builder.emit(Opcode::StoreLocal(iter_slot));
+        let counter_slot = scope.declare("__foreach_counter__");
+        let zero = builder.add_constant(ConstValue::Int(0));
+        builder.emit(Opcode::Const(zero));
+        builder.emit(Opcode::StoreLocal(counter_slot));
+
+        // 先在当前作用域分配迭代变量槽位，再推进循环体作用域让名字在体内可见，
+        // 退出循环后这些名字不可见（与树遍历求值器的作用域一致）。
+        let elem_slot = scope.declare(element);
+        let index_slot = match index {
+            Some(name) => scope.declare(name),
+            None => FOR_NO_INDEX_SLOT,
+        };
+        scope.push();
+        scope.declare_at(element, elem_slot);
+        if let Some(name) = index {
+            scope.declare_at(name, index_slot);
+        }
+
+        let loop_start = builder.code_len();
+        self.loops.push(LoopCtx {
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+        builder.emit(Opcode::ForStep(
+            tag,
+            iter_slot,
+            counter_slot,
+            elem_slot,
+            index_slot,
+        ));
+        let exit = builder.emit(Opcode::JumpIfFalse(0));
+        builder.emit(Opcode::Pop); // 弹出“还有下一轮”的真值
+                                   // 作用域 push/pop 已由 ForEach 手动管理，body 不走 lower_block。
+        for stmt in body {
+            self.lower_stmt(stmt, builder, scope)?;
+        }
+        scope.pop();
+        builder.emit(Opcode::Jump(loop_start as u32));
+
+        builder.patch_jump(exit);
+        builder.emit(Opcode::Pop); // 退出时弹出假值
         let after_pop = builder.code_len();
         let ctx = self.loops.pop().expect("循环上下文存在");
         for jump in ctx.continues {
@@ -917,12 +994,11 @@ mod tests {
 
     #[test]
     fn 切片外构造在ast到hir阶段即被拒绝() {
-        // 遍历(ForEach) 不在控制流档切片内：lower_program 直接报错，HIR 降级不被触发。
+        // 一元表达式（Expr::Unary）仍不在 HIR 切片内：lower_program 直接报错，
+        // HIR 降级不被触发。ForEach 现已纳管，其 fail-fast 由 fan-hir 侧用例覆盖。
         let source = "\
-定义 函数 选择(数组 数据)
-    遍历 数据 中的 元素
-        print(元素)
-    结束
+定义 函数 取反(整数 甲) -> 整数
+    返回 -甲
 结束
 ";
         let (program, errors) = parse_program(source);
@@ -1129,6 +1205,87 @@ mod tests {
     结束
     重复 甲 减 100 次
         和 = 和 + 1
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 单变量遍历对拍() {
+        let source = "\
+定义 函数 求和(数组 数据) -> 整数
+    变量 和 = 0
+    遍历 数据 中的 元素
+        和 = 和 + 元素
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 元素加序号双变量遍历对拍() {
+        let source = "\
+定义 函数 带序号(数组 数据) -> 整数
+    变量 累计 = 0
+    遍历 数据 中的 元素 序号
+        累计 = 累计 + 元素 + 序号
+    结束
+    返回 累计
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 遍历内break与continue对拍() {
+        let source = "\
+定义 函数 跳项(数组 数据) -> 整数
+    变量 计数 = 0
+    遍历 数据 中的 元素
+        如果 元素 等于 0 那么
+            继续
+        结束
+        如果 元素 大于 5 那么
+            跳出
+        结束
+        计数 = 计数 + 1
+    结束
+    返回 计数
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 嵌套遍历槽位与作用域对拍() {
+        let source = "\
+定义 函数 嵌套(数组 外组, 数组 内组) -> 整数
+    变量 和 = 0
+    遍历 外组 中的 外元
+        遍历 内组 中的 内元
+            和 = 和 + 外元 + 内元
+        结束
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 函数调用作为遍历对象对拍() {
+        // iterable 为函数调用（动态标签）。被调函数用参数透传，避免触发 H2-1 尚未
+        // 实现的跨函数 upvalue 捕获（同级函数引用老路径发 LOAD_UPVALUE，超出当前切片）；
+        // DYNAMIC 标签的对拍语义已由本用例的 ForStep tag=3 覆盖。
+        let source = "\
+定义 函数 汇总(数组 数据) -> 整数
+    变量 和 = 0
+    遍历 标识(数据) 中的 元素 序号
+        和 = 和 + 序号
     结束
     返回 和
 结束
