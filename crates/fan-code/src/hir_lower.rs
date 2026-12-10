@@ -30,25 +30,45 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     let mut entry = ChunkBuilder::new();
     let mut root_scope = ScopeTracker::new();
 
-    // 先编译各函数体（函数表顺序即声明顺序，MakeClosure 以索引引用）。
+    // 预扫描：native 别名表（凡语名 → spec）。native 函数不生成函数体、不发
+    // MakeClosure，仅在根作用域占槽；普通函数照常编译进函数表。
+    let mut native_aliases: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for func in &program.functions {
-        let chunk = compile_function(func)?;
+        if let Some(native) = &func.native {
+            native_aliases.insert(func.name.clone(), native.spec.clone());
+        }
+    }
+
+    // 先编译各普通函数体（函数表顺序即声明顺序，MakeClosure 以索引引用）。
+    // native 函数跳过，不占函数表索引。
+    for func in &program.functions {
+        if func.native.is_some() {
+            continue;
+        }
+        let chunk = compile_function(func, &native_aliases)?;
         functions.push(chunk);
     }
 
-    // 模块入口：先为每个顶层函数复刻老编译器的「预占槽 + MakeClosure 绑定」。
-    for (index, func) in program.functions.iter().enumerate() {
+    // 模块入口：为每个顶层普通函数复刻老编译器的「预占槽 + MakeClosure 绑定」；
+    // native 函数仅 declare 占槽（栈上无函数值），与 AST 直降 compile_stmt 的 native 分支一致。
+    let mut function_index: u16 = 0;
+    for func in &program.functions {
         let slot = root_scope.declare_or_reuse_root(&func.name);
-        entry.emit(Opcode::MakeClosure(index as u16));
+        if func.native.is_some() {
+            continue;
+        }
+        entry.emit(Opcode::MakeClosure(function_index));
         entry.emit(Opcode::StoreLocal(slot));
         // 与老编译器一致：具名函数绑定后再把函数值留在栈上（声明表达式有值）。
         entry.emit(Opcode::LoadLocal(slot));
         // 模块入口对函数声明不保留该临时值，再存回同一槽位使栈净空（对齐 AST 直降）。
         entry.emit(Opcode::StoreLocal(slot));
+        function_index += 1;
     }
 
     // 编译模块入口语句。模块入口 in_module=true：表达式语句保留末值、不 Pop。
-    let mut ctx = LowerCtx::new(true);
+    let mut ctx = LowerCtx::new(true, native_aliases);
     for stmt in &program.entry {
         ctx.lower_entry_stmt(stmt, &mut entry, &mut root_scope)?;
     }
@@ -59,12 +79,17 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         entry: entry.build(),
         functions,
         top_slots,
+        exports: program.exports.clone(),
+        native_exports: program.native_exports.clone(),
         ..ModuleChunk::default()
     })
 }
 
 /// 编译单个 HIR 函数为 FunctionChunk。
-fn compile_function(func: &fan_hir::HirFunction) -> HirLowerResult<FunctionChunk> {
+fn compile_function(
+    func: &fan_hir::HirFunction,
+    native_aliases: &std::collections::HashMap<String, String>,
+) -> HirLowerResult<FunctionChunk> {
     let mut builder = ChunkBuilder::new();
     let mut scope = ScopeTracker::new();
 
@@ -81,7 +106,7 @@ fn compile_function(func: &fan_hir::HirFunction) -> HirLowerResult<FunctionChunk
         }
     }
 
-    let mut ctx = LowerCtx::new(false);
+    let mut ctx = LowerCtx::new(false, native_aliases.clone());
     for stmt in &func.body {
         ctx.lower_func_stmt(stmt, &mut builder, &mut scope)?;
     }
@@ -110,6 +135,8 @@ fn compile_function(func: &fan_hir::HirFunction) -> HirLowerResult<FunctionChunk
 /// 降级上下文：区分模块入口与函数体（决定表达式语句是否 Pop）。
 struct LowerCtx {
     in_module: bool,
+    /// native 别名表（凡语名 → Runtime 原生 spec），按名调用命中时改写为 CallNative。
+    native_aliases: std::collections::HashMap<String, String>,
     /// 嵌套循环的跳转回填栈，与 AST 直降编译器的 LoopCtx 同构。
     loops: Vec<LoopCtx>,
 }
@@ -123,9 +150,10 @@ struct LoopCtx {
 }
 
 impl LowerCtx {
-    fn new(in_module: bool) -> Self {
+    fn new(in_module: bool, native_aliases: std::collections::HashMap<String, String>) -> Self {
         LowerCtx {
             in_module,
+            native_aliases,
             loops: Vec::new(),
         }
     }
@@ -626,7 +654,32 @@ impl LowerCtx {
             }
             HirExpr::Call { name, args, .. } => {
                 let has_spread = args.iter().any(|a| matches!(a, HirExpr::Spread { .. }));
-                if has_spread {
+                // 与 AST 直降 compile_call 一致：native 别名查询无条件、不检查局部遮蔽
+                // （别名表只登记顶层 定义 原生 名；遮蔽语义由运行期名字解析负责）。
+                let native_spec = self.native_aliases.get(name).cloned();
+                if let Some(spec) = native_spec {
+                    // 原生别名：spec 入常量池，发 CallNative(/Marked)，不压 callee。
+                    if has_spread {
+                        builder.emit(Opcode::PushMark);
+                        for arg in args {
+                            match arg {
+                                HirExpr::Spread { value, .. } => {
+                                    self.lower_expr(value, builder, scope)?;
+                                    builder.emit(Opcode::Spread);
+                                }
+                                other => self.lower_expr(other, builder, scope)?,
+                            }
+                        }
+                        let spec_idx = builder.add_constant(ConstValue::Str(spec));
+                        builder.emit(Opcode::CallNativeMarked(spec_idx));
+                    } else {
+                        for arg in args {
+                            self.lower_expr(arg, builder, scope)?;
+                        }
+                        let spec_idx = builder.add_constant(ConstValue::Str(spec));
+                        builder.emit(Opcode::CallNative(spec_idx, args.len() as u8));
+                    }
+                } else if has_spread {
                     // 含展开实参：压标记，逐项摊平，压 callee，最后 CallMarked（无 argc）。
                     builder.emit(Opcode::PushMark);
                     for arg in args {
@@ -993,6 +1046,10 @@ mod tests {
         // 顶层槽位与导出一致。
         assert_eq!(ast_chunk.top_slots, hir_chunk.top_slots, "top_slots 不一致");
         assert_eq!(ast_chunk.exports, hir_chunk.exports, "exports 不一致");
+        assert_eq!(
+            ast_chunk.native_exports, hir_chunk.native_exports,
+            "native_exports 不一致"
+        );
 
         // 常量池：去重后的值集合相等（不要求索引/顺序一致）。
         let mut a_consts = ast_chunk.entry.constants.clone();
@@ -1367,6 +1424,7 @@ mod tests {
         let program = HirProgram {
             entry: vec![switch],
             functions: Vec::new(),
+            ..Default::default()
         };
         let hir_err = lower_hir(&program).expect_err("缺 subject 的值匹配应报错");
         assert!(
@@ -1873,5 +1931,153 @@ mod tests {
             // 依次为数组字面量(0)、字符串字面量(1)、字典字面量(2)。
             assert_eq!(tags, vec!["0", "1", "2"], "静态标签序列不符：{tags:?}");
         }
+    }
+
+    #[test]
+    fn 原生绑定与公开导出对拍() {
+        // core 裸名 + ext 模块.函数；native 不进函数表，公开者进 native_exports/exports。
+        let source = "\
+定义 公开 原生(\"print\") 函数 打印(任意... 值)
+    返回 空
+结束
+
+定义 原生(\"json.jsonEncode\") 函数 编码(任意 值) -> 字符串
+    返回 \"\"
+结束
+
+定义 公开 函数 普通(整数 甲) -> 整数
+    返回 甲
+结束
+
+定义 公开 变量 计数 = 3
+";
+        assert_parity(source);
+        // 显式坐实 native 不进函数表、普通函数进表。
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk: ModuleChunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let names = |c: &ModuleChunk| {
+            c.functions
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&ast_chunk), names(&hir_chunk));
+        assert_eq!(names(&hir_chunk), vec!["普通".to_string()]);
+        assert_eq!(
+            hir_chunk.native_exports,
+            vec![("打印".to_string(), "print".to_string())]
+        );
+        assert_eq!(
+            hir_chunk.exports,
+            vec!["打印".to_string(), "普通".to_string(), "计数".to_string()]
+        );
+    }
+
+    #[test]
+    fn 原生调用与含展开实参对拍() {
+        // 普通原生调用发 CallNative；含展开实参发 CallNativeMarked。
+        let source = "\
+定义 原生(\"print\") 函数 打印(任意... 值)
+    返回 空
+结束
+
+定义 函数 调用面(整数 甲) -> 整数
+    打印(甲, 2)
+    打印(...[1, 2], ...[3])
+    返回 甲
+结束
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let body = &hir_chunk.functions[0].body;
+        let texts = op_texts(body);
+        assert!(
+            texts.iter().any(|t| t.starts_with("CALL_NATIVE")),
+            "应发 CallNative：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with("CALL_NATIVE_MARKED")),
+            "应发 CallNativeMarked：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.starts_with("CALL_MARKED")),
+            "不应发普通 CallMarked"
+        );
+    }
+
+    #[test]
+    fn native别名匹配不检查局部遮蔽与老路径一致() {
+        // 即使参数与 native 别名同名，编译期别名查询无条件命中（对齐 compile_call：
+        // native 别名不做 bound 检查，遮蔽由运行期名字解析负责），两路径都发 CallNative。
+        let source = "\
+定义 原生(\"print\") 函数 打印(任意... 值)
+    返回 空
+结束
+
+定义 函数 遮蔽面(整数 打印) -> 整数
+    打印(打印)
+    返回 打印
+结束
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let texts = op_texts(&hir_chunk.functions[0].body);
+        assert!(
+            texts.iter().any(|t| t.starts_with("CALL_NATIVE")),
+            "别名应无条件命中发 CallNative：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn native与普通函数交错声明的函数表槽位对拍() {
+        // native 跳过 MakeClosure、普通函数索引连续，锁定函数表与 top_slots 不错位。
+        // 函数体内只调 native 别名（不跨函数引用普通函数，规避已知 upvalue 边界）。
+        let source = "\
+定义 原生(\"a\") 函数 原生甲(整数 数) -> 整数
+    返回 数
+结束
+
+定义 函数 普通乙(整数 数) -> 整数
+    原生甲(数)
+    返回 数
+结束
+
+定义 原生(\"b\") 函数 原生丙(整数 数) -> 整数
+    返回 数
+结束
+
+定义 函数 普通丁(整数 数) -> 整数
+    原生丙(数)
+    返回 数
+结束
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk: ModuleChunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let names = |c: &ModuleChunk| {
+            c.functions
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>()
+        };
+        // 两个 native 不进函数表，仅两个普通函数，顺序与 AST 直降一致。
+        assert_eq!(names(&ast_chunk), names(&hir_chunk));
+        assert_eq!(
+            names(&hir_chunk),
+            vec!["普通乙".to_string(), "普通丁".to_string()]
+        );
+        assert_eq!(ast_chunk.top_slots, hir_chunk.top_slots);
     }
 }

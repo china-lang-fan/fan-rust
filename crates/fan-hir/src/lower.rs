@@ -1,22 +1,24 @@
 //! AST → HIR 降级器。
 //!
-//! 覆盖切片：顶层函数声明（可被可见性包裹）、模块入口语句、局部声明/赋值、
-//! 标识符引用、返回语句、表达式语句、整数字面量、普通（非分段）函数调用、
-//! 二元运算（含短路逻辑）、控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、
-//! Switch 多分支判断、基础字面量（字符串/布尔/空值/小数/字符）、一元运算，成员/下标
-//! 访问、方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片字面量、
-//! 展开与多目标声明/赋值。命中任何 EVOLVING 或切片外构造（插值字符串、类实例化复合
-//! 字面量、类型转换、隐式接收者调用等）时返回
+//! 覆盖切片：顶层函数声明（可被可见性包裹，含 `定义 原生(...) 函数` 原生绑定）、
+//! 模块入口语句、局部声明/赋值、标识符引用、返回语句、表达式语句、整数字面量、
+//! 普通（非分段）函数调用、二元运算（含短路逻辑）、控制流（Block/If/While/Repeat/
+//! Times/ForEach/Break/Continue）、Switch 多分支判断、基础字面量（字符串/布尔/空值/
+//! 小数/字符）、一元运算，成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，
+//! 以及数组/字典/元组/切片字面量、展开与多目标声明/赋值；顶层公开（`公开`）绑定与
+//! 公开原生别名被收集进 HirProgram 的 exports/native_exports。命中任何 EVOLVING 或
+//! 切片外构造（模块导入、默认参数、分段函数、插值字符串、类实例化复合字面量、类型
+//! 转换、隐式接收者调用、非 VarDecl/非 Public 的可见性包裹等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
-use fan_ast::stmt::Stmt;
+use fan_ast::stmt::{Stmt, Visibility};
 use fan_ast::Program;
 
 use crate::error::LowerError;
 use crate::node::{
-    HirBranch, HirDictPair, HirExpr, HirFunction, HirParam, HirProgram, HirStmt, HirSwitchBranch,
-    HirSwitchKind,
+    HirBranch, HirDictPair, HirExpr, HirFunction, HirNativeDecl, HirParam, HirProgram, HirStmt,
+    HirSwitchBranch, HirSwitchKind, HirVisibility,
 };
 
 /// 降级结果别名。
@@ -26,37 +28,56 @@ pub type LowerResult<T> = Result<T, LowerError>;
 pub fn lower_program(program: &Program) -> LowerResult<HirProgram> {
     let mut functions = Vec::new();
     let mut entry = Vec::new();
+    let mut exports = Vec::new();
+    let mut native_exports = Vec::new();
     for stmt in &program.statements {
-        lower_top_level(stmt, &mut functions, &mut entry)?;
+        lower_top_level(
+            stmt,
+            &mut functions,
+            &mut entry,
+            &mut exports,
+            &mut native_exports,
+        )?;
     }
-    Ok(HirProgram { entry, functions })
+    Ok(HirProgram {
+        entry,
+        functions,
+        exports,
+        native_exports,
+    })
 }
 
-/// 降级顶层语句：函数声明收集进 `functions`，其余受支持语句进入模块入口 `entry`。
+/// 降级顶层语句：函数声明收集进 `functions`，其余受支持语句进入模块入口 `entry`；
+/// 公开绑定名按首次出现去重收集进 `exports`，公开原生别名进 `native_exports`。
 fn lower_top_level(
     stmt: &Stmt,
     functions: &mut Vec<HirFunction>,
     entry: &mut Vec<HirStmt>,
+    exports: &mut Vec<String>,
+    native_exports: &mut Vec<(String, String)>,
 ) -> LowerResult<()> {
     match stmt {
-        Stmt::VarDecl(decl) => match &decl.value {
-            Some(Expr::Function(func)) => {
-                functions.push(lower_function(&decl.name, func)?);
-                Ok(())
+        Stmt::VarDecl(decl) => lower_var_decl_top(decl, functions, entry, exports, native_exports),
+        // 穿透 `公开`/`私有` 包裹：本档仅承接 Public + 内层 VarDecl。
+        Stmt::Visibility(v) => {
+            if v.visibility != Visibility::Public {
+                return Err(LowerError::unsupported(
+                    v.pos,
+                    "Stmt::Visibility",
+                    "非 Public（私有/文件级）可见性包裹本档暂不支持",
+                ));
             }
-            // 顶层非函数变量声明：作为模块入口的局部声明。
-            Some(_) => {
-                entry.push(lower_var_decl(decl)?);
-                Ok(())
+            match &*v.inner {
+                Stmt::VarDecl(decl) => {
+                    lower_var_decl_top(decl, functions, entry, exports, native_exports)
+                }
+                other => Err(LowerError::unsupported(
+                    other.pos(),
+                    stmt_name(other),
+                    "可见性包裹内层仅支持 VarDecl（函数/变量声明）",
+                )),
             }
-            None => Err(LowerError::unsupported(
-                decl.pos,
-                "Stmt::VarDecl",
-                "无初值变量声明暂不支持",
-            )),
-        },
-        // 穿透 `公开`/`私有` 包裹。
-        Stmt::Visibility(v) => lower_top_level(&v.inner, functions, entry),
+        }
         // 模块入口允许的普通语句。
         Stmt::Assign(_) | Stmt::Expr(_) | Stmt::Return(_) => {
             entry.push(lower_stmt(stmt)?);
@@ -66,6 +87,47 @@ fn lower_top_level(
             other.pos(),
             stmt_name(other),
             "该顶层构造暂不支持（或属演进中特性）",
+        )),
+    }
+}
+
+/// 降级一条顶层 VarDecl：函数（含原生绑定）进函数表，非函数变量进模块入口；
+/// 同时按其可见性登记公开导出。
+fn lower_var_decl_top(
+    decl: &fan_ast::stmt::VarDecl,
+    functions: &mut Vec<HirFunction>,
+    entry: &mut Vec<HirStmt>,
+    exports: &mut Vec<String>,
+    native_exports: &mut Vec<(String, String)>,
+) -> LowerResult<()> {
+    let is_public = decl.visibility == Visibility::Public;
+    match &decl.value {
+        Some(Expr::Function(func)) => {
+            let lowered = lower_function(&decl.name, func, decl.visibility)?;
+            // 公开原生别名没有运行期槽值，登记 (凡语名, spec) 供加载器导出真实 Builtin。
+            if is_public {
+                if let Some(native) = &lowered.native {
+                    native_exports.push((decl.name.clone(), native.spec.clone()));
+                }
+                if !exports.contains(&decl.name) {
+                    exports.push(decl.name.clone());
+                }
+            }
+            functions.push(lowered);
+            Ok(())
+        }
+        // 顶层非函数变量声明：作为模块入口的局部声明。
+        Some(_) => {
+            entry.push(lower_var_decl(decl)?);
+            if is_public && !exports.contains(&decl.name) {
+                exports.push(decl.name.clone());
+            }
+            Ok(())
+        }
+        None => Err(LowerError::unsupported(
+            decl.pos,
+            "Stmt::VarDecl",
+            "无初值变量声明暂不支持",
         )),
     }
 }
@@ -80,22 +142,36 @@ fn lower_var_decl(decl: &fan_ast::stmt::VarDecl) -> LowerResult<HirStmt> {
     })
 }
 
-/// 降级一个函数字面量为 HIR 函数。
-fn lower_function(name: &str, func: &FunctionLit) -> LowerResult<HirFunction> {
-    // 原生绑定函数属 FFI/宿主契约面，H1 不建模。
-    if func.native.is_some() {
-        return Err(LowerError::unsupported(
-            func.pos,
-            "FunctionLit.native",
-            "带 原生(\"...\") 绑定的函数属宿主契约面，H1 暂不支持",
-        ));
+/// 把 AST 可见性三态映射为 HIR 可见性。
+fn map_visibility(vis: Visibility) -> HirVisibility {
+    match vis {
+        Visibility::File => HirVisibility::File,
+        Visibility::Public => HirVisibility::Public,
+        Visibility::Private => HirVisibility::Private,
     }
+}
+
+/// 由 AST 原生声明构造后端中立的 HIR 原生声明（按第一个 `.` 拆 module/name）。
+fn lower_native(decl: &fan_ast::expr::NativeDecl) -> HirNativeDecl {
+    HirNativeDecl {
+        spec: decl.spec.clone(),
+        module: decl.module.clone(),
+        name: decl.name.clone(),
+    }
+}
+
+/// 降级一个函数字面量为 HIR 函数。
+fn lower_function(
+    name: &str,
+    func: &FunctionLit,
+    visibility: Visibility,
+) -> LowerResult<HirFunction> {
     // 分段（mixfix）函数属 EVOLVING 的高级分派面。
     if func.is_segmented() {
         return Err(LowerError::unsupported(
             func.pos,
             "FunctionLit(segmented)",
-            "分段/混fix 函数属演进中的高级分派，H1 暂不支持",
+            "分段/混fix 函数属演进中的高级分派，本档暂不支持",
         ));
     }
 
@@ -105,7 +181,7 @@ fn lower_function(name: &str, func: &FunctionLit) -> LowerResult<HirFunction> {
             return Err(LowerError::unsupported(
                 func.pos,
                 "Parameter.default",
-                "带默认值的参数 H1 暂不支持",
+                "带默认值的参数本档暂不支持",
             ));
         }
         params.push(HirParam {
@@ -115,6 +191,8 @@ fn lower_function(name: &str, func: &FunctionLit) -> LowerResult<HirFunction> {
         });
     }
 
+    // 原生绑定：结构化承载契约，兜底函数体仍照常降级（回退语义要求体不丢）。
+    let native = func.native.as_ref().map(|d| lower_native(d));
     let body = lower_block(&func.body.statements)?;
     let return_types = func.return_types.iter().map(|t| t.0.clone()).collect();
 
@@ -123,6 +201,8 @@ fn lower_function(name: &str, func: &FunctionLit) -> LowerResult<HirFunction> {
         params,
         body,
         return_types,
+        native,
+        visibility: map_visibility(visibility),
         pos: func.pos,
     })
 }

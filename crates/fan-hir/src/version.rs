@@ -48,4 +48,6 @@ impl std::fmt::Display for HirVersion {
 ///   FieldAssign/IndexAssign 语句，major 不变。
 /// - `0.9`（复合量档）：minor 追加 Array/Tuple/Dict/Slice/Spread 表达式与
 ///   MultiDecl/MultiAssign 语句，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 9);
+/// - `0.10`（原生可见性档）：minor 追加 HirNativeDecl、HirVisibility 与 HirProgram 的
+///   exports/native_exports 模块导出承载，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 10);

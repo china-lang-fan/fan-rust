@@ -31,7 +31,8 @@ pub mod version;
 pub use error::LowerError;
 pub use lower::{lower_program, LowerResult};
 pub use node::{
-    HirBranch, HirExpr, HirFunction, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind,
+    HirBranch, HirExpr, HirFunction, HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch,
+    HirSwitchKind, HirVisibility,
 };
 pub use version::{HirVersion, HIR_VERSION};
 
@@ -49,9 +50,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点九() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 9));
-        assert_eq!(HIR_VERSION.to_string(), "0.9");
+    fn 初始版本为零点十() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 10));
+        assert_eq!(HIR_VERSION.to_string(), "0.10");
     }
 
     #[test]
@@ -941,5 +942,107 @@ mod tests {
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "{errors:?}");
         assert!(lower_program(&program).is_err());
+    }
+
+    #[test]
+    fn 原生绑定结构化承载且保留兜底体() {
+        // core 裸名与 ext 模块.函数两组契约；native 函数的兜底体不丢。
+        let source = "\
+定义 公开 原生(\"print\") 函数 打印(任意... 值)
+    返回 空
+结束
+
+定义 原生(\"json.jsonEncode\") 函数 编码(任意 值) -> 字符串
+    返回 \"\"
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.functions.len(), 2);
+
+        let core = &hir.functions[0];
+        let native = core.native.as_ref().expect("core native 应被承载");
+        assert_eq!(native.spec, "print");
+        assert_eq!(native.module, None);
+        assert_eq!(native.name, "print");
+        assert_eq!(core.visibility, HirVisibility::Public);
+        assert!(!core.body.is_empty(), "兜底函数体应保留");
+
+        let ext = &hir.functions[1];
+        let native = ext.native.as_ref().expect("ext native 应被承载");
+        assert_eq!(native.spec, "json.jsonEncode");
+        assert_eq!(native.module.as_deref(), Some("json"));
+        assert_eq!(native.name, "jsonEncode");
+        // 未写可见性关键字 → 默认文件级，不进 exports。
+        assert_eq!(ext.visibility, HirVisibility::File);
+
+        // 公开 native 同时进 native_exports 与 exports。
+        assert_eq!(
+            hir.native_exports,
+            vec![("打印".to_string(), "print".to_string())]
+        );
+        assert_eq!(hir.exports, vec!["打印".to_string()]);
+    }
+
+    #[test]
+    fn 公开函数与变量按首次出现去重导出() {
+        let source = "\
+定义 公开 函数 甲() -> 整数
+    返回 1
+结束
+定义 公开 变量 乙 = 2
+定义 函数 丙()
+    返回 空
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.exports, vec!["甲".to_string(), "乙".to_string()]);
+        assert!(hir.native_exports.is_empty());
+        // 普通公开函数不带 native 标记。
+        assert!(hir.functions[0].native.is_none());
+        assert_eq!(hir.functions[0].visibility, HirVisibility::Public);
+        assert_eq!(hir.functions[1].visibility, HirVisibility::File);
+    }
+
+    #[test]
+    fn 导入与默认参数分段函数仍显式报错() {
+        // 本档切片外：Import、Param.default、segmented 继续 fail-fast。
+        let cases = [
+            "\
+定义 函数 入口()
+    导入 \"基础/系统\" 作为 系统
+    返回 空
+结束
+",
+            "\
+定义 函数 带缺省(字符串 消息 = \"x\") -> 字符串
+    返回 消息
+结束
+",
+            "\
+函数 标记(字符串 值)的状态为无效() -> 字符串
+    返回 值
+结束
+",
+        ];
+        for source in cases {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "{errors:?}");
+            let err = lower_program(&program).expect_err("切片外构造应被拒绝");
+            assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+        }
+    }
+
+    #[test]
+    fn hir节点不含原生指令与槽位序号() {
+        let source = "\
+定义 公开 原生(\"print\") 函数 打印(任意... 值)
+    返回 空
+结束
+";
+        let hir = lower_src(source);
+        let debug = format!("{hir:?}");
+        assert!(!debug.contains("CallNative"));
+        assert!(!debug.contains("CALL_NATIVE"));
+        assert!(!debug.contains("StoreLocal"));
     }
 }

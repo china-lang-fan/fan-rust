@@ -11,8 +11,10 @@
 //!   控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、
 //!   二元运算（含短路逻辑）、基础字面量（字符串/布尔/空值/小数/字符）、一元运算，
 //!   成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片
-//!   字面量、展开与多目标声明/赋值。
-//!   插值字符串、类实例化复合字面量、类型转换及其余构造仍由降级器 fail-fast 拒绝。
+//!   字面量、展开与多目标声明/赋值；另承载原生绑定（`定义 原生("...") 函数`）与
+//!   顶层可见性/公开导出（`公开`）。
+//!   插值字符串、类实例化复合字面量、类型转换、模块导入、默认参数、分段函数及其余
+//!   构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -21,8 +23,38 @@ use fan_ast::Position;
 pub struct HirProgram {
     /// 模块入口（顶层）语句序列，对应字节码的 entry 块。
     pub entry: Vec<HirStmt>,
-    /// 顶层函数集合。
+    /// 顶层函数集合（含原生绑定函数；后者不生成字节码函数体）。
     pub functions: Vec<HirFunction>,
+    /// 公开导出的顶层绑定名，按源码首次出现顺序去重。
+    pub exports: Vec<String>,
+    /// 公开原生别名：(凡语函数名, Runtime 原生 spec 名)，按首次出现顺序。
+    pub native_exports: Vec<(String, String)>,
+}
+
+/// 顶层声明的可见性级别，对齐 `fan_ast::stmt::Visibility`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HirVisibility {
+    /// 默认：仅当前文件（模块）内可访问。
+    #[default]
+    File,
+    /// `公开`：可跨模块访问。
+    Public,
+    /// `私有`：模块级等同默认；模型字段/方法仅本模型方法内可访问。
+    Private,
+}
+
+/// `定义 原生("模块.函数") 函数 ...` 的原生绑定（后端中立，只承载契约字符串）。
+///
+/// 与 `fan_ast::expr::NativeDecl` 同构：`spec` 是源码原始英文契约串，按第一个 `.`
+/// 拆出模块前缀（core 组裸名为 `None`）与短名。HIR 不引用任何运行时原生表/Builtin。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirNativeDecl {
+    /// 原始绑定字符串，如 `system.print` 或 `print`。
+    pub spec: String,
+    /// 模块前缀（`.` 之前的部分）；无模块前缀时为 `None`。
+    pub module: Option<String>,
+    /// 原生函数名（`.` 之后的部分）。
+    pub name: String,
 }
 
 /// 一个函数定义。
@@ -36,6 +68,11 @@ pub struct HirFunction {
     pub body: Vec<HirStmt>,
     /// 声明的返回类型名；未标注或无返回值为空向量/空串成员。
     pub return_types: Vec<String>,
+    /// 原生绑定；`Some` 表示 `定义 原生(...)`，后端不生成函数体、按 spec 改写调用点。
+    /// 兜底函数体仍保留在 `body`，供找不到原生实现时回退执行的运行期语义使用。
+    pub native: Option<HirNativeDecl>,
+    /// 顶层声明的可见性（默认文件级）。
+    pub visibility: HirVisibility,
     /// 函数在源码中的起始位置。
     pub pos: Position,
 }
