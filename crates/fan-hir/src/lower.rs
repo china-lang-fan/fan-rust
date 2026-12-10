@@ -3,8 +3,9 @@
 //! 覆盖切片：顶层函数声明（可被可见性包裹）、模块入口语句、局部声明/赋值、
 //! 标识符引用、返回语句、表达式语句、整数字面量、普通（非分段）函数调用、
 //! 二元运算（含短路逻辑）、控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、
-//! Switch 多分支判断，以及基础字面量（字符串/布尔/空值/小数/字符）与一元运算。命中任何
-//! EVOLVING 或切片外构造（插值字符串、成员/下标、复合字面量等）时返回
+//! Switch 多分支判断、基础字面量（字符串/布尔/空值/小数/字符）、一元运算，以及成员/下标
+//! 访问、方法调用、无括号零参调用与字段/下标赋值。命中任何 EVOLVING 或切片外构造
+//! （插值字符串、切片、复合字面量、隐式接收者调用等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
@@ -246,6 +247,18 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
                 pos: switch.pos,
             })
         }
+        Stmt::FieldAssign(a) => Ok(HirStmt::FieldAssign {
+            object: Box::new(lower_expr(&a.object)?),
+            name: a.name.clone(),
+            value: lower_expr(&a.value)?,
+            pos: a.pos,
+        }),
+        Stmt::IndexAssign(a) => Ok(HirStmt::IndexAssign {
+            target: Box::new(lower_expr(&a.target)?),
+            index: lower_expr(&a.index)?,
+            value: lower_expr(&a.value)?,
+            pos: a.pos,
+        }),
         other => Err(LowerError::unsupported(
             other.pos(),
             stmt_name(other),
@@ -271,14 +284,29 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
                     "分段/混fix 调用属演进中的高级分派，H1 暂不支持",
                 ));
             }
-            // H1 仅接受标识符 callee；成员调用、匿名调用等暂不支持。
+            // 方法调用：callee 为成员访问时转 MethodCall（后端按 实参→接收者→
+            // GetMember→Call 降级）；下标/其他 callee 仍 fail-fast。
+            if let Expr::Member(m) = &*call.callee {
+                let args = call
+                    .args
+                    .iter()
+                    .map(lower_expr)
+                    .collect::<LowerResult<Vec<_>>>()?;
+                return Ok(HirExpr::MethodCall {
+                    receiver: Box::new(lower_expr(&m.object)?),
+                    name: m.name.clone(),
+                    args,
+                    pos: call.pos,
+                });
+            }
+            // 按名普通调用：仅接受标识符 callee；下标/复合 callee 暂不支持。
             let name = match &*call.callee {
                 Expr::Ident(id) => id.name.clone(),
                 other => {
                     return Err(LowerError::unsupported(
                         other.pos(),
                         "CallExpr.callee",
-                        "H1 仅支持按名字的普通函数调用，成员/复合 callee 暂不支持",
+                        "仅支持按名调用或成员方法调用，下标/复合 callee 暂不支持",
                     ));
                 }
             };
@@ -312,6 +340,32 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             operand: Box::new(lower_expr(&u.right)?),
             pos: u.pos,
         }),
+        // 成员访问：object 递归降级，成员名如实保留，链式由嵌套节点表达。
+        Expr::Member(m) => Ok(HirExpr::Member {
+            object: Box::new(lower_expr(&m.object)?),
+            name: m.name.clone(),
+            pos: m.pos,
+        }),
+        // 下标访问：target/index 递归降级。
+        Expr::Index(i) => Ok(HirExpr::Index {
+            target: Box::new(lower_expr(&i.target)?),
+            index: Box::new(lower_expr(&i.index)?),
+            pos: i.pos,
+        }),
+        // 无括号零参调用：仅承接 auto_call=true（运行期是函数才调用）。
+        Expr::MaybeCall(mc) => {
+            if !mc.auto_call {
+                return Err(LowerError::unsupported(
+                    mc.pos,
+                    "Expr::MaybeCall",
+                    "auto_call=false 的无括号引用暂不支持",
+                ));
+            }
+            Ok(HirExpr::MaybeCall {
+                callee: Box::new(lower_expr(&mc.callee)?),
+                pos: mc.pos,
+            })
+        }
         // 并发派生属 EVOLVING，给出明确原因。
         Expr::Spawn(inner) => Err(LowerError::unsupported(
             inner.pos(),

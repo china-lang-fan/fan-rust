@@ -49,9 +49,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点七() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 7));
-        assert_eq!(HIR_VERSION.to_string(), "0.7");
+    fn 初始版本为零点八() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 8));
+        assert_eq!(HIR_VERSION.to_string(), "0.8");
     }
 
     #[test]
@@ -501,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn 插值字符串与成员访问仍显式报错() {
+    fn 插值字符串与切片表达式仍显式报错() {
         let cases = [
             "\
 定义 函数 插值(整数 甲) -> 字符串
@@ -509,8 +509,8 @@ mod tests {
 结束
 ",
             "\
-定义 函数 成员(数组 甲) -> 整数
-    返回 甲 的 长度
+定义 函数 切片(数组 甲) -> 数组
+    返回 甲[1:3]
 结束
 ",
         ];
@@ -520,6 +520,105 @@ mod tests {
             let err = lower_program(&program).expect_err("切片外表达式应被拒绝");
             assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
         }
+    }
+
+    #[test]
+    fn 降级成员与下标及方法调用为结构化节点() {
+        let source = "\
+定义 函数 成员面(数组 名单, 字典 映射) -> 整数
+    变量 长 = 名单 的 长度
+    名单.追加(5)
+    变量 项 = 名单[0]
+    变量 链 = 映射 的 配置 的 端口
+    返回 项
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        // body[0]: Let(Member)；成员访问 object 为标识符。
+        match &func.body[0] {
+            HirStmt::Let { value, .. } => match value {
+                HirExpr::Member { object, name, .. } => {
+                    assert_eq!(name, "长度");
+                    assert!(matches!(object.as_ref(), HirExpr::Ident { .. }));
+                }
+                other => panic!("应为 Member，实际 {other:?}"),
+            },
+            other => panic!("应为 Let，实际 {other:?}"),
+        }
+        // body[1]: 表达式语句 MethodCall（名单.追加(5)）。
+        match &func.body[1] {
+            HirStmt::Expr(HirExpr::MethodCall {
+                receiver,
+                name,
+                args,
+                ..
+            }) => {
+                assert_eq!(name, "追加");
+                assert_eq!(args.len(), 1);
+                assert!(matches!(receiver.as_ref(), HirExpr::Ident { .. }));
+            }
+            other => panic!("应为 MethodCall 表达式语句，实际 {other:?}"),
+        }
+        // body[2]: Let(Index)。
+        match &func.body[2] {
+            HirStmt::Let { value, .. } => assert!(matches!(value, HirExpr::Index { .. })),
+            other => panic!("应为 Let(Index)，实际 {other:?}"),
+        }
+        // body[3]: 链式成员 → Member(Member(Ident))。
+        match &func.body[3] {
+            HirStmt::Let { value, .. } => match value {
+                HirExpr::Member { object, name, .. } => {
+                    assert_eq!(name, "端口");
+                    assert!(matches!(object.as_ref(), HirExpr::Member { .. }));
+                }
+                other => panic!("应为嵌套 Member，实际 {other:?}"),
+            },
+            other => panic!("应为 Let，实际 {other:?}"),
+        }
+        // 节点不内嵌 opcode/常量池痕迹。
+        let dbg = format!("{hir:?}");
+        assert!(!dbg.contains("GetMember"));
+        assert!(!dbg.contains("ConstValue"));
+    }
+
+    #[test]
+    fn 降级两类赋值与无括号零参调用() {
+        let source = "\
+定义 函数 赋值面(数组 名单, 字典 映射) -> 整数
+    名单[1] = 9
+    映射 的 名 = \"凡\"
+    名单.长度
+    变量 零参 = 0
+    返回 零参
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        assert!(matches!(&func.body[0], HirStmt::IndexAssign { .. }));
+        assert!(matches!(&func.body[1], HirStmt::FieldAssign { .. }));
+        // 独立表达式语句里的无括号成员：parser 产 MaybeCall(auto)。
+        match &func.body[2] {
+            HirStmt::Expr(HirExpr::MaybeCall { callee, .. }) => {
+                assert!(matches!(callee.as_ref(), HirExpr::Member { .. }));
+            }
+            other => panic!("应为 Expr(MaybeCall)，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 下标callee调用与隐式接收者仍被拒() {
+        // Index 作 callee 的调用不在本档承接（fan-sdk 仅 2 例），应 fail-fast。
+        let source = "\
+定义 函数 下标调用(数组 名单) -> 整数
+    变量 果 = 名单[0](1)
+    返回 果
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let err = lower_program(&program).expect_err("Index-callee 调用应被拒绝");
+        assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
     }
 
     #[test]

@@ -44,4 +44,6 @@ impl std::fmt::Display for HirVersion {
 ///   major 不变。
 /// - `0.7`（表达式字面量档）：minor 追加五类基础字面量（Str/Bool/Nil/Float/Char）
 ///   与一元运算 `Unary` 表达式，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 7);
+/// - `0.8`（成员方法档）：minor 追加 Member/Index/MethodCall/MaybeCall 表达式与
+///   FieldAssign/IndexAssign 语句，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 8);

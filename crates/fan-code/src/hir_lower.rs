@@ -321,6 +321,32 @@ impl LowerCtx {
                 body,
                 pos: _,
             } => self.lower_foreach(iterable, element, index.as_deref(), body, builder, scope),
+            HirStmt::FieldAssign {
+                object,
+                name,
+                value,
+                pos: _,
+            } => {
+                // 栈序对齐 compile_stmt：object 先、value 后，发 SetMember。
+                self.lower_expr(object, builder, scope)?;
+                self.lower_expr(value, builder, scope)?;
+                let idx = builder.add_constant(ConstValue::Str(name.clone()));
+                builder.emit(Opcode::SetMember(idx));
+                Ok(())
+            }
+            HirStmt::IndexAssign {
+                target,
+                index,
+                value,
+                pos: _,
+            } => {
+                // target、index、value 依次压栈，发无操作数 SetIndex。
+                self.lower_expr(target, builder, scope)?;
+                self.lower_expr(index, builder, scope)?;
+                self.lower_expr(value, builder, scope)?;
+                builder.emit(Opcode::SetIndex);
+                Ok(())
+            }
         }
     }
 
@@ -630,6 +656,46 @@ impl LowerCtx {
                 self.lower_expr(operand, builder, scope)?;
                 let idx = builder.add_constant(ConstValue::Str(op.clone()));
                 builder.emit(Opcode::UnaryOp(idx));
+                Ok(())
+            }
+            HirExpr::Member { object, name, .. } => {
+                // object 压栈，成员名入池，发 GetMember（与 compile_expr 的 Member 同构）。
+                self.lower_expr(object, builder, scope)?;
+                let idx = builder.add_constant(ConstValue::Str(name.clone()));
+                builder.emit(Opcode::GetMember(idx));
+                Ok(())
+            }
+            HirExpr::Index {
+                target,
+                index,
+                pos: _,
+            } => {
+                // target、index 依次压栈，发无操作数 GetIndex。
+                self.lower_expr(target, builder, scope)?;
+                self.lower_expr(index, builder, scope)?;
+                builder.emit(Opcode::GetIndex);
+                Ok(())
+            }
+            HirExpr::MethodCall {
+                receiver,
+                name,
+                args,
+                pos: _,
+            } => {
+                // 栈序对齐 compile_call：实参先压栈，再压接收者，GetMember 取可调用值，最后 Call。
+                for arg in args {
+                    self.lower_expr(arg, builder, scope)?;
+                }
+                self.lower_expr(receiver, builder, scope)?;
+                let idx = builder.add_constant(ConstValue::Str(name.clone()));
+                builder.emit(Opcode::GetMember(idx));
+                builder.emit(Opcode::Call(args.len() as u8));
+                Ok(())
+            }
+            HirExpr::MaybeCall { callee, pos: _ } => {
+                // 压入被引用值，运行期是函数才零参调用，否则原样保留。
+                self.lower_expr(callee, builder, scope)?;
+                builder.emit(Opcode::CallIfFunc);
                 Ok(())
             }
         }
@@ -1030,11 +1096,11 @@ mod tests {
 
     #[test]
     fn 切片外构造在ast到hir阶段即被拒绝() {
-        // 成员访问（Expr::Member）仍不在 HIR 切片内：lower_program 直接报错，
-        // HIR 降级不被触发。Unary/字面量现已纳管，其正向覆盖见同档其他用例。
+        // 切片表达式（Expr::Slice）仍不在 HIR 切片内：lower_program 直接报错，
+        // HIR 降级不被触发。成员/下标/方法调用现已纳管，其正向覆盖见同档对拍用例。
         let source = "\
-定义 函数 取长(数组 甲) -> 整数
-    返回 甲 的 长度
+定义 函数 取片(数组 甲) -> 数组
+    返回 甲[1:3]
 结束
 ";
         let (program, errors) = parse_program(source);
@@ -1407,6 +1473,109 @@ mod tests {
         结果 = \"非正\"
     结束
     返回 结果
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 成员访问与链式成员对拍() {
+        let source = "\
+定义 函数 成员面(字典 映射, 数组 名单) -> 整数
+    变量 长 = 名单 的 长度
+    变量 端口 = 映射 的 配置 的 端口
+    变量 标题 = 映射.标题
+    返回 长
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 下标访问与嵌套下标对拍() {
+        let source = "\
+定义 函数 下标面(数组 名单, 字典 映射) -> 整数
+    变量 首 = 名单[0]
+    变量 嵌 = 映射[0][1]
+    变量 成员下标 = 映射 的 表[2]
+    返回 首
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 多实参方法调用栈序对拍() {
+        // 方法调用：实参先压栈、接收者后压栈、GetMember、Call(argc)；不发 InvokeMethod。
+        let source = "\
+定义 函数 方法面(数组 名单, 整数 甲, 整数 乙) -> 整数
+    名单.追加(甲)
+    名单.插入(0、乙)
+    变量 果 = 名单.查找(甲 加 乙)
+    返回 果
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 无括号零参调用对拍() {
+        // parser 仅在「表达式语句」上下文把无括号成员（如 名单.长度 单独成行）
+        // 产 MaybeCall(auto) → CallIfFunc；变量初值里的同名写法只是普通 Member。
+        let source = "\
+定义 函数 零参面(数组 名单, 字典 映射) -> 整数
+    名单.长度
+    映射.配置
+    变量 长 = 0
+    返回 长
+结束
+";
+        assert_parity(source);
+        // 显式坐实两路径都发射 CALL_IF_FUNC（而非普通 GetMember 后不调用）。
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk: ModuleChunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        for chunk in [&ast_chunk, &hir_chunk] {
+            let func = &chunk.functions[0];
+            let m = mnemonics(&func.body);
+            assert!(
+                m.iter().any(|n| n == "CALL_IF_FUNC"),
+                "无括号零参调用应发射 CALL_IF_FUNC，实际 {m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn 字段赋值与下标赋值对拍() {
+        let source = "\
+定义 函数 赋值面(数组 名单, 字典 映射, 整数 值) -> 整数
+    名单[1] = 值
+    映射.名 = \"凡\"
+    映射 的 计数 = 值 加 1
+    返回 值
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 成员方法面嵌入控制流对拍() {
+        let source = "\
+定义 函数 组合面(数组 名单, 整数 上限) -> 整数
+    变量 和 = 0
+    遍历 名单 中的 元素
+        如果 元素 大于 0 那么
+            和 = 和 加 元素
+            名单.记录(元素)
+        结束
+        如果 和 大于 上限 那么
+            跳出
+        结束
+    结束
+    变量 首 = 名单[0]
+    返回 和
 结束
 ";
         assert_parity(source);

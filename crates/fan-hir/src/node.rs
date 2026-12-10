@@ -9,8 +9,9 @@
 //! - **携带源码位置**：所有节点保留 [`fan_ast::Position`]，为诊断与 LSP 留痕。
 //! - 当前覆盖切片：顶层函数、整数字面量、普通调用、返回/表达式语句、局部声明/赋值、
 //!   控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、
-//!   二元运算（含短路逻辑），以及基础字面量（字符串/布尔/空值/小数/字符）与一元运算。
-//!   插值字符串、成员/下标、复合字面量及其余构造仍由降级器 fail-fast 拒绝。
+//!   二元运算（含短路逻辑）、基础字面量（字符串/布尔/空值/小数/字符）、一元运算，
+//!   以及成员/下标访问、方法调用、无括号零参调用与字段/下标赋值。
+//!   插值字符串、切片、复合字面量、隐式接收者调用及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -156,6 +157,30 @@ pub enum HirStmt {
         /// 语句位置。
         pos: Position,
     },
+    /// 字段赋值 `obj.f = v`。
+    ///
+    /// 栈布局（object 先、value 后）与 SetMember 指令属后端降级细节。
+    FieldAssign {
+        /// 被写字段的对象表达式。
+        object: Box<HirExpr>,
+        /// 字段名。
+        name: String,
+        /// 待写入的值表达式。
+        value: HirExpr,
+        /// 语句位置。
+        pos: Position,
+    },
+    /// 下标赋值 `a[i] = v`。
+    IndexAssign {
+        /// 被下标的目标表达式。
+        target: Box<HirExpr>,
+        /// 下标表达式。
+        index: HirExpr,
+        /// 待写入的值表达式。
+        value: HirExpr,
+        /// 语句位置。
+        pos: Position,
+    },
 }
 
 /// `判断` 语句的一个分支：分支种类 + 块体语句序列。
@@ -240,6 +265,48 @@ pub enum HirExpr {
         /// 运算起始位置。
         pos: Position,
     },
+    /// 成员访问 `obj 的 x` / `obj.x`。
+    ///
+    /// object 为任意已纳管表达式，链式访问（`a.b.c`）由嵌套 Member 递归表达；
+    /// 成员名入池与 GetMember 指令属后端降级细节，不进 HIR。
+    Member {
+        /// 被访问的对象表达式。
+        object: Box<HirExpr>,
+        /// 成员名。
+        name: String,
+        /// 访问起始位置。
+        pos: Position,
+    },
+    /// 下标访问 `a[i]`。
+    Index {
+        /// 被下标的目标表达式。
+        target: Box<HirExpr>,
+        /// 下标表达式。
+        index: Box<HirExpr>,
+        /// 访问起始位置。
+        pos: Position,
+    },
+    /// 方法调用 `obj.m(args)`（AST 中 callee 为成员访问的调用）。
+    ///
+    /// 与按名 [`HirExpr::Call`] 区分：本节点显式携带接收者；后端按
+    /// 「实参压栈 → 接收者压栈 → GetMember 取可调用值 → Call」降级。
+    MethodCall {
+        /// 接收者表达式。
+        receiver: Box<HirExpr>,
+        /// 方法名（成员名）。
+        name: String,
+        /// 显式实参（不含接收者）。
+        args: Vec<HirExpr>,
+        /// 调用起始位置。
+        pos: Position,
+    },
+    /// 无括号零参调用：运行期值为函数时才零参调用，否则原样保留。
+    MaybeCall {
+        /// 被引用的表达式。
+        callee: Box<HirExpr>,
+        /// 引用起始位置。
+        pos: Position,
+    },
 }
 
 impl HirExpr {
@@ -256,6 +323,10 @@ impl HirExpr {
             HirExpr::Float(_, pos) => *pos,
             HirExpr::Char(_, pos) => *pos,
             HirExpr::Unary { pos, .. } => *pos,
+            HirExpr::Member { pos, .. } => *pos,
+            HirExpr::Index { pos, .. } => *pos,
+            HirExpr::MethodCall { pos, .. } => *pos,
+            HirExpr::MaybeCall { pos, .. } => *pos,
         }
     }
 }
