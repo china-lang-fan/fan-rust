@@ -2,8 +2,9 @@
 //!
 //! 覆盖切片：顶层函数声明（可被可见性包裹）、模块入口语句、局部声明/赋值、
 //! 标识符引用、返回语句、表达式语句、整数字面量、普通（非分段）函数调用、
-//! 二元运算（含短路逻辑）、控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）
-//! 与 Switch 多分支判断。命中任何 EVOLVING 或切片外构造（复合字面量、Unary 等）时返回
+//! 二元运算（含短路逻辑）、控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、
+//! Switch 多分支判断，以及基础字面量（字符串/布尔/空值/小数/字符）与一元运算。命中任何
+//! EVOLVING 或切片外构造（插值字符串、成员/下标、复合字面量等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
@@ -298,6 +299,18 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             left: Box::new(lower_expr(&b.left)?),
             right: Box::new(lower_expr(&b.right)?),
             pos: b.pos,
+        }),
+        // 基础字面量：值透传，常量入池留后端，HIR 不记录常量池索引。
+        Expr::Str(s) => Ok(HirExpr::Str(s.value.clone(), s.pos)),
+        Expr::Bool(b) => Ok(HirExpr::Bool(b.value, b.pos)),
+        Expr::Nil(n) => Ok(HirExpr::Nil(n.pos)),
+        Expr::Float(f) => Ok(HirExpr::Float(f.value, f.pos)),
+        Expr::Char(c) => Ok(HirExpr::Char(c.value, c.pos)),
+        // 一元运算：递归降级操作数，op 如实保留；操作数切片外时递归自然 fail-fast。
+        Expr::Unary(u) => Ok(HirExpr::Unary {
+            op: u.op.clone(),
+            operand: Box::new(lower_expr(&u.right)?),
+            pos: u.pos,
         }),
         // 并发派生属 EVOLVING，给出明确原因。
         Expr::Spawn(inner) => Err(LowerError::unsupported(

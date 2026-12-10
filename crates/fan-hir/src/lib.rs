@@ -49,9 +49,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点六() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 6));
-        assert_eq!(HIR_VERSION.to_string(), "0.6");
+    fn 初始版本为零点七() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 7));
+        assert_eq!(HIR_VERSION.to_string(), "0.7");
     }
 
     #[test]
@@ -409,6 +409,117 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let err = lower_program(&program).expect_err("数组字面量 iterable 应被拒绝");
         assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+    }
+
+    #[test]
+    fn 降级基础字面量为值透传节点() {
+        let source = "\
+定义 函数 字面量(整数 甲) -> 整数
+    变量 文本 = \"你好\"
+    变量 成立 = 真
+    变量 空槽 = 空
+    变量 比值 = 2.5
+    变量 单字 = '中'
+    返回 甲
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        // 依次为 文本/成立/空槽/比值/单字 五条 Let。
+        match &func.body[0] {
+            HirStmt::Let { value, .. } => {
+                assert!(matches!(value, HirExpr::Str(s, _) if s == "你好"))
+            }
+            other => panic!("应为 Str，实际 {other:?}"),
+        }
+        match &func.body[1] {
+            HirStmt::Let { value, .. } => assert!(matches!(value, HirExpr::Bool(true, _))),
+            other => panic!("应为 Bool，实际 {other:?}"),
+        }
+        match &func.body[2] {
+            HirStmt::Let { value, .. } => assert!(matches!(value, HirExpr::Nil(_))),
+            other => panic!("应为 Nil，实际 {other:?}"),
+        }
+        match &func.body[3] {
+            HirStmt::Let { value, .. } => {
+                assert!(matches!(value, HirExpr::Float(f, _) if *f == 2.5))
+            }
+            other => panic!("应为 Float，实际 {other:?}"),
+        }
+        match &func.body[4] {
+            HirStmt::Let { value, .. } => assert!(matches!(value, HirExpr::Char('中', _))),
+            other => panic!("应为 Char，实际 {other:?}"),
+        }
+        // 节点只承载值，不含常量池索引/ConstValue 痕迹。
+        let dbg = format!("{hir:?}");
+        assert!(!dbg.contains("ConstValue"));
+    }
+
+    #[test]
+    fn 降级一元与嵌套一元为结构化节点() {
+        let source = "\
+定义 函数 一元(整数 甲) -> 整数
+    变量 负 = -甲
+    变量 否 = 非 甲
+    变量 嵌套 = 非 -甲
+    返回 负
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        match &func.body[0] {
+            HirStmt::Let { value, .. } => match value {
+                HirExpr::Unary { op, operand, .. } => {
+                    assert_eq!(op, "-");
+                    assert!(matches!(operand.as_ref(), HirExpr::Ident { .. }));
+                }
+                other => panic!("应为 Unary，实际 {other:?}"),
+            },
+            other => panic!("应为 Let，实际 {other:?}"),
+        }
+        // 嵌套：非(-甲) → Unary(非, Unary(-, 甲))。
+        match &func.body[2] {
+            HirStmt::Let { value, .. } => match value {
+                HirExpr::Unary { op, operand, .. } => {
+                    assert_eq!(op, "非");
+                    match operand.as_ref() {
+                        HirExpr::Unary {
+                            op: inner_op,
+                            operand: inner,
+                            ..
+                        } => {
+                            assert_eq!(inner_op, "-");
+                            assert!(matches!(inner.as_ref(), HirExpr::Ident { .. }));
+                        }
+                        other => panic!("内层应为 Unary，实际 {other:?}"),
+                    }
+                }
+                other => panic!("应为 Unary，实际 {other:?}"),
+            },
+            other => panic!("应为 Let，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn 插值字符串与成员访问仍显式报错() {
+        let cases = [
+            "\
+定义 函数 插值(整数 甲) -> 字符串
+    返回 \"值=$甲\"
+结束
+",
+            "\
+定义 函数 成员(数组 甲) -> 整数
+    返回 甲 的 长度
+结束
+",
+        ];
+        for source in cases {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "{errors:?}");
+            let err = lower_program(&program).expect_err("切片外表达式应被拒绝");
+            assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+        }
     }
 
     #[test]

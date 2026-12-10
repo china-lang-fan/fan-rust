@@ -42,4 +42,6 @@ impl std::fmt::Display for HirVersion {
 /// - `0.5`（H2-2 计数循环档）：minor 追加 `Times` 定次循环语句，major 不变。
 /// - `0.6`（H2-2 遍历循环档）：minor 追加 `ForEach` 遍历循环语句，H2-2 控制流收官，
 ///   major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 6);
+/// - `0.7`（表达式字面量档）：minor 追加五类基础字面量（Str/Bool/Nil/Float/Char）
+///   与一元运算 `Unary` 表达式，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 7);

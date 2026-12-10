@@ -8,8 +8,9 @@
 //!   不区分 core 原生与用户函数。
 //! - **携带源码位置**：所有节点保留 [`fan_ast::Position`]，为诊断与 LSP 留痕。
 //! - 当前覆盖切片：顶层函数、整数字面量、普通调用、返回/表达式语句、局部声明/赋值、
-//!   控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断与
-//!   二元运算（含短路逻辑）。Unary、复合字面量及其余构造仍由降级器 fail-fast 拒绝。
+//!   控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、
+//!   二元运算（含短路逻辑），以及基础字面量（字符串/布尔/空值/小数/字符）与一元运算。
+//!   插值字符串、成员/下标、复合字面量及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -217,6 +218,28 @@ pub enum HirExpr {
         /// 运算起始位置。
         pos: Position,
     },
+    /// 字符串字面量（parser 已解析转义后的 Rust 值）。
+    Str(String, Position),
+    /// 布尔字面量（`真`/`假`）。
+    Bool(bool, Position),
+    /// 空值字面量（`空`）。
+    Nil(Position),
+    /// 小数字面量（保留同一 f64 位模式，不做格式化）。
+    Float(f64, Position),
+    /// 字符字面量（单个 Unicode 字符）。
+    Char(char, Position),
+    /// 一元运算 `-x`、`非 x`、`!x`、`位取反 x` 等。
+    ///
+    /// `op` 如实保留源码运算符串，HIR 不预标语义或前缀形态；
+    /// 求值顺序（先 operand 后运算）由表达式树结构表达。
+    Unary {
+        /// 运算符字符串。
+        op: String,
+        /// 操作数表达式。
+        operand: Box<HirExpr>,
+        /// 运算起始位置。
+        pos: Position,
+    },
 }
 
 impl HirExpr {
@@ -227,6 +250,12 @@ impl HirExpr {
             HirExpr::Ident { pos, .. } => *pos,
             HirExpr::Call { pos, .. } => *pos,
             HirExpr::Binary { pos, .. } => *pos,
+            HirExpr::Str(_, pos) => *pos,
+            HirExpr::Bool(_, pos) => *pos,
+            HirExpr::Nil(pos) => *pos,
+            HirExpr::Float(_, pos) => *pos,
+            HirExpr::Char(_, pos) => *pos,
+            HirExpr::Unary { pos, .. } => *pos,
         }
     }
 }

@@ -596,6 +596,42 @@ impl LowerCtx {
                     Ok(())
                 }
             }
+            HirExpr::Str(s, _pos) => {
+                let idx = builder.add_constant(ConstValue::Str(s.clone()));
+                builder.emit(Opcode::Const(idx));
+                Ok(())
+            }
+            HirExpr::Bool(b, _pos) => {
+                let idx = builder.add_constant(ConstValue::Bool(*b));
+                builder.emit(Opcode::Const(idx));
+                Ok(())
+            }
+            HirExpr::Nil(_pos) => {
+                let idx = builder.add_constant(ConstValue::Nil);
+                builder.emit(Opcode::Const(idx));
+                Ok(())
+            }
+            HirExpr::Float(f, _pos) => {
+                let idx = builder.add_constant(ConstValue::Float(*f));
+                builder.emit(Opcode::Const(idx));
+                Ok(())
+            }
+            HirExpr::Char(c, _pos) => {
+                let idx = builder.add_constant(ConstValue::Char(*c));
+                builder.emit(Opcode::Const(idx));
+                Ok(())
+            }
+            HirExpr::Unary {
+                op,
+                operand,
+                pos: _,
+            } => {
+                // 先压操作数，再发一元运算（与 AST 直降 compile_expr 的 Unary 序列同构）。
+                self.lower_expr(operand, builder, scope)?;
+                let idx = builder.add_constant(ConstValue::Str(op.clone()));
+                builder.emit(Opcode::UnaryOp(idx));
+                Ok(())
+            }
         }
     }
 
@@ -994,11 +1030,11 @@ mod tests {
 
     #[test]
     fn 切片外构造在ast到hir阶段即被拒绝() {
-        // 一元表达式（Expr::Unary）仍不在 HIR 切片内：lower_program 直接报错，
-        // HIR 降级不被触发。ForEach 现已纳管，其 fail-fast 由 fan-hir 侧用例覆盖。
+        // 成员访问（Expr::Member）仍不在 HIR 切片内：lower_program 直接报错，
+        // HIR 降级不被触发。Unary/字面量现已纳管，其正向覆盖见同档其他用例。
         let source = "\
-定义 函数 取反(整数 甲) -> 整数
-    返回 -甲
+定义 函数 取长(数组 甲) -> 整数
+    返回 甲 的 长度
 结束
 ";
         let (program, errors) = parse_program(source);
@@ -1288,6 +1324,89 @@ mod tests {
         和 = 和 + 序号
     结束
     返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 五类字面量对拍() {
+        let source = "\
+定义 函数 字面量(整数 甲) -> 整数
+    变量 文本 = \"你好\"
+    变量 成立 = 真
+    变量 空槽 = 空
+    变量 比值 = 3.14
+    变量 单字 = '中'
+    打印(文本)
+    如果 成立 那么
+        甲 = 甲 + 1
+    结束
+    返回 甲
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 字面量作调用实参与二元操作数对拍() {
+        // 字面量作 Call 实参与 Binary 操作数；被调函数在同函数内仅以名字引用，
+        // 规避 H2-1 未实现的跨函数 upvalue（同级函数引用老路径发 LOAD_UPVALUE）。
+        let source = "\
+定义 函数 组装(整数 甲) -> 整数
+    变量 标记 = 打印(1、\"x\"、真)
+    变量 和 = 甲 + 2
+    变量 拼接 = 3.14 + 0.5
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 负数与逻辑非及嵌套一元对拍() {
+        // 负数（Times 档曾受阻的 Expr::Unary 形态）、逻辑非、嵌套一元。
+        let source = "\
+定义 函数 一元(整数 甲, 布尔 旗) -> 整数
+    变量 负 = -甲
+    变量 否 = 非 旗
+    变量 嵌套 = 非 -甲
+    如果 否 那么
+        负 = 负 + 嵌套
+    结束
+    返回 负
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 同值字面量重复常量去重对拍() {
+        // 重复的字符串/整数/布尔字面量：两路径常量池去重后值集合须相等。
+        let source = "\
+定义 函数 去重(整数 甲) -> 整数
+    变量 文本甲 = \"同名\"
+    变量 文本乙 = \"同名\"
+    变量 布尔甲 = 真
+    变量 布尔乙 = 真
+    变量 和 = 甲 + 100 + 100
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 空值与字符串此前受阻场景回归对拍() {
+        let source = "\
+定义 函数 可空(整数 甲) -> 字符串
+    变量 结果 = 空
+    如果 甲 大于 0 那么
+        结果 = \"正数\"
+    否则
+        结果 = \"非正\"
+    结束
+    返回 结果
 结束
 ";
         assert_parity(source);
