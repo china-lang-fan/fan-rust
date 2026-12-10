@@ -32,7 +32,7 @@ pub use error::LowerError;
 pub use lower::{lower_program, LowerResult};
 pub use node::{
     HirBranch, HirExpr, HirFunction, HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch,
-    HirSwitchKind, HirVisibility,
+    HirSwitchKind, HirTopItem, HirVisibility,
 };
 pub use version::{HirVersion, HIR_VERSION};
 
@@ -50,9 +50,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点十() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 10));
-        assert_eq!(HIR_VERSION.to_string(), "0.10");
+    fn 初始版本为零点十一() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 11));
+        assert_eq!(HIR_VERSION.to_string(), "0.11");
     }
 
     #[test]
@@ -1044,5 +1044,89 @@ mod tests {
         assert!(!debug.contains("CallNative"));
         assert!(!debug.contains("CALL_NATIVE"));
         assert!(!debug.contains("StoreLocal"));
+    }
+
+    #[test]
+    fn 顶层导入降级为结构化节点并收集路径() {
+        // 显式 作为 别名 + 省略 作为 的默认别名（取路径末段）。
+        let source = "\
+导入 \"基础/系统\" 作为 系统
+导入 \"集合/数组\"
+";
+        let hir = lower_src(source);
+        assert_eq!(
+            hir.imports,
+            vec!["基础/系统".to_string(), "集合/数组".to_string()]
+        );
+        match &hir.entry[0] {
+            HirStmt::Import { path, name, .. } => {
+                assert_eq!(path, "基础/系统");
+                assert_eq!(name, "系统");
+            }
+            other => panic!("应为 Import，实际 {other:?}"),
+        }
+        match &hir.entry[1] {
+            HirStmt::Import { path, name, .. } => {
+                assert_eq!(path, "集合/数组");
+                assert_eq!(name, "数组"); // 默认别名取路径末段
+            }
+            other => panic!("应为 Import，实际 {other:?}"),
+        }
+        // 后端中立：不含指令/常量池/槽位。
+        let debug = format!("{hir:?}");
+        assert!(!debug.contains("ImportNames"));
+        assert!(!debug.contains("StoreLocal"));
+    }
+
+    #[test]
+    fn 同路径重复导入语句保留但元数据去重() {
+        let source = "\
+导入 \"基础/系统\" 作为 甲
+导入 \"基础/系统\" 作为 乙
+";
+        let hir = lower_src(source);
+        // entry 保留两条语句（顺序与绑定完整）。
+        assert_eq!(hir.entry.len(), 2);
+        // imports 元数据只记一次。
+        assert_eq!(hir.imports, vec!["基础/系统".to_string()]);
+    }
+
+    #[test]
+    fn 函数体内导入仍显式报错() {
+        let source = "\
+定义 函数 入口()
+    导入 \"基础/系统\" 作为 系统
+    返回 空
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let err = lower_program(&program).expect_err("函数体内导入应被拒绝");
+        assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+    }
+
+    #[test]
+    fn 顶层顺序视图保留函数与导入的交错顺序() {
+        // top_order 按源码顺序登记函数（Function(名)）与入口语句（Entry 索引）。
+        let source = "\
+导入 \"基础/系统\" 作为 系统
+定义 函数 甲(整数 数) -> 整数
+    返回 数
+结束
+变量 乙 = 2
+";
+        let hir = lower_src(source);
+        use HirTopItem::*;
+        assert_eq!(
+            hir.top_order,
+            vec![
+                Entry(0), // 导入
+                Function("甲".to_string()),
+                Entry(1), // 顶层变量
+            ]
+        );
+        // Entry 索引与 entry 语句对应。
+        assert!(matches!(hir.entry[0], HirStmt::Import { .. }));
+        assert!(matches!(hir.entry[1], HirStmt::Let { .. }));
     }
 }

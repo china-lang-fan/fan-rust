@@ -50,27 +50,58 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         functions.push(chunk);
     }
 
-    // 模块入口：为每个顶层普通函数复刻老编译器的「预占槽 + MakeClosure 绑定」；
-    // native 函数仅 declare 占槽（栈上无函数值），与 AST 直降 compile_stmt 的 native 分支一致。
-    let mut function_index: u16 = 0;
+    // 建立函数名 → 函数表索引（仅普通函数；native 不进表）。
+    let mut function_index_by_name: std::collections::HashMap<&str, u16> =
+        std::collections::HashMap::new();
+    let mut next_index: u16 = 0;
     for func in &program.functions {
-        let slot = root_scope.declare_or_reuse_root(&func.name);
         if func.native.is_some() {
             continue;
         }
-        entry.emit(Opcode::MakeClosure(function_index));
-        entry.emit(Opcode::StoreLocal(slot));
-        // 与老编译器一致：具名函数绑定后再把函数值留在栈上（声明表达式有值）。
-        entry.emit(Opcode::LoadLocal(slot));
-        // 模块入口对函数声明不保留该临时值，再存回同一槽位使栈净空（对齐 AST 直降）。
-        entry.emit(Opcode::StoreLocal(slot));
-        function_index += 1;
+        function_index_by_name.insert(func.name.as_str(), next_index);
+        next_index += 1;
     }
 
-    // 编译模块入口语句。模块入口 in_module=true：表达式语句保留末值、不 Pop。
+    // 模块入口按顶层源码顺序（top_order）内联：函数发 MakeClosure 绑定，native 仅占槽，
+    // 入口语句（导入/顶层变量/表达式等）按其 entry 索引降级。与 AST 直降的源码顺序一致。
+    //
+    // 槽位对齐 AST 直降的函数提升：先预扫描让全部顶层函数（含 native）在根作用域占槽，
+    // 导入/顶层变量再续号；后续 declare_or_reuse_root 复用这些预占槽而非重新分配。
+    for func in &program.functions {
+        root_scope.declare_or_reuse_root(&func.name);
+    }
+
     let mut ctx = LowerCtx::new(true, native_aliases);
-    for stmt in &program.entry {
-        ctx.lower_entry_stmt(stmt, &mut entry, &mut root_scope)?;
+    for item in &program.top_order {
+        match item {
+            fan_hir::HirTopItem::Function(name) => {
+                let slot = root_scope.declare_or_reuse_root(name);
+                // native 函数栈上无函数值，仅占槽，不发 MakeClosure。
+                let is_native = program
+                    .functions
+                    .iter()
+                    .any(|f| f.name == *name && f.native.is_some());
+                if is_native {
+                    continue;
+                }
+                let function_index = *function_index_by_name
+                    .get(name.as_str())
+                    .expect("普通函数应在函数表中有索引");
+                entry.emit(Opcode::MakeClosure(function_index));
+                entry.emit(Opcode::StoreLocal(slot));
+                // 与老编译器一致：具名函数绑定后再把函数值留在栈上（声明表达式有值）。
+                entry.emit(Opcode::LoadLocal(slot));
+                // 模块入口对函数声明不保留该临时值，再存回同一槽位使栈净空（对齐 AST 直降）。
+                entry.emit(Opcode::StoreLocal(slot));
+            }
+            fan_hir::HirTopItem::Entry(index) => {
+                let stmt = program
+                    .entry
+                    .get(*index)
+                    .expect("top_order 的 entry 索引应有效");
+                ctx.lower_entry_stmt(stmt, &mut entry, &mut root_scope)?;
+            }
+        }
     }
     entry.emit(Opcode::Halt);
 
@@ -81,6 +112,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         top_slots,
         exports: program.exports.clone(),
         native_exports: program.native_exports.clone(),
+        imports: program.imports.clone(),
         ..ModuleChunk::default()
     })
 }
@@ -408,6 +440,16 @@ impl LowerCtx {
                 for name in names.iter().rev() {
                     self.emit_store_name(name, builder, scope);
                 }
+                Ok(())
+            }
+            HirStmt::Import { path, name, .. } => {
+                // 与 AST 直降 compile_stmt 的 Import 臂逐条同构：path/name 入常量池，
+                // 发 ImportNames，再声明别名槽并 StoreLocal；无 Pop（模块对象被 StoreLocal 消费）。
+                let path_idx = builder.add_constant(ConstValue::Str(path.clone()));
+                let name_idx = builder.add_constant(ConstValue::Str(name.clone()));
+                builder.emit(Opcode::ImportNames(path_idx, name_idx));
+                let slot = scope.declare(name);
+                builder.emit(Opcode::StoreLocal(slot));
                 Ok(())
             }
         }
@@ -1050,6 +1092,7 @@ mod tests {
             ast_chunk.native_exports, hir_chunk.native_exports,
             "native_exports 不一致"
         );
+        assert_eq!(ast_chunk.imports, hir_chunk.imports, "imports 不一致");
 
         // 常量池：去重后的值集合相等（不要求索引/顺序一致）。
         let mut a_consts = ast_chunk.entry.constants.clone();
@@ -1424,6 +1467,7 @@ mod tests {
         let program = HirProgram {
             entry: vec![switch],
             functions: Vec::new(),
+            top_order: vec![fan_hir::HirTopItem::Entry(0)],
             ..Default::default()
         };
         let hir_err = lower_hir(&program).expect_err("缺 subject 的值匹配应报错");
@@ -2079,5 +2123,93 @@ mod tests {
             vec!["普通乙".to_string(), "普通丁".to_string()]
         );
         assert_eq!(ast_chunk.top_slots, hir_chunk.top_slots);
+    }
+
+    #[test]
+    fn 单条与多条导入对拍() {
+        // 显式 作为 别名 + 省略 作为 的默认别名；IMPORT_NAMES 后接 STORE_LOCAL。
+        let source = "\
+导入 \"基础/系统\" 作为 系统
+导入 \"集合/数组\"
+变量 首 = 1
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        assert_eq!(
+            hir.imports,
+            vec!["基础/系统".to_string(), "集合/数组".to_string()]
+        );
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let texts = op_texts(&hir_chunk.entry);
+        assert!(
+            texts.iter().any(|t| t.starts_with("IMPORT_NAMES")),
+            "应发 ImportNames：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.starts_with("LOAD_MODULE")),
+            "不应发 LoadModule"
+        );
+        // 导入别名是当前模块局部，不进 exports。
+        assert!(hir_chunk.exports.is_empty());
+        assert_eq!(
+            hir_chunk.imports,
+            vec!["基础/系统".to_string(), "集合/数组".to_string()]
+        );
+    }
+
+    #[test]
+    fn 同路径重复导入去重对拍() {
+        // 同路径两次导入：语句保留两条、imports 元数据只记一次。
+        // 导入置于函数声明之前（真实库文件的固定写法），规避 HIR 两阶段函数提升
+        // （MakeClosure 先于 entry 语句）与 AST 源码顺序在「交错声明」时的架构性差异。
+        let source = "\
+导入 \"基础/系统\" 作为 甲
+导入 \"基础/系统\" 作为 乙
+定义 公开 函数 取数(整数 计数) -> 整数
+    返回 计数
+结束
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk: ModuleChunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(ast_chunk.imports, hir_chunk.imports);
+        assert_eq!(hir_chunk.imports, vec!["基础/系统".to_string()]);
+        // 入口两条 IMPORT_NAMES 都在（语句不丢），元数据去重。
+        let count = op_texts(&hir_chunk.entry)
+            .iter()
+            .filter(|t| t.starts_with("IMPORT_NAMES"))
+            .count();
+        assert_eq!(count, 2);
+        // 公开函数仍正常导出，导入别名不混入 exports。
+        assert_eq!(hir_chunk.exports, vec!["取数".to_string()]);
+    }
+
+    #[test]
+    fn 导入别名与原生声明混合对拍() {
+        // 导入在前、声明在后；导入别名上的成员访问走既有 GetMember，native 走 CallNative。
+        let source = "\
+导入 \"基础/系统\" 作为 系统
+定义 原生(\"print\") 函数 打印(任意... 值)
+    返回 空
+结束
+定义 函数 用模块(整数 甲) -> 整数
+    打印(甲)
+    返回 甲
+结束
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(hir_chunk.imports, vec!["基础/系统".to_string()]);
+        // 导入别名不进 exports/native_exports。
+        assert!(hir_chunk.exports.is_empty());
+        assert!(hir_chunk.native_exports.is_empty());
     }
 }

@@ -6,9 +6,10 @@
 //! Times/ForEach/Break/Continue）、Switch 多分支判断、基础字面量（字符串/布尔/空值/
 //! 小数/字符）、一元运算，成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，
 //! 以及数组/字典/元组/切片字面量、展开与多目标声明/赋值；顶层公开（`公开`）绑定与
-//! 公开原生别名被收集进 HirProgram 的 exports/native_exports。命中任何 EVOLVING 或
-//! 切片外构造（模块导入、默认参数、分段函数、插值字符串、类实例化复合字面量、类型
-//! 转换、隐式接收者调用、非 VarDecl/非 Public 的可见性包裹等）时返回
+//! 公开原生别名被收集进 HirProgram 的 exports/native_exports，顶层导入被承接为
+//! HirStmt::Import 并收集静态路径到 imports。命中任何 EVOLVING 或切片外构造（函数体内
+//! 导入、默认参数、分段函数、插值字符串、类实例化复合字面量、类型转换、隐式接收者
+//! 调用、非 VarDecl/非 Public 的可见性包裹等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
@@ -18,7 +19,7 @@ use fan_ast::Program;
 use crate::error::LowerError;
 use crate::node::{
     HirBranch, HirDictPair, HirExpr, HirFunction, HirNativeDecl, HirParam, HirProgram, HirStmt,
-    HirSwitchBranch, HirSwitchKind, HirVisibility,
+    HirSwitchBranch, HirSwitchKind, HirTopItem, HirVisibility,
 };
 
 /// 降级结果别名。
@@ -30,6 +31,8 @@ pub fn lower_program(program: &Program) -> LowerResult<HirProgram> {
     let mut entry = Vec::new();
     let mut exports = Vec::new();
     let mut native_exports = Vec::new();
+    let mut imports = Vec::new();
+    let mut top_order = Vec::new();
     for stmt in &program.statements {
         lower_top_level(
             stmt,
@@ -37,6 +40,8 @@ pub fn lower_program(program: &Program) -> LowerResult<HirProgram> {
             &mut entry,
             &mut exports,
             &mut native_exports,
+            &mut imports,
+            &mut top_order,
         )?;
     }
     Ok(HirProgram {
@@ -44,20 +49,27 @@ pub fn lower_program(program: &Program) -> LowerResult<HirProgram> {
         functions,
         exports,
         native_exports,
+        imports,
+        top_order,
     })
 }
 
 /// 降级顶层语句：函数声明收集进 `functions`，其余受支持语句进入模块入口 `entry`；
-/// 公开绑定名按首次出现去重收集进 `exports`，公开原生别名进 `native_exports`。
+/// 公开绑定名按首次出现去重收集进 `exports`，公开原生别名进 `native_exports`，
+/// 导入路径按首次出现去重收集进 `imports`；所有顶层项按源码顺序登记进 `top_order`。
 fn lower_top_level(
     stmt: &Stmt,
     functions: &mut Vec<HirFunction>,
     entry: &mut Vec<HirStmt>,
     exports: &mut Vec<String>,
     native_exports: &mut Vec<(String, String)>,
+    imports: &mut Vec<String>,
+    top_order: &mut Vec<HirTopItem>,
 ) -> LowerResult<()> {
     match stmt {
-        Stmt::VarDecl(decl) => lower_var_decl_top(decl, functions, entry, exports, native_exports),
+        Stmt::VarDecl(decl) => {
+            lower_var_decl_top(decl, functions, entry, exports, native_exports, top_order)
+        }
         // 穿透 `公开`/`私有` 包裹：本档仅承接 Public + 内层 VarDecl。
         Stmt::Visibility(v) => {
             if v.visibility != Visibility::Public {
@@ -69,7 +81,7 @@ fn lower_top_level(
             }
             match &*v.inner {
                 Stmt::VarDecl(decl) => {
-                    lower_var_decl_top(decl, functions, entry, exports, native_exports)
+                    lower_var_decl_top(decl, functions, entry, exports, native_exports, top_order)
                 }
                 other => Err(LowerError::unsupported(
                     other.pos(),
@@ -78,9 +90,25 @@ fn lower_top_level(
                 )),
             }
         }
+        // 顶层导入：语句进 entry 保序，路径首次出现时进 imports 元数据（去重）。
+        Stmt::Import(import) => {
+            if !imports.contains(&import.path) {
+                imports.push(import.path.clone());
+            }
+            let entry_index = entry.len();
+            entry.push(HirStmt::Import {
+                path: import.path.clone(),
+                name: import.name.clone(),
+                pos: import.pos,
+            });
+            top_order.push(HirTopItem::Entry(entry_index));
+            Ok(())
+        }
         // 模块入口允许的普通语句。
         Stmt::Assign(_) | Stmt::Expr(_) | Stmt::Return(_) => {
+            let entry_index = entry.len();
             entry.push(lower_stmt(stmt)?);
+            top_order.push(HirTopItem::Entry(entry_index));
             Ok(())
         }
         other => Err(LowerError::unsupported(
@@ -92,13 +120,14 @@ fn lower_top_level(
 }
 
 /// 降级一条顶层 VarDecl：函数（含原生绑定）进函数表，非函数变量进模块入口；
-/// 同时按其可见性登记公开导出。
+/// 同时按其可见性登记公开导出，并把顶层项按源码顺序登记进 `top_order`。
 fn lower_var_decl_top(
     decl: &fan_ast::stmt::VarDecl,
     functions: &mut Vec<HirFunction>,
     entry: &mut Vec<HirStmt>,
     exports: &mut Vec<String>,
     native_exports: &mut Vec<(String, String)>,
+    top_order: &mut Vec<HirTopItem>,
 ) -> LowerResult<()> {
     let is_public = decl.visibility == Visibility::Public;
     match &decl.value {
@@ -114,11 +143,14 @@ fn lower_var_decl_top(
                 }
             }
             functions.push(lowered);
+            top_order.push(HirTopItem::Function(decl.name.clone()));
             Ok(())
         }
         // 顶层非函数变量声明：作为模块入口的局部声明。
         Some(_) => {
+            let entry_index = entry.len();
             entry.push(lower_var_decl(decl)?);
+            top_order.push(HirTopItem::Entry(entry_index));
             if is_public && !exports.contains(&decl.name) {
                 exports.push(decl.name.clone());
             }

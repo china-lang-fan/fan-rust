@@ -11,9 +11,9 @@
 //!   控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、
 //!   二元运算（含短路逻辑）、基础字面量（字符串/布尔/空值/小数/字符）、一元运算，
 //!   成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片
-//!   字面量、展开与多目标声明/赋值；另承载原生绑定（`定义 原生("...") 函数`）与
-//!   顶层可见性/公开导出（`公开`）。
-//!   插值字符串、类实例化复合字面量、类型转换、模块导入、默认参数、分段函数及其余
+//!   字面量、展开与多目标声明/赋值；另承载原生绑定（`定义 原生("...") 函数`）、
+//!   顶层可见性/公开导出（`公开`）与模块导入（`导入 "..." 作为 ...`）。
+//!   插值字符串、类实例化复合字面量、类型转换、默认参数、分段函数及其余
 //!   构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
@@ -29,6 +29,21 @@ pub struct HirProgram {
     pub exports: Vec<String>,
     /// 公开原生别名：(凡语函数名, Runtime 原生 spec 名)，按首次出现顺序。
     pub native_exports: Vec<(String, String)>,
+    /// 静态导入路径（去重、按首次出现顺序），对齐 ModuleChunk.imports，不含别名。
+    pub imports: Vec<String>,
+    /// 顶层声明的源码顺序视图：函数（按名引用 `functions`）与入口语句交错排列，
+    /// 供后端按源码顺序内联函数绑定与导入等带效果语句，避免函数被统一前置。
+    pub top_order: Vec<HirTopItem>,
+}
+
+/// 顶层声明顺序项：函数以名字引用 [`HirProgram::functions`] 中的同名项，
+/// 入口语句以索引引用 [`HirProgram::entry`] 中的语句（按推入顺序）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum HirTopItem {
+    /// 顶层函数（含原生绑定函数），承载其在 `functions` 中的名字。
+    Function(String),
+    /// 一条模块入口语句（导入、顶层变量声明、表达式/赋值/返回等），承载其在 entry 的索引。
+    Entry(usize),
 }
 
 /// 顶层声明的可见性级别，对齐 `fan_ast::stmt::Visibility`。
@@ -235,6 +250,17 @@ pub enum HirStmt {
         /// 右侧值表达式。
         value: HirExpr,
         /// 语句位置。
+        pos: Position,
+    },
+    /// 模块导入 `导入 "path" 作为 name`（仅顶层）。
+    ///
+    /// 常量池索引、别名槽位与 ImportNames 指令属后端降级细节，HIR 只存路径与别名字符串。
+    Import {
+        /// 模块路径字符串。
+        path: String,
+        /// 绑定别名（未写 `作为` 时为路径末段，由 parser 决定）。
+        name: String,
+        /// 导入位置。
         pos: Position,
     },
 }
