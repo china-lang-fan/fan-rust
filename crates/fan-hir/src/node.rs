@@ -11,10 +11,11 @@
 //!   控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、
 //!   二元运算（含短路逻辑）、基础字面量（字符串/布尔/空值/小数/字符）、一元运算，
 //!   成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片
-//!   字面量、展开与多目标声明/赋值；另承载原生绑定（`定义 原生("...") 函数`）、
-//!   顶层可见性/公开导出（`公开`）、模块导入（`导入 "..." 作为 ...`）、默认参数
-//!   （`HirParam.default`）与分段/混fix 函数（`HirMixfix`，定义与调用两处承载）。
-//!   插值字符串、类实例化复合字面量、类型转换及其余构造仍由降级器 fail-fast 拒绝。
+//!   字面量、展开与多目标声明/赋值、标识符目标的复合赋值与自增自减；另承载原生绑定
+//!   （`定义 原生("...") 函数`）、顶层可见性/公开导出（`公开`）、模块导入
+//!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
+//!   （`HirMixfix`，定义与调用两处承载）。字段/下标目标的读改写、插值字符串、
+//!   类实例化复合字面量、类型转换及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -163,6 +164,20 @@ pub enum HirStmt {
         /// 值表达式。
         value: HirExpr,
         /// 赋值位置。
+        pos: Position,
+    },
+    /// 复合赋值 `目标 op= 右值`。
+    ///
+    /// 目标保留为表达式树；本档 lowerer 仅产出 [`HirExpr::Ident`]，
+    /// 字段/下标目标留待后续独立扩展。读取、运算与写回指令属后端细节。
+    CompoundAssign {
+        /// 被读写的目标；本档仅支持标识符。
+        target: Box<HirExpr>,
+        /// 运算动词（`加`/`减`/`乘`/`除`），如实保留 AST 映射结果。
+        op: String,
+        /// 右侧值表达式。
+        value: HirExpr,
+        /// 复合赋值位置。
         pos: Position,
     },
     /// 独立块作用域，携带块内语句序列；作用域开闭由后端据块结构推导。
@@ -388,6 +403,20 @@ pub enum HirExpr {
         /// 运算起始位置。
         pos: Position,
     },
+    /// 自增/自减表达式 `++目标` / `目标++`（`--` 同理）。
+    ///
+    /// `prefix` 决定表达式结果是新值还是旧值；Dup、常量 1、写回与重新读取
+    /// 等栈序列均由后端生成。本档目标仅支持标识符。
+    Update {
+        /// 被读写的目标表达式。
+        target: Box<HirExpr>,
+        /// 运算动词：`加`（`++`）或 `减`（`--`）。
+        op: String,
+        /// 是否为前缀形态；`false` 表示后缀形态。
+        prefix: bool,
+        /// 表达式起始位置（前缀为运算符位置，后缀为目标之后的运算符位置）。
+        pos: Position,
+    },
     /// 成员访问 `obj 的 x` / `obj.x`。
     ///
     /// object 为任意已纳管表达式，链式访问（`a.b.c`）由嵌套 Member 递归表达；
@@ -485,6 +514,7 @@ impl HirExpr {
             HirExpr::Float(_, pos) => *pos,
             HirExpr::Char(_, pos) => *pos,
             HirExpr::Unary { pos, .. } => *pos,
+            HirExpr::Update { pos, .. } => *pos,
             HirExpr::Member { pos, .. } => *pos,
             HirExpr::Index { pos, .. } => *pos,
             HirExpr::MethodCall { pos, .. } => *pos,

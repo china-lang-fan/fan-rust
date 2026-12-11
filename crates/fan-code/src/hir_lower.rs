@@ -285,6 +285,25 @@ impl LowerCtx {
                 self.emit_store_name(name, builder, scope);
                 Ok(())
             }
+            HirStmt::CompoundAssign {
+                target, op, value, ..
+            } => {
+                // 与 AST 直降一致：仅标识符；先读旧值，再降级右值并运算，最后写回。
+                let name = match &**target {
+                    HirExpr::Ident { name, .. } => name,
+                    _ => return Err("字节码编译器暂不支持对非标识符复合赋值".to_string()),
+                };
+                match op.as_str() {
+                    "加" | "减" | "乘" | "除" => {}
+                    other => return Err(format!("未知复合赋值运算符：{other}")),
+                }
+                self.emit_load_name(name, builder, scope);
+                self.lower_expr(value, builder, scope)?;
+                let op_idx = builder.add_constant(ConstValue::Str(op.clone()));
+                builder.emit(Opcode::BinOp(op_idx));
+                self.emit_store_name(name, builder, scope);
+                Ok(())
+            }
             HirStmt::Expr(expr) => {
                 self.lower_expr(expr, builder, scope)?;
                 // 函数体内表达式值丢弃；模块入口保留末值（与老编译器 in_module 规则一致）。
@@ -901,6 +920,32 @@ impl LowerCtx {
                 self.lower_expr(operand, builder, scope)?;
                 let idx = builder.add_constant(ConstValue::Str(op.clone()));
                 builder.emit(Opcode::UnaryOp(idx));
+                Ok(())
+            }
+            HirExpr::Update {
+                target, op, prefix, ..
+            } => {
+                // 读取当前值并 Dup 一份作为表达式结果；运算后的新值写回目标。
+                let name = match &**target {
+                    HirExpr::Ident { name, .. } => name,
+                    _ => return Err("字节码编译器暂不支持对非标识符自增自减".to_string()),
+                };
+                match op.as_str() {
+                    "加" | "减" => {}
+                    other => return Err(format!("未知自增运算符：{other}")),
+                }
+                self.emit_load_name(name, builder, scope);
+                builder.emit(Opcode::Dup);
+                let one = builder.add_constant(ConstValue::Int(1));
+                builder.emit(Opcode::Const(one));
+                let op_idx = builder.add_constant(ConstValue::Str(op.clone()));
+                builder.emit(Opcode::BinOp(op_idx));
+                self.emit_store_name(name, builder, scope);
+                if *prefix {
+                    // 前缀结果为新值：弹出保留的旧值，再读取写回后的名字。
+                    builder.emit(Opcode::Pop);
+                    self.emit_load_name(name, builder, scope);
+                }
                 Ok(())
             }
             HirExpr::Member { object, name, .. } => {
@@ -2443,5 +2488,207 @@ mod tests {
         let hir_err = lower_hir(&hir).expect_err("HIR 路径应拒绝展开实参");
         assert_eq!(ast_err, hir_err);
         assert!(ast_err.contains("分段函数调用不支持展开参数"));
+    }
+
+    #[test]
+    fn 复合赋值四种运算与复杂右值对拍() {
+        let source = "\
+定义 函数 计算(整数 甲, 整数 乙)
+    甲 += 乙 乘 2
+    甲 -= 乙 加 1
+    甲 *= 2
+    甲 /= 2
+    返回 甲
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let func = chunk.functions.iter().find(|f| f.name == "计算").unwrap();
+        let ops = mnemonics(&func.body);
+        // 四次读改写均以 StoreLocal 结束，且复合语句本身不产生额外 Pop。
+        assert_eq!(
+            ops.iter().filter(|m| m.as_str() == "STORE_LOCAL").count(),
+            4
+        );
+        assert!(!ops.iter().any(|m| m == "Pop"));
+    }
+
+    #[test]
+    fn 模块根名字复合赋值对拍() {
+        let source = "\
+变量 总数 = 1
+总数 += 2
+总数 -= 1
+总数 *= 3
+总数 /= 2
+总数
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 自增自减前后缀与表达式上下文对拍() {
+        let source = "\
+定义 函数 计算(整数 计数)
+    变量 旧 = 计数++
+    变量 新 = ++计数
+    变量 尾 = 0
+    尾 = 计数--
+    print(计数++)
+    返回 旧 加 新 加 尾
+结束
+定义 函数 前缀返回(整数 计数)
+    返回 --计数
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let func = chunk.functions.iter().find(|f| f.name == "计算").unwrap();
+        let ops = mnemonics(&func.body);
+        // 三次后缀/前缀初始化与赋值、一次实参中的后缀，均保留 Dup 读写序列。
+        assert_eq!(ops.iter().filter(|m| m.as_str() == "Dup").count(), 4);
+        // 只有前缀形式额外 Pop 旧值并重新 Load；print 语句的表达式 Pop 不计入 Update 内部。
+        let prefix_func = chunk
+            .functions
+            .iter()
+            .find(|f| f.name == "前缀返回")
+            .unwrap();
+        let prefix_ops = mnemonics(&prefix_func.body);
+        assert!(prefix_ops.iter().any(|m| m == "Pop"));
+        assert_eq!(prefix_ops.iter().filter(|m| m.as_str() == "Dup").count(), 1);
+    }
+
+    #[test]
+    fn 顶层与函数体表达式语句pop规则对拍() {
+        let module_source = "\
+变量 计数 = 0
+计数 += 2
+计数++
+";
+        assert_parity(module_source);
+        let (program, errors) = parse_program(module_source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert!(!mnemonics(&chunk.entry).iter().any(|m| m == "Pop"));
+
+        let function_source = "\
+定义 函数 自增语句(整数 计数)
+    计数++
+    返回 计数
+结束
+";
+        assert_parity(function_source);
+        let (program, errors) = parse_program(function_source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let func = &chunk.functions[0];
+        assert_eq!(
+            mnemonics(&func.body)
+                .iter()
+                .filter(|m| m.as_str() == "Pop")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn 循环计数与累加组合对拍() {
+        let source = "\
+定义 函数 累加(整数 上限)
+    变量 计数 = 0
+    变量 和 = 0
+    当 计数 小于 上限 循环
+        和 += 计数
+        计数++
+    结束
+    返回 和
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 读改写非法目标与运算符在后端明确报错() {
+        use fan_ast::Position;
+        let pos = Position::new(1, 1);
+        let ident = || {
+            Box::new(HirExpr::Ident {
+                name: "甲".to_string(),
+                pos,
+            })
+        };
+        let member = || {
+            Box::new(HirExpr::Member {
+                object: ident(),
+                name: "字段".to_string(),
+                pos,
+            })
+        };
+        let index = || {
+            Box::new(HirExpr::Index {
+                target: ident(),
+                index: Box::new(HirExpr::Int(0, pos)),
+                pos,
+            })
+        };
+        let one = || HirExpr::Int(1, pos);
+        let cases = vec![
+            (
+                HirStmt::CompoundAssign {
+                    target: member(),
+                    op: "加".to_string(),
+                    value: one(),
+                    pos,
+                },
+                "字节码编译器暂不支持对非标识符复合赋值".to_string(),
+            ),
+            (
+                HirStmt::Expr(HirExpr::Update {
+                    target: index(),
+                    op: "加".to_string(),
+                    prefix: false,
+                    pos,
+                }),
+                "字节码编译器暂不支持对非标识符自增自减".to_string(),
+            ),
+            (
+                HirStmt::CompoundAssign {
+                    target: ident(),
+                    op: "异或".to_string(),
+                    value: one(),
+                    pos,
+                },
+                "未知复合赋值运算符：异或".to_string(),
+            ),
+            (
+                HirStmt::Expr(HirExpr::Update {
+                    target: ident(),
+                    op: "乘".to_string(),
+                    prefix: true,
+                    pos,
+                }),
+                "未知自增运算符：乘".to_string(),
+            ),
+        ];
+
+        for (stmt, expected) in cases {
+            let program = HirProgram {
+                entry: vec![stmt],
+                top_order: vec![fan_hir::HirTopItem::Entry(0)],
+                ..Default::default()
+            };
+            let err = lower_hir(&program).expect_err("非法读改写应返回错误");
+            assert_eq!(err, expected);
+        }
     }
 }

@@ -50,9 +50,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点十二() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 12));
-        assert_eq!(HIR_VERSION.to_string(), "0.12");
+    fn 初始版本为零点十三() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 13));
+        assert_eq!(HIR_VERSION.to_string(), "0.13");
     }
 
     #[test]
@@ -1159,5 +1159,165 @@ mod tests {
         // Entry 索引与 entry 语句对应。
         assert!(matches!(hir.entry[0], HirStmt::Import { .. }));
         assert!(matches!(hir.entry[1], HirStmt::Let { .. }));
+    }
+
+    #[test]
+    fn 复合赋值保留四种运算符与表达式树() {
+        let source = "\
+定义 函数 计算(整数 甲, 整数 乙)
+    甲 += 乙 乘 2
+    甲 -= 1
+    甲 *= 2
+    甲 /= 2
+    返回 甲
+结束
+";
+        let hir = lower_src(source);
+        let body = &hir.functions[0].body;
+        let expected_ops = ["加", "减", "乘", "除"];
+        for (index, expected_op) in expected_ops.iter().enumerate() {
+            match &body[index] {
+                HirStmt::CompoundAssign {
+                    target,
+                    op,
+                    value,
+                    pos,
+                } => {
+                    assert_eq!(op, expected_op);
+                    assert_eq!(pos.line, index + 2);
+                    assert!(matches!(
+                        &**target,
+                        HirExpr::Ident { name, .. } if name == "甲"
+                    ));
+                    if index == 0 {
+                        assert!(matches!(
+                            value,
+                            HirExpr::Binary { op, .. } if op == "乘"
+                        ));
+                    } else {
+                        assert!(matches!(value, HirExpr::Int(..)));
+                    }
+                    let debug = format!("{target:?}{op:?}{value:?}");
+                    assert!(!debug.contains("LoadLocal"));
+                    assert!(!debug.contains("StoreLocal"));
+                    assert!(!debug.contains("BinOp"));
+                }
+                other => panic!("第 {index} 条应为 CompoundAssign，实际 {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn 自增自减保留前后缀并可嵌套于声明() {
+        let source = "\
+定义 函数 计算(整数 计数)
+    变量 旧 = 计数++
+    变量 新 = ++计数
+    计数--
+    --计数
+    返回 旧 加 新
+结束
+";
+        let hir = lower_src(source);
+        let body = &hir.functions[0].body;
+
+        fn update_in_let(stmt: &HirStmt) -> &HirExpr {
+            match stmt {
+                HirStmt::Let { value, .. } => value,
+                other => panic!("应为 Let，实际 {other:?}"),
+            }
+        }
+        let cases = [
+            (update_in_let(&body[0]), "加", false, 2),
+            (update_in_let(&body[1]), "加", true, 3),
+        ];
+        for (expr, expected_op, expected_prefix, expected_line) in cases {
+            match expr {
+                HirExpr::Update {
+                    target,
+                    op,
+                    prefix,
+                    pos,
+                } => {
+                    assert_eq!(op, expected_op);
+                    assert_eq!(*prefix, expected_prefix);
+                    assert_eq!(pos.line, expected_line);
+                    assert_eq!(expr.pos(), *pos);
+                    assert!(matches!(
+                        &**target,
+                        HirExpr::Ident { name, .. } if name == "计数"
+                    ));
+                    let debug = format!("{expr:?}");
+                    assert!(!debug.contains("Dup"));
+                    assert!(!debug.contains("StoreLocal"));
+                }
+                other => panic!("应为 Update，实际 {other:?}"),
+            }
+        }
+
+        for (index, expected_op, expected_prefix) in [(2usize, "减", false), (3, "减", true)] {
+            match &body[index] {
+                HirStmt::Expr(HirExpr::Update { op, prefix, .. }) => {
+                    assert_eq!(op, expected_op);
+                    assert_eq!(*prefix, expected_prefix);
+                }
+                other => panic!("第 {index} 条应为 Update 表达式语句，实际 {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn 非标识符读改写目标均显式报错() {
+        let cases = [
+            ("甲.计数 += 1", "Stmt::CompoundAssign"),
+            ("乙[0] += 1", "Stmt::CompoundAssign"),
+            ("甲.计数++", "Expr::Update"),
+            ("++甲.计数", "Expr::Update"),
+            ("乙[0]--", "Expr::Update"),
+            ("--乙[0]", "Expr::Update"),
+        ];
+        for (statement, expected_what) in cases {
+            let source = format!("定义 函数 改(任意 甲, 任意 乙)\n    {statement}\n结束\n");
+            let (program, errors) = parse_program(&source);
+            assert!(
+                errors.is_empty(),
+                "源码 {statement} 应无解析错误：{errors:?}"
+            );
+            let err = lower_program(&program).expect_err("非标识符目标应返回 HIR 错误");
+            match err {
+                LowerError::UnsupportedConstruct { what, reason, .. } => {
+                    assert_eq!(what, expected_what, "用例 {statement}");
+                    assert!(reason.contains("仅支持标识符目标"), "实际原因：{reason}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 顶层复合赋值与自增进入入口和顺序视图() {
+        let source = "\
+变量 计数 = 0
+计数 += 1
+计数++
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.entry.len(), 3);
+        assert_eq!(
+            hir.top_order,
+            vec![
+                HirTopItem::Entry(0),
+                HirTopItem::Entry(1),
+                HirTopItem::Entry(2),
+            ]
+        );
+        assert!(matches!(&hir.entry[0], HirStmt::Let { .. }));
+        assert!(matches!(
+            &hir.entry[1],
+            HirStmt::CompoundAssign { op, .. } if op == "加"
+        ));
+        assert!(matches!(
+            &hir.entry[2],
+            HirStmt::Expr(HirExpr::Update { prefix: false, .. })
+        ));
     }
 }

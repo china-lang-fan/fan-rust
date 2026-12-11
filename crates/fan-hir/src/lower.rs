@@ -2,15 +2,16 @@
 //!
 //! 覆盖切片：顶层函数声明（可被可见性包裹，含 `定义 原生(...) 函数` 原生绑定、
 //! 默认参数 `HirParam.default` 与分段/混fix 函数 `HirMixfix`）、
-//! 模块入口语句、局部声明/赋值、标识符引用、返回语句、表达式语句、整数字面量、
-//! 普通函数调用与分段（mixfix）调用、二元运算（含短路逻辑）、控制流（Block/If/While/
-//! Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、基础字面量（字符串/布尔/
-//! 空值/小数/字符）、一元运算，成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，
-//! 以及数组/字典/元组/切片字面量、展开与多目标声明/赋值；顶层公开（`公开`）绑定与
-//! 公开原生别名被收集进 HirProgram 的 exports/native_exports，顶层导入被承接为
-//! HirStmt::Import 并收集静态路径到 imports。命中任何切片外构造（函数体内导入、
-//! 插值字符串、类实例化复合字面量、类型转换、隐式接收者调用、非 VarDecl/非 Public
-//! 的可见性包裹等）时返回 [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
+//! 模块入口语句、局部声明/赋值与标识符复合赋值、标识符引用、返回语句、表达式语句、
+//! 整数字面量、普通函数调用与分段（mixfix）调用、二元运算（含短路逻辑）、控制流
+//! （Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、基础
+//! 字面量（字符串/布尔/空值/小数/字符）、一元运算与标识符自增自减，成员/下标访问、
+//! 方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片字面量、展开与
+//! 多目标声明/赋值；顶层公开（`公开`）绑定与公开原生别名被收集进 HirProgram 的
+//! exports/native_exports，顶层导入被承接为 HirStmt::Import 并收集静态路径到 imports。
+//! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入、插值字符串、
+//! 类实例化复合字面量、类型转换、隐式接收者调用、非 VarDecl/非 Public 的可见性包裹等）
+//! 时返回 [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
 use fan_ast::stmt::{Stmt, Visibility};
@@ -104,8 +105,8 @@ fn lower_top_level(
             top_order.push(HirTopItem::Entry(entry_index));
             Ok(())
         }
-        // 模块入口允许的普通语句。
-        Stmt::Assign(_) | Stmt::Expr(_) | Stmt::Return(_) => {
+        // 模块入口允许的普通语句（含标识符复合赋值；Update 经 Expr 进入）。
+        Stmt::Assign(_) | Stmt::CompoundAssign(_) | Stmt::Expr(_) | Stmt::Return(_) => {
             let entry_index = entry.len();
             entry.push(lower_stmt(stmt)?);
             top_order.push(HirTopItem::Entry(entry_index));
@@ -306,6 +307,28 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             value: lower_expr(&a.value)?,
             pos: a.pos,
         }),
+        Stmt::CompoundAssign(c) => {
+            // 本档仅对齐老字节码路径的标识符读写；通用 target 形状为后续扩展保留。
+            let name = match &c.target {
+                Expr::Ident(id) => id,
+                _ => {
+                    return Err(LowerError::unsupported(
+                        c.pos,
+                        "Stmt::CompoundAssign",
+                        "复合赋值读改写本档仅支持标识符目标，字段/下标目标暂不支持",
+                    ));
+                }
+            };
+            Ok(HirStmt::CompoundAssign {
+                target: Box::new(HirExpr::Ident {
+                    name: name.name.clone(),
+                    pos: name.pos,
+                }),
+                op: c.op.clone(),
+                value: lower_expr(&c.value)?,
+                pos: c.pos,
+            })
+        }
         // 独立块：纯结构翻译，作用域开闭由后端据块结构推导。
         Stmt::Block(block) => Ok(HirStmt::Block(lower_block(&block.statements)?)),
         Stmt::If(if_stmt) => {
@@ -482,6 +505,28 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             operand: Box::new(lower_expr(&u.right)?),
             pos: u.pos,
         }),
+        // 自增/自减：本档仅接受标识符目标，前后缀与 op 原样保留。
+        Expr::Update(u) => {
+            let id = match &*u.target {
+                Expr::Ident(id) => id,
+                _ => {
+                    return Err(LowerError::unsupported(
+                        u.pos,
+                        "Expr::Update",
+                        "自增自减读改写本档仅支持标识符目标，字段/下标目标暂不支持",
+                    ));
+                }
+            };
+            Ok(HirExpr::Update {
+                target: Box::new(HirExpr::Ident {
+                    name: id.name.clone(),
+                    pos: id.pos,
+                }),
+                op: u.op.clone(),
+                prefix: u.prefix,
+                pos: u.pos,
+            })
+        }
         // 成员访问：object 递归降级，成员名如实保留，链式由嵌套节点表达。
         Expr::Member(m) => Ok(HirExpr::Member {
             object: Box::new(lower_expr(&m.object)?),
