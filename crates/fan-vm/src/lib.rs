@@ -2094,6 +2094,62 @@ c.收集(1, 2, 3)
     }
 
     #[test]
+    fn hir基本类型扩展默认参数可变参数与方法链执行对拍() {
+        let source = "\
+定义 整数 的 方法 增加(整数 增量 = 2) -> 整数
+    返回 自己 加 增量
+结束
+定义 整数 的 方法 翻倍() -> 整数
+    返回 自己 乘 2
+结束
+定义 整数 的 方法 收集(整数... 项)
+    返回 [自己, 项]
+结束
+变量 n = 3
+[n.增加(), n.增加(5), n.翻倍().增加(1), n.收集(4, 5)]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::Int(5),
+                Object::Int(8),
+                Object::Int(7),
+                Object::array(vec![
+                    Object::Int(3),
+                    Object::array(vec![Object::Int(4), Object::Int(5)]),
+                ]),
+            ])
+        );
+    }
+
+    #[test]
+    fn hir命名类型扩展优先底层同名方法且支持方法链执行对拍() {
+        let source = "\
+定义 状态 的 方法 标签() -> 字符串
+    返回 \"状态\"
+结束
+类型 状态 整数
+定义 整数 的 方法 标签() -> 字符串
+    返回 \"整数\"
+结束
+定义 状态 的 方法 增加(整数 增量 = 2)
+    返回 状态(自己 加 增量)
+结束
+变量 s = 状态(1)
+变量 i = 2
+[s.标签(), i.标签(), s.增加().增加(3).标签()]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::string("状态"),
+                Object::string("整数"),
+                Object::string("状态"),
+            ])
+        );
+    }
+
+    #[test]
     fn hir命名类型构造底层不匹配错误一致() {
         let source = "\
 类型 状态 整数

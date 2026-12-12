@@ -51,9 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点十六() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 16));
-        assert_eq!(HIR_VERSION.to_string(), "0.16");
+    fn 初始版本为零点十七() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 17));
+        assert_eq!(HIR_VERSION.to_string(), "0.17");
     }
 
     #[test]
@@ -1645,6 +1645,108 @@ mod tests {
     }
 
     #[test]
+    fn 扩展方法保留目标primitive参数与公开导出() {
+        let source = "\
+定义 字符串 的 公开 方法 感叹(任意 自己, 整数 次数 = 1) -> 字符串
+    返回 自己
+结束
+公开 定义 状态 的 方法 问候(整数... 项) -> 整数
+    返回 1
+结束
+类型 状态 整数
+定义 状态 的 方法 描述() -> 整数
+    返回 1
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.extension_methods.len(), 3);
+        assert!(hir.methods.is_empty());
+        assert_eq!(hir.exports, vec!["问候".to_string()]);
+
+        let first = &hir.extension_methods[0];
+        assert_eq!(first.target_name, "字符串");
+        assert!(first.primitive);
+        assert_eq!(first.receiver_name, "自己");
+        assert!(first.pos.line > 0);
+        assert_eq!(first.function.name, "感叹");
+        assert_eq!(first.function.visibility, HirVisibility::Public);
+        assert_eq!(first.function.return_types, vec!["字符串".to_string()]);
+        assert_eq!(first.function.params.len(), 2);
+        assert_eq!(first.function.params[0].name, "自己");
+        assert_eq!(first.function.params[0].type_name, "");
+        assert!(first.function.params[1].default.is_some());
+        assert_eq!(first.function.body.len(), 1);
+
+        let second = &hir.extension_methods[1];
+        assert_eq!(second.target_name, "状态");
+        assert!(!second.primitive);
+        assert_eq!(second.function.name, "问候");
+        assert_eq!(second.function.visibility, HirVisibility::Public);
+        assert_eq!(second.function.params.len(), 1);
+        assert!(second.function.params[0].variadic);
+
+        let third = &hir.extension_methods[2];
+        assert_eq!(third.target_name, "状态");
+        assert!(!third.primitive);
+        assert_eq!(third.function.name, "描述");
+        assert_eq!(third.function.visibility, HirVisibility::File);
+    }
+
+    #[test]
+    fn 扩展方法与函数普通方法及类型声明保持源码交错() {
+        let source = "\
+定义 函数 甲()
+    返回 空
+结束
+定义 状态 的 方法 前置()
+    返回 1
+结束
+类型 状态 整数
+模型 点
+结束
+定义 点 的 方法 面积()
+    返回 1
+结束
+变量 x = 1
+定义 字符串 的 方法 感叹()
+    返回 \"!\"
+结束
+定义 函数 乙()
+    返回 空
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.extension_methods.len(), 2);
+        assert_eq!(hir.methods.len(), 1);
+        assert_eq!(hir.named_types.len(), 1);
+        assert_eq!(
+            hir.top_order,
+            vec![
+                HirTopItem::Function {
+                    name: "甲".to_string(),
+                    func_index: 0,
+                },
+                HirTopItem::ExtensionMethod {
+                    extension_method_index: 0,
+                },
+                HirTopItem::NamedType {
+                    named_type_index: 0,
+                },
+                HirTopItem::Class { class_index: 0 },
+                HirTopItem::Method { method_index: 0 },
+                HirTopItem::Entry(0),
+                HirTopItem::ExtensionMethod {
+                    extension_method_index: 1,
+                },
+                HirTopItem::Function {
+                    name: "乙".to_string(),
+                    func_index: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn 方法切片外形态显式报错() {
         use fan_ast::stmt::{MethodDef, Stmt, VarDecl};
 
@@ -1660,13 +1762,6 @@ mod tests {
             assert_eq!(what, expected_what);
             assert!(!reason.is_empty());
         }
-
-        let primitive = parse_method("定义 字符串 的 方法 感叹()\n    返回 自己\n结束\n");
-        assert_method_error(&primitive, "MethodDef.primitive");
-
-        let named_extension =
-            parse_method("类型 姓名 字符串\n定义 姓名 的 方法 问候()\n    返回 自己\n结束\n");
-        assert_method_error(&named_extension, "MethodDef.named_type");
 
         let mut tagged = parse_method("定义 点 的 方法 计算()\n    返回 1\n结束\n");
         let Stmt::MethodDef(method) = &mut tagged.statements[0] else {

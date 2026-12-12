@@ -33,7 +33,9 @@ pub type HirLowerResult<T> = Result<T, String>;
 
 /// 把一份 HIR 程序降级为模块字节码块。
 pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
-    let mut functions = Vec::with_capacity(program.functions.len() + program.methods.len());
+    let mut functions = Vec::with_capacity(
+        program.functions.len() + program.methods.len() + program.extension_methods.len(),
+    );
     let mut classes = Vec::with_capacity(program.classes.len());
     let named_types: Vec<NamedTypeChunk> = program
         .named_types
@@ -63,12 +65,14 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     // 模块级分段调用段结构表，跨全部函数共享，MixfixCall 以索引引用（对齐老编译器）。
     let mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>> = Rc::new(RefCell::new(Vec::new()));
 
-    // 第一遍按 top_order 的源码交错顺序编译普通函数与方法，共享同一个函数表。
-    // 两个映射均使用 HIR 向量下标而非名字，避免同名分段函数或方法造成冲突。
+    // 第一遍按 top_order 的源码交错顺序编译普通函数、普通方法与扩展方法，共享同一个函数表。
+    // 各映射均使用 HIR 向量下标而非名字，避免同名分段函数或方法造成冲突。
     let mut function_index = vec![None; program.functions.len()];
     let mut method_function_index = vec![None; program.methods.len()];
+    let mut extension_method_function_index = vec![None; program.extension_methods.len()];
     let mut seen_functions = vec![false; program.functions.len()];
     let mut seen_methods = vec![false; program.methods.len()];
+    let mut seen_extension_methods = vec![false; program.extension_methods.len()];
     let mut seen_classes = vec![false; program.classes.len()];
     let mut seen_named_types = vec![false; program.named_types.len()];
     let mut seen_entries = vec![false; program.entry.len()];
@@ -110,7 +114,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                 seen_methods[*method_index] = true;
                 let chunk = compile_function(
                     &method.function,
-                    Some(method),
+                    Some((&method.class_name, &method.receiver_name)),
                     &native_aliases,
                     Rc::clone(&mixfix_calls),
                     &available_named_types,
@@ -118,6 +122,34 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                 let index = functions.len() as u16;
                 functions.push(chunk);
                 method_function_index[*method_index] = Some(index);
+            }
+            fan_hir::HirTopItem::ExtensionMethod {
+                extension_method_index,
+            } => {
+                let method = program
+                    .extension_methods
+                    .get(*extension_method_index)
+                    .ok_or_else(|| {
+                        format!(
+                            "top_order 的扩展方法下标 {extension_method_index} 超出 extension_methods 范围"
+                        )
+                    })?;
+                if seen_extension_methods[*extension_method_index] {
+                    return Err(format!(
+                        "top_order 重复引用扩展方法下标 {extension_method_index}"
+                    ));
+                }
+                seen_extension_methods[*extension_method_index] = true;
+                let chunk = compile_function(
+                    &method.function,
+                    Some((&method.target_name, &method.receiver_name)),
+                    &native_aliases,
+                    Rc::clone(&mixfix_calls),
+                    &available_named_types,
+                )?;
+                let index = functions.len() as u16;
+                functions.push(chunk);
+                extension_method_function_index[*extension_method_index] = Some(index);
             }
             fan_hir::HirTopItem::Class { class_index } => {
                 if *class_index >= seen_classes.len() {
@@ -162,6 +194,11 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
             return Err(format!("methods[{index}] 未在 top_order 中登记"));
         }
     }
+    for (index, seen) in seen_extension_methods.iter().enumerate() {
+        if !seen {
+            return Err(format!("extension_methods[{index}] 未在 top_order 中登记"));
+        }
+    }
     for (index, seen) in seen_classes.iter().enumerate() {
         if !seen {
             return Err(format!("classes[{index}] 未在 top_order 中登记"));
@@ -184,16 +221,37 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         root_scope.declare_or_reuse_root(&func.name);
     }
 
-    let mut methods = Vec::with_capacity(program.methods.len());
-    for (index, method) in program.methods.iter().enumerate() {
-        let function_index =
-            method_function_index[index].expect("已确认每个方法均在 top_order 中登记并编译");
-        methods.push(MethodChunk {
-            class_name: method.class_name.clone(),
-            method_name: method.function.name.clone(),
-            function_index,
-            primitive: false,
-        });
+    // AST 直降按顶层声明顺序追加 MethodChunk；普通方法与扩展方法必须共同遵循
+    // top_order，而不能先输出普通方法表再输出扩展方法表。
+    let mut methods = Vec::with_capacity(program.methods.len() + program.extension_methods.len());
+    for item in &program.top_order {
+        match item {
+            fan_hir::HirTopItem::Method { method_index } => {
+                let method = &program.methods[*method_index];
+                let function_index = method_function_index[*method_index]
+                    .expect("已确认每个普通方法均在 top_order 中登记并编译");
+                methods.push(MethodChunk {
+                    class_name: method.class_name.clone(),
+                    method_name: method.function.name.clone(),
+                    function_index,
+                    primitive: false,
+                });
+            }
+            fan_hir::HirTopItem::ExtensionMethod {
+                extension_method_index,
+            } => {
+                let method = &program.extension_methods[*extension_method_index];
+                let function_index = extension_method_function_index[*extension_method_index]
+                    .expect("已确认每个扩展方法均在 top_order 中登记并编译");
+                methods.push(MethodChunk {
+                    class_name: method.target_name.clone(),
+                    method_name: method.function.name.clone(),
+                    function_index,
+                    primitive: method.primitive,
+                });
+            }
+            _ => {}
+        }
     }
 
     let mut ctx = LowerCtx::new(
@@ -250,6 +308,15 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                 entry.emit(Opcode::MakeClosure(function_index));
                 entry.emit(Opcode::Pop);
             }
+            fan_hir::HirTopItem::ExtensionMethod {
+                extension_method_index,
+            } => {
+                let function_index = extension_method_function_index[*extension_method_index]
+                    .expect("已确认扩展方法在第一遍编译并取得函数表索引");
+                // 扩展方法共用相同入口；VM 链接时依据 MethodChunk.primitive 与命名类型登记。
+                entry.emit(Opcode::MakeClosure(function_index));
+                entry.emit(Opcode::Pop);
+            }
             fan_hir::HirTopItem::NamedType { named_type_index } => {
                 let named_type = program
                     .named_types
@@ -288,10 +355,11 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     })
 }
 
-/// 编译单个 HIR 函数为 FunctionChunk；`method` 为 Some 时额外前置接收者槽。
+/// 编译单个 HIR 函数为 FunctionChunk；`method` 为 `(目标类型名, 接收者名)` 时
+/// 额外前置接收者槽，普通模型方法与扩展方法共用该布局。
 fn compile_function(
     func: &fan_hir::HirFunction,
-    method: Option<&fan_hir::HirMethod>,
+    method: Option<(&str, &str)>,
     native_aliases: &std::collections::HashMap<String, String>,
     mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
     available_named_types: &HashSet<String>,
@@ -305,14 +373,14 @@ fn compile_function(
 
     // 显式首参接收者复用槽 0，不占调用实参位；否则保留全部原参数并隐式前置接收者。
     let explicit_self = method
-        .and_then(|m| func.params.first().map(|p| p.name == m.receiver_name))
+        .and_then(|(_, receiver_name)| func.params.first().map(|p| p.name == receiver_name))
         .unwrap_or(false);
     let body_params: Vec<&fan_hir::HirParam> = if explicit_self {
         func.params.iter().skip(1).collect()
     } else {
         func.params.iter().collect()
     };
-    let receiver_name = method.map(|m| m.receiver_name.as_str());
+    let receiver_name = method.map(|(_, receiver_name)| receiver_name);
     let offset = usize::from(receiver_name.is_some());
 
     // 参数前置占槽：普通函数从 0 开始；方法槽 0 固定给接收者，其余参数从 1 开始。
@@ -383,8 +451,8 @@ fn compile_function(
     };
 
     // 普通函数名对齐 AST 直降：分段函数取各段名拼接；方法使用 `类名#方法名`。
-    let chunk_name = if let Some(method) = method {
-        format!("{}#{}", method.class_name, func.name)
+    let chunk_name = if let Some((target_name, _)) = method {
+        format!("{}#{}", target_name, func.name)
     } else {
         match &func.mixfix {
             Some(m) => m.segments.join(""),
@@ -3237,6 +3305,207 @@ c.累加(2)
         missing.top_order.remove(position);
         let err = lower_hir(&missing).expect_err("遗漏方法登记应失败");
         assert!(err.contains("未在 top_order 中登记"), "实际错误：{err}");
+    }
+
+    #[test]
+    fn 扩展方法与普通声明交错及参数元数据对拍() {
+        let source = "\
+定义 函数 前置()
+    返回 空
+结束
+定义 状态 的 方法 前置问候(任意 自己) -> 整数
+    返回 自己
+结束
+类型 状态 整数
+定义 整数 的 方法 偏移(任意 自己, 整数 增量 = 2) -> 整数
+    返回 自己 加 增量
+结束
+模型 点
+结束
+定义 点 的 方法 面积() -> 整数
+    返回 1
+结束
+定义 函数 后置()
+    返回 空
+结束
+公开 定义 状态 的 方法 收集(整数... 项)
+    返回 项
+结束
+定义 字符串 的 公开 方法 感叹() -> 字符串
+    返回 自己 加 \"!\"
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        assert_eq!(hir.extension_methods.len(), 4);
+        assert_eq!(hir.methods.len(), 1);
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+
+        let function_names: Vec<_> = chunk.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            function_names,
+            vec![
+                "前置",
+                "状态#前置问候",
+                "整数#偏移",
+                "点#面积",
+                "后置",
+                "状态#收集",
+                "字符串#感叹",
+            ]
+        );
+        let method_meta: Vec<_> = chunk
+            .methods
+            .iter()
+            .map(|m| {
+                (
+                    m.class_name.as_str(),
+                    m.method_name.as_str(),
+                    m.function_index,
+                    m.primitive,
+                )
+            })
+            .collect();
+        assert_eq!(
+            method_meta,
+            vec![
+                ("状态", "前置问候", 1, false),
+                ("整数", "偏移", 2, true),
+                ("点", "面积", 3, false),
+                ("状态", "收集", 5, false),
+                ("字符串", "感叹", 6, true),
+            ]
+        );
+        assert_eq!(chunk.exports, vec!["收集".to_string()]);
+
+        let explicit = &chunk.functions[1];
+        assert_eq!(explicit.params, vec!["自己"]);
+        assert_eq!(explicit.param_types, vec![""]);
+        assert_eq!(explicit.arity.fixed, 1);
+
+        let defaulted = &chunk.functions[2];
+        assert_eq!(defaulted.params, vec!["自己", "增量"]);
+        assert_eq!(defaulted.param_types, vec!["", "整数"]);
+        assert_eq!(
+            defaulted.arity,
+            crate::chunk::Arity {
+                fixed: 2,
+                variadic: false,
+                optional: 1,
+            }
+        );
+
+        let variadic = &chunk.functions[5];
+        assert_eq!(variadic.params, vec!["自己", "项"]);
+        assert_eq!(variadic.param_types, vec!["", "整数"]);
+        assert_eq!(
+            variadic.arity,
+            crate::chunk::Arity {
+                fixed: 1,
+                variadic: true,
+                optional: 0,
+            }
+        );
+
+        // 每个方法都按自己的实际函数表索引发出 MakeClosure + Pop，且方法名不占根槽。
+        let entry_ops = op_texts(&chunk.entry);
+        for method in &chunk.methods {
+            let closure = format!("MAKE_CLOSURE fn[{}]", method.function_index);
+            assert!(
+                entry_ops
+                    .windows(2)
+                    .any(|pair| pair[0] == closure && pair[1] == "Pop"),
+                "{}#{} 缺少闭包 Pop 入口：{entry_ops:?}",
+                method.class_name,
+                method.method_name
+            );
+            assert!(
+                !chunk
+                    .top_slots
+                    .iter()
+                    .any(|(name, _)| name == &method.method_name),
+                "方法名 {} 不应占 root slot：{:?}",
+                method.method_name,
+                chunk.top_slots
+            );
+        }
+        for name in ["前置", "后置", "点"] {
+            assert!(
+                chunk.top_slots.iter().any(|(slot, _)| slot == name),
+                "top_slots 缺少 {name}：{:?}",
+                chunk.top_slots
+            );
+        }
+    }
+
+    #[test]
+    fn 非法扩展方法顶层引用明确报错() {
+        let source = "\
+类型 状态 整数
+定义 状态 的 方法 问候()
+    返回 1
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+
+        let mut duplicate = hir.clone();
+        let method_item = duplicate
+            .top_order
+            .iter()
+            .find(|item| matches!(item, fan_hir::HirTopItem::ExtensionMethod { .. }))
+            .cloned()
+            .expect("top_order 应含扩展方法");
+        duplicate.top_order.push(method_item);
+        let err = lower_hir(&duplicate).expect_err("重复扩展方法引用应失败");
+        assert!(err.contains("重复引用扩展方法下标"), "实际错误：{err}");
+
+        let mut out_of_range = hir.clone();
+        out_of_range
+            .top_order
+            .push(fan_hir::HirTopItem::ExtensionMethod {
+                extension_method_index: 99,
+            });
+        let err = lower_hir(&out_of_range).expect_err("越界扩展方法引用应失败");
+        assert!(
+            err.contains("超出 extension_methods 范围"),
+            "实际错误：{err}"
+        );
+
+        let mut missing = hir;
+        let position = missing
+            .top_order
+            .iter()
+            .position(|item| matches!(item, fan_hir::HirTopItem::ExtensionMethod { .. }))
+            .expect("top_order 应含扩展方法");
+        missing.top_order.remove(position);
+        let err = lower_hir(&missing).expect_err("遗漏扩展方法登记应失败");
+        assert!(
+            err.contains("extension_methods[0] 未在 top_order 中登记"),
+            "实际错误：{err}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "methods 元数据不一致")]
+    fn methods扩展primitive差异不会被指令对拍漏掉() {
+        let source = "\
+定义 字符串 的 方法 感叹()
+    返回 自己
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let mut hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert!(hir_chunk.methods[0].primitive);
+        hir_chunk.methods[0].primitive = false;
+        assert_chunks_parity(ast_chunk, hir_chunk);
     }
 
     #[test]

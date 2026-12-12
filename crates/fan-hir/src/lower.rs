@@ -7,12 +7,13 @@
 //! （Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、基础
 //! 字面量（字符串/布尔/空值/小数/字符）、一元运算与标识符自增自减，成员/下标访问、
 //! 方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片字面量、展开与
-//! 多目标声明/赋值、普通模型声明与 Composite、普通模型方法；顶层公开（`公开`）绑定与
-//! 公开原生别名被收集进 HirProgram 的 exports/native_exports，顶层导入被承接为
-//! HirStmt::Import 并收集静态路径到 imports，模型、方法与命名类型经
-//! classes/methods/named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式。
+//! 多目标声明/赋值、普通模型声明与 Composite、普通模型方法及基本类型/命名类型
+//! 扩展方法；顶层公开（`公开`）绑定与公开原生别名被收集进 HirProgram 的
+//! exports/native_exports，顶层导入被承接为 HirStmt::Import 并收集静态路径到
+//! imports，模型、普通/扩展方法与命名类型经 classes/methods/extension_methods/
+//! named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
-//! 类型声明、扩展方法、方法标签/native/分段形态、模型嵌入/native 契约/标签、
+//! 类型声明、方法标签/native/分段形态、模型嵌入/native 契约/标签、
 //! 非标识符模型 Composite、插值字符串、隐式接收者调用、Interface、非
 //! VarDecl/Class/MethodDef/TypeDef 的 Public 或非 Public 顶层可见性包裹等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
@@ -23,9 +24,9 @@ use fan_ast::Program;
 
 use crate::error::LowerError;
 use crate::node::{
-    HirBranch, HirClass, HirCompositeField, HirDictPair, HirExpr, HirField, HirFunction, HirMethod,
-    HirMixfix, HirNamedType, HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch,
-    HirSwitchKind, HirTopItem, HirVisibility,
+    HirBranch, HirClass, HirCompositeField, HirDictPair, HirExpr, HirExtensionMethod, HirField,
+    HirFunction, HirMethod, HirMixfix, HirNamedType, HirNativeDecl, HirParam, HirProgram, HirStmt,
+    HirSwitchBranch, HirSwitchKind, HirTopItem, HirVisibility,
 };
 
 /// 降级结果别名。
@@ -224,25 +225,15 @@ fn lower_top_class(
     Ok(())
 }
 
-/// 降级一个顶层普通模型方法。方法名/可见性存入 `HirFunction`，原形参保持不变；
+/// 降级一个顶层方法。基本类型与命名类型扩展进入独立扩展方法表，其余非 primitive
+/// 目标沿用普通模型方法表。方法名/可见性存入 `HirFunction`，原形参保持不变；
 /// 外层 Visibility 的导出由调用方按 AST 直降规则另行处理。
 fn lower_top_method(
     method: &fan_ast::stmt::MethodDef,
     hir: &mut HirProgram,
     named_type_names: &std::collections::HashSet<String>,
 ) -> LowerResult<()> {
-    if method.primitive || named_type_names.contains(&method.class_name) {
-        let what = if method.primitive {
-            "MethodDef.primitive"
-        } else {
-            "MethodDef.named_type"
-        };
-        return Err(LowerError::unsupported(
-            method.pos,
-            what,
-            "基本类型/命名类型扩展方法暂未纳入 HIR 普通模型方法档",
-        ));
-    }
+    let is_extension = method.primitive || named_type_names.contains(&method.class_name);
     if !method.function.tags.is_empty() {
         return Err(LowerError::unsupported(
             method.pos,
@@ -266,14 +257,28 @@ fn lower_top_method(
     }
 
     let function = lower_function(&method.method_name, &method.function, method.visibility)?;
-    let method_index = hir.methods.len();
-    hir.methods.push(HirMethod {
-        class_name: method.class_name.clone(),
-        receiver_name: method.receiver_name.clone(),
-        pos: method.pos,
-        function,
-    });
-    hir.top_order.push(HirTopItem::Method { method_index });
+    if is_extension {
+        let extension_method_index = hir.extension_methods.len();
+        hir.extension_methods.push(HirExtensionMethod {
+            target_name: method.class_name.clone(),
+            primitive: method.primitive,
+            receiver_name: method.receiver_name.clone(),
+            pos: method.pos,
+            function,
+        });
+        hir.top_order.push(HirTopItem::ExtensionMethod {
+            extension_method_index,
+        });
+    } else {
+        let method_index = hir.methods.len();
+        hir.methods.push(HirMethod {
+            class_name: method.class_name.clone(),
+            receiver_name: method.receiver_name.clone(),
+            pos: method.pos,
+            function,
+        });
+        hir.top_order.push(HirTopItem::Method { method_index });
+    }
     Ok(())
 }
 

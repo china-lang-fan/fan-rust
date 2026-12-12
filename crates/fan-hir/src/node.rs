@@ -15,9 +15,9 @@
 //!   （`定义 原生("...") 函数`）、顶层可见性/公开导出（`公开`）、模块导入
 //!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
 //!   （`HirMixfix`，定义与调用两处承载）、普通模型声明与 Composite 字面量、
-//!   普通模型方法与 `自己` 接收者，以及 `是`/`转为` 和命名类型声明。字段/下标
-//!   目标的读改写、插值字符串、扩展方法/模型嵌入/native 契约/方法标签、
-//!   Interface 及其余构造仍由降级器 fail-fast 拒绝。
+//!   普通模型方法、基本类型/命名类型扩展方法与 `自己` 接收者，以及 `是`/`转为`
+//!   和命名类型声明。字段/下标目标的读改写、插值字符串、模型嵌入/native 契约/
+//!   方法标签、Interface 及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -32,6 +32,8 @@ pub struct HirProgram {
     pub classes: Vec<HirClass>,
     /// 顶层普通模型方法集合，按源码声明顺序排列。
     pub methods: Vec<HirMethod>,
+    /// 顶层基本类型/命名类型扩展方法集合，按源码声明顺序排列。
+    pub extension_methods: Vec<HirExtensionMethod>,
     /// 顶层命名类型声明集合，按源码声明顺序排列。
     pub named_types: Vec<HirNamedType>,
     /// 公开导出的顶层绑定名，按源码首次出现顺序去重。
@@ -40,7 +42,7 @@ pub struct HirProgram {
     pub native_exports: Vec<(String, String)>,
     /// 静态导入路径（去重、按首次出现顺序），对齐 ModuleChunk.imports，不含别名。
     pub imports: Vec<String>,
-    /// 顶层声明的源码顺序视图：函数、模型、方法与入口语句交错排列，
+    /// 顶层声明的源码顺序视图：函数、模型、普通/扩展方法、命名类型与入口语句交错排列，
     /// 供后端按源码顺序内联函数/方法绑定与导入等带效果语句，避免声明被统一前置。
     pub top_order: Vec<HirTopItem>,
 }
@@ -69,6 +71,11 @@ pub enum HirTopItem {
     Method {
         /// 在 `HirProgram.methods` 中的下标；不是后端函数表或方法表索引。
         method_index: usize,
+    },
+    /// 顶层扩展方法声明，以 `HirProgram.extension_methods` 下标引用对应方法。
+    ExtensionMethod {
+        /// 在 `HirProgram.extension_methods` 中的下标；不是后端函数表或方法表索引。
+        extension_method_index: usize,
     },
     /// 一条模块入口语句（导入、顶层变量声明、表达式/赋值/返回等），承载其在 entry 的索引。
     Entry(usize),
@@ -123,6 +130,25 @@ pub struct HirClass {
 pub struct HirMethod {
     /// 所属模型名。
     pub class_name: String,
+    /// 接收者名（通常为 `自己`）。
+    pub receiver_name: String,
+    /// `MethodDef` 语句起始位置；`function.pos` 保留函数字面量位置。
+    pub pos: Position,
+    /// 方法函数体、形参、返回类型与可见性。
+    pub function: HirFunction,
+}
+
+/// 一个基本类型或命名类型上的扩展方法声明。
+///
+/// 目标类型名与接收者名单独保存；方法名、形参、返回类型、可见性和函数体
+/// 复用 [`HirFunction`]。它不是普通模型方法，也不携带后端注册信息。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirExtensionMethod {
+    /// 扩展目标类型名，如 `字符串` 或自定义命名类型 `状态`。
+    pub target_name: String,
+    /// AST MethodDef.primitive 标记；基本类型扩展通常为 true，命名类型扩展为 false。
+    /// 该值仅用于保持后端 MethodChunk 元数据一致，不代表 HIR 引用运行期类型表。
+    pub primitive: bool,
     /// 接收者名（通常为 `自己`）。
     pub receiver_name: String,
     /// `MethodDef` 语句起始位置；`function.pos` 保留函数字面量位置。
