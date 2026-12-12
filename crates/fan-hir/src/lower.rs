@@ -7,13 +7,13 @@
 //! （Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、基础
 //! 字面量（字符串/布尔/空值/小数/字符）、一元运算与标识符自增自减，成员/下标访问、
 //! 方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片字面量、展开与
-//! 多目标声明/赋值、普通模型声明与 Composite、普通模型方法及基本类型/命名类型
-//! 扩展方法；顶层公开（`公开`）绑定与公开原生别名被收集进 HirProgram 的
-//! exports/native_exports，顶层导入被承接为 HirStmt::Import 并收集静态路径到
-//! imports，模型、普通/扩展方法与命名类型经 classes/methods/extension_methods/
-//! named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式。
+//! 多目标声明/赋值、普通模型声明（含嵌入目标名）与 Composite、普通模型方法及
+//! 基本类型/命名类型扩展方法；顶层公开（`公开`）绑定与公开原生别名被收集进
+//! HirProgram 的 exports/native_exports，顶层导入被承接为 HirStmt::Import 并收集
+//! 静态路径到 imports，模型、普通/扩展方法与命名类型经 classes/methods/
+//! extension_methods/named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
-//! 类型声明、方法标签/native/分段形态、模型嵌入/native 契约/标签、
+//! 类型声明、方法标签/native/分段形态、模型 native 契约/标签、字段 native alias、
 //! 非标识符模型 Composite、插值字符串、隐式接收者调用、Interface、非
 //! VarDecl/Class/MethodDef/TypeDef 的 Public 或非 Public 顶层可见性包裹等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
@@ -165,20 +165,14 @@ fn lower_top_level(
     }
 }
 
-/// 降级一个顶层普通模型：严格保留字段顺序，并登记 classes、exports 与 top_order。
+/// 降级一个顶层普通模型：严格保留自身字段与嵌入目标顺序，并登记 classes、
+/// exports 与 top_order。嵌入目标只保存名字，不做存在性或展开检查。
 fn lower_top_class(
     class: &fan_ast::stmt::ClassStmt,
     classes: &mut Vec<HirClass>,
     exports: &mut Vec<String>,
     top_order: &mut Vec<HirTopItem>,
 ) -> LowerResult<()> {
-    if !class.embeds.is_empty() {
-        return Err(LowerError::unsupported(
-            class.pos,
-            "Stmt::Class",
-            "模型嵌入暂未纳入 HIR 普通模型数据面档",
-        ));
-    }
     if class.native.is_some() {
         return Err(LowerError::unsupported(
             class.pos,
@@ -218,6 +212,7 @@ fn lower_top_class(
     classes.push(HirClass {
         name: class.name.clone(),
         fields,
+        embeds: class.embeds.clone(),
         visibility: map_visibility(class.visibility),
         pos: class.pos,
     });

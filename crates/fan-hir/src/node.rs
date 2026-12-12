@@ -14,10 +14,10 @@
 //!   字面量、展开与多目标声明/赋值、标识符目标的复合赋值与自增自减；另承载原生绑定
 //!   （`定义 原生("...") 函数`）、顶层可见性/公开导出（`公开`）、模块导入
 //!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
-//!   （`HirMixfix`，定义与调用两处承载）、普通模型声明与 Composite 字面量、
-//!   普通模型方法、基本类型/命名类型扩展方法与 `自己` 接收者，以及 `是`/`转为`
-//!   和命名类型声明。字段/下标目标的读改写、插值字符串、模型嵌入/native 契约/
-//!   方法标签、Interface 及其余构造仍由降级器 fail-fast 拒绝。
+//!   （`HirMixfix`，定义与调用两处承载）、普通模型声明（含嵌入目标名）与
+//!   Composite 字面量、普通模型方法、基本类型/命名类型扩展方法与 `自己` 接收者，
+//!   以及 `是`/`转为` 和命名类型声明。字段/下标目标的读改写、插值字符串、
+//!   模型 native 契约/方法标签、Interface 及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -111,13 +111,15 @@ pub struct HirField {
     pub pos: Position,
 }
 
-/// 一个普通模型声明；嵌入、native 契约和标签不在本档承接范围内。
+/// 一个普通模型声明；native 契约和标签不在本档承接范围内。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirClass {
     /// 模型名。
     pub name: String,
     /// 自身声明字段，严格按源码顺序。
     pub fields: Vec<HirField>,
+    /// 嵌入目标名，严格按 AST 中的嵌入声明顺序保存；不解析或展开目标模型。
+    pub embeds: Vec<String>,
     /// 模型可见性。
     pub visibility: HirVisibility,
     /// 模型声明位置。

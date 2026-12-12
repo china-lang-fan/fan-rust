@@ -293,7 +293,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                         .iter()
                         .map(|field| field.name.clone())
                         .collect(),
-                    embeds: Vec::new(),
+                    embeds: class.embeds.clone(),
                     native_name: None,
                     field_aliases: vec![None; class.fields.len()],
                 });
@@ -3063,6 +3063,39 @@ mod tests {
     }
 
     #[test]
+    fn 模型嵌入元数据与函数入口交错对拍() {
+        let source = "\
+定义 函数 前置()
+    返回 空
+结束
+模型 左件
+    公开 属性 整数 宽度
+结束
+模型 右件
+    公开 属性 整数 宽度
+结束
+定义 公开 模型 整机
+    嵌入 右件
+    嵌入 左件
+    公开 属性 整数 型号
+结束
+变量 m = 整机{}
+定义 函数 后置()
+    返回 空
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        assert_eq!(hir.classes.len(), 3);
+        assert_eq!(hir.classes[2].embeds, vec!["右件", "左件"]);
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(hir_chunk.classes[2].embeds, vec!["右件", "左件"]);
+        assert_chunks_parity(ast_chunk, hir_chunk);
+    }
+
+    #[test]
     fn composite全字段部分字段嵌套与字段读写对拍() {
         let source = "\
 模型 坐标
@@ -3523,6 +3556,29 @@ c.累加(2)
         let hir = lower_program(&program).expect("AST→HIR 应成功");
         let mut hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
         hir_chunk.classes[0].fields.reverse();
+        assert_chunks_parity(ast_chunk, hir_chunk);
+    }
+
+    #[test]
+    #[should_panic(expected = "classes 元数据不一致")]
+    fn classes嵌入名称与顺序差异不会被指令对拍漏掉() {
+        let source = "\
+模型 左件
+结束
+模型 右件
+结束
+模型 整机
+    嵌入 左件
+    嵌入 右件
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+        let mut hir = lower_program(&program).expect("AST→HIR 应成功");
+        hir.classes[2].embeds.reverse();
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(hir_chunk.classes[2].embeds, vec!["右件", "左件"]);
         assert_chunks_parity(ast_chunk, hir_chunk);
     }
 

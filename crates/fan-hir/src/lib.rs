@@ -51,9 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点十七() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 17));
-        assert_eq!(HIR_VERSION.to_string(), "0.17");
+    fn 当前版本为零点十八() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 18));
+        assert_eq!(HIR_VERSION.to_string(), "0.18");
     }
 
     #[test]
@@ -1379,7 +1379,9 @@ mod tests {
         assert_eq!(class.fields[1].name, "名称");
         assert_eq!(class.fields[1].type_name, "字符串");
         assert_eq!(class.fields[1].visibility, HirVisibility::File);
+        assert!(class.embeds.is_empty());
         assert!(hir.classes[1].fields.is_empty());
+        assert!(hir.classes[1].embeds.is_empty());
 
         assert_eq!(
             hir.top_order,
@@ -1445,13 +1447,35 @@ mod tests {
     }
 
     #[test]
+    fn 模型嵌入保留顺序重复目标且不提前解析() {
+        let source = "\
+公开 模型 整机
+    嵌入 未来件
+    嵌入 左件
+    嵌入 未来件
+    公开 属性 整数 型号
+结束
+变量 m = 整机{}
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.classes.len(), 1);
+        let class = &hir.classes[0];
+        assert_eq!(class.name, "整机");
+        assert_eq!(class.embeds, vec!["未来件", "左件", "未来件"]);
+        assert_eq!(class.fields.len(), 1);
+        assert_eq!(class.fields[0].name, "型号");
+        assert_eq!(class.visibility, HirVisibility::Public);
+        assert_eq!(hir.exports, vec!["整机".to_string()]);
+        assert_eq!(hir.entry.len(), 1, "嵌入声明不应产生额外 entry 语句");
+        assert_eq!(
+            hir.top_order,
+            vec![HirTopItem::Class { class_index: 0 }, HirTopItem::Entry(0)]
+        );
+    }
+
+    #[test]
     fn 模型切片外构造与非标识符composite均显式报错() {
         let cases = [
-            (
-                "模型 带嵌入\n    嵌入 基础\n结束\n",
-                "Stmt::Class",
-                "模型嵌入",
-            ),
             (
                 "定义 原生(\"codec.user\") 模型 用户\n    属性 字符串 姓名\n结束\n",
                 "Stmt::Class",

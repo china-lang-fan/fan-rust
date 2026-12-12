@@ -2031,6 +2031,91 @@ p.横 加 p.纵
     }
 
     #[test]
+    fn hir单嵌入提升字段方法与嵌入名子对象执行对拍() {
+        let source = "\
+模型 基础部件
+    公开 属性 字符串 编号
+    属性 字符串 备注
+结束
+定义 基础部件 的 方法 初始化(字符串 编号)
+    自己.编号 = 编号
+    自己.备注 = \"内置备注\"
+结束
+定义 基础部件 的 方法 描述() -> 字符串
+    返回 \"部件:\" 加 自己.编号
+结束
+模型 整机
+    嵌入 基础部件
+    公开 属性 字符串 型号
+结束
+定义 整机 的 方法 初始化(字符串 编号，字符串 型号)
+    自己.编号 = 编号
+    自己.型号 = 型号
+    自己.备注 = \"整机备注\"
+结束
+变量 m = 整机(\"001\", \"X1\")
+变量 部分 = m.基础部件
+[m.编号, m.型号, m.备注, m.描述(), 部分.编号, 部分.描述()]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::Str("001".into()),
+                Object::Str("X1".into()),
+                Object::Str("整机备注".into()),
+                Object::Str("部件:001".into()),
+                Object::Str("001".into()),
+                Object::Str("部件:001".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn hir多嵌入限定访问与自身字段优先执行对拍() {
+        let source = "\
+模型 左件
+    公开 属性 整数 宽度
+结束
+模型 右件
+    公开 属性 整数 宽度
+结束
+模型 合体
+    嵌入 左件
+    嵌入 右件
+    公开 属性 整数 宽度
+结束
+定义 函数 设置(任意 h)
+    h.宽度 = 30
+    h.左件.宽度 = 10
+    h.右件.宽度 = 20
+结束
+变量 h = 合体()
+设置(h)
+[h.宽度, h.左件.宽度, h.右件.宽度]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![Object::Int(30), Object::Int(10), Object::Int(20)])
+        );
+    }
+
+    #[test]
+    fn hir未定义与前向嵌入保持bindclass错误对拍() {
+        let cases = [
+            "模型 整机\n    嵌入 缺失部件\n结束\n",
+            "模型 整机\n    嵌入 后来部件\n结束\n模型 后来部件\n结束\n",
+        ];
+        for source in cases {
+            let err = run_hir_execution_parity(source).expect_err("未登记嵌入应在 BindClass 失败");
+            assert!(
+                err.message.contains("嵌入的模型") && err.message.contains("未定义"),
+                "实际错误：{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
     fn hir方法默认参数执行对拍() {
         let source = "\
 模型 点
