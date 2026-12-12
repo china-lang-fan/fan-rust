@@ -7,10 +7,12 @@
 //! （Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、基础
 //! 字面量（字符串/布尔/空值/小数/字符）、一元运算与标识符自增自减，成员/下标访问、
 //! 方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片字面量、展开与
-//! 多目标声明/赋值；顶层公开（`公开`）绑定与公开原生别名被收集进 HirProgram 的
-//! exports/native_exports，顶层导入被承接为 HirStmt::Import 并收集静态路径到 imports。
-//! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入、插值字符串、
-//! 类实例化复合字面量、类型转换、隐式接收者调用、非 VarDecl/非 Public 的可见性包裹等）
+//! 多目标声明/赋值、普通模型声明与 Composite；顶层公开（`公开`）绑定与公开原生别名被
+//! 收集进 HirProgram 的 exports/native_exports，顶层导入被承接为 HirStmt::Import 并收集
+//! 静态路径到 imports，模型经 classes/top_order 保留声明顺序。
+//! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类声明、
+//! 模型方法/嵌入/native 契约/标签、非标识符模型 Composite、插值字符串、类型转换、
+//! 隐式接收者调用、非 VarDecl/Class 的 Public 或非 Public 顶层可见性包裹等）
 //! 时返回 [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
@@ -19,59 +21,36 @@ use fan_ast::Program;
 
 use crate::error::LowerError;
 use crate::node::{
-    HirBranch, HirDictPair, HirExpr, HirFunction, HirMixfix, HirNativeDecl, HirParam, HirProgram,
-    HirStmt, HirSwitchBranch, HirSwitchKind, HirTopItem, HirVisibility,
+    HirBranch, HirClass, HirCompositeField, HirDictPair, HirExpr, HirField, HirFunction, HirMixfix,
+    HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind, HirTopItem,
+    HirVisibility,
 };
 
 /// 降级结果别名。
 pub type LowerResult<T> = Result<T, LowerError>;
 
 /// 把一份 AST 程序降级为 HIR 程序。
-pub fn lower_program(program: &Program) -> LowerResult<HirProgram> {
-    let mut functions = Vec::new();
-    let mut entry = Vec::new();
-    let mut exports = Vec::new();
-    let mut native_exports = Vec::new();
-    let mut imports = Vec::new();
-    let mut top_order = Vec::new();
-    for stmt in &program.statements {
-        lower_top_level(
-            stmt,
-            &mut functions,
-            &mut entry,
-            &mut exports,
-            &mut native_exports,
-            &mut imports,
-            &mut top_order,
-        )?;
+pub fn lower_program(ast: &Program) -> LowerResult<HirProgram> {
+    let mut hir = HirProgram::default();
+    for stmt in &ast.statements {
+        lower_top_level(stmt, &mut hir)?;
     }
-    Ok(HirProgram {
-        entry,
-        functions,
-        exports,
-        native_exports,
-        imports,
-        top_order,
-    })
+    Ok(hir)
 }
 
-/// 降级顶层语句：函数声明收集进 `functions`，其余受支持语句进入模块入口 `entry`；
-/// 公开绑定名按首次出现去重收集进 `exports`，公开原生别名进 `native_exports`，
-/// 导入路径按首次出现去重收集进 `imports`；所有顶层项按源码顺序登记进 `top_order`。
-fn lower_top_level(
-    stmt: &Stmt,
-    functions: &mut Vec<HirFunction>,
-    entry: &mut Vec<HirStmt>,
-    exports: &mut Vec<String>,
-    native_exports: &mut Vec<(String, String)>,
-    imports: &mut Vec<String>,
-    top_order: &mut Vec<HirTopItem>,
-) -> LowerResult<()> {
+/// 降级顶层语句：函数/模型声明进入对应元数据表，其余受支持语句进入模块入口；
+/// 公开绑定、原生别名与导入路径按首次出现去重，所有顶层项按源码顺序登记。
+fn lower_top_level(stmt: &Stmt, hir: &mut HirProgram) -> LowerResult<()> {
     match stmt {
-        Stmt::VarDecl(decl) => {
-            lower_var_decl_top(decl, functions, entry, exports, native_exports, top_order)
-        }
-        // 穿透 `公开`/`私有` 包裹：本档仅承接 Public + 内层 VarDecl。
+        Stmt::VarDecl(decl) => lower_var_decl_top(
+            decl,
+            &mut hir.functions,
+            &mut hir.entry,
+            &mut hir.exports,
+            &mut hir.native_exports,
+            &mut hir.top_order,
+        ),
+        // 穿透 `公开`/`私有` 包裹：本档仅承接 Public + VarDecl/Class。
         Stmt::Visibility(v) => {
             if v.visibility != Visibility::Public {
                 return Err(LowerError::unsupported(
@@ -81,35 +60,53 @@ fn lower_top_level(
                 ));
             }
             match &*v.inner {
-                Stmt::VarDecl(decl) => {
-                    lower_var_decl_top(decl, functions, entry, exports, native_exports, top_order)
-                }
+                Stmt::VarDecl(decl) => lower_var_decl_top(
+                    decl,
+                    &mut hir.functions,
+                    &mut hir.entry,
+                    &mut hir.exports,
+                    &mut hir.native_exports,
+                    &mut hir.top_order,
+                ),
+                Stmt::Class(class) => lower_top_class(
+                    class,
+                    &mut hir.classes,
+                    &mut hir.exports,
+                    &mut hir.top_order,
+                ),
                 other => Err(LowerError::unsupported(
                     other.pos(),
                     stmt_name(other),
-                    "可见性包裹内层仅支持 VarDecl（函数/变量声明）",
+                    "可见性包裹内层仅支持 VarDecl（函数/变量声明）或 Class（普通模型）",
                 )),
             }
         }
+        Stmt::Class(class) => lower_top_class(
+            class,
+            &mut hir.classes,
+            &mut hir.exports,
+            &mut hir.top_order,
+        ),
         // 顶层导入：语句进 entry 保序，路径首次出现时进 imports 元数据（去重）。
         Stmt::Import(import) => {
-            if !imports.contains(&import.path) {
-                imports.push(import.path.clone());
+            if !hir.imports.contains(&import.path) {
+                hir.imports.push(import.path.clone());
             }
-            let entry_index = entry.len();
-            entry.push(HirStmt::Import {
+            let entry_index = hir.entry.len();
+            hir.entry.push(HirStmt::Import {
                 path: import.path.clone(),
                 name: import.name.clone(),
                 pos: import.pos,
             });
-            top_order.push(HirTopItem::Entry(entry_index));
+            hir.top_order.push(HirTopItem::Entry(entry_index));
             Ok(())
         }
         // 模块入口允许的普通语句（含标识符复合赋值；Update 经 Expr 进入）。
         Stmt::Assign(_) | Stmt::CompoundAssign(_) | Stmt::Expr(_) | Stmt::Return(_) => {
-            let entry_index = entry.len();
-            entry.push(lower_stmt(stmt)?);
-            top_order.push(HirTopItem::Entry(entry_index));
+            let entry_index = hir.entry.len();
+            let lowered = lower_stmt(stmt)?;
+            hir.entry.push(lowered);
+            hir.top_order.push(HirTopItem::Entry(entry_index));
             Ok(())
         }
         other => Err(LowerError::unsupported(
@@ -118,6 +115,66 @@ fn lower_top_level(
             "该顶层构造暂不支持（或属演进中特性）",
         )),
     }
+}
+
+/// 降级一个顶层普通模型：严格保留字段顺序，并登记 classes、exports 与 top_order。
+fn lower_top_class(
+    class: &fan_ast::stmt::ClassStmt,
+    classes: &mut Vec<HirClass>,
+    exports: &mut Vec<String>,
+    top_order: &mut Vec<HirTopItem>,
+) -> LowerResult<()> {
+    if !class.embeds.is_empty() {
+        return Err(LowerError::unsupported(
+            class.pos,
+            "Stmt::Class",
+            "模型嵌入暂未纳入 HIR 普通模型数据面档",
+        ));
+    }
+    if class.native.is_some() {
+        return Err(LowerError::unsupported(
+            class.pos,
+            "Stmt::Class",
+            "native 模型契约暂未纳入 HIR 普通模型数据面档",
+        ));
+    }
+    if !class.tags.is_empty() {
+        return Err(LowerError::unsupported(
+            class.pos,
+            "Stmt::Class",
+            "模型标签属演进中的标签分派面，本档暂不支持",
+        ));
+    }
+    if let Some(field) = class.fields.iter().find(|f| f.native_alias.is_some()) {
+        return Err(LowerError::unsupported(
+            field.pos,
+            "FieldDecl.native_alias",
+            "字段级 native 契约暂未纳入 HIR 普通模型数据面档",
+        ));
+    }
+
+    let fields = class
+        .fields
+        .iter()
+        .map(|field| HirField {
+            name: field.name.clone(),
+            type_name: field.type_.0.clone(),
+            visibility: map_visibility(field.visibility),
+            pos: field.pos,
+        })
+        .collect();
+    if class.visibility == Visibility::Public && !exports.contains(&class.name) {
+        exports.push(class.name.clone());
+    }
+    let class_index = classes.len();
+    classes.push(HirClass {
+        name: class.name.clone(),
+        fields,
+        visibility: map_visibility(class.visibility),
+        pos: class.pos,
+    });
+    top_order.push(HirTopItem::Class { class_index });
+    Ok(())
 }
 
 /// 降级一条顶层 VarDecl：函数（含原生绑定）进函数表，非函数变量进模块入口；
@@ -418,6 +475,12 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             value: lower_expr(&a.value)?,
             pos: a.pos,
         }),
+        // 模型声明只允许出现在模块顶层；函数/块内不能复用顶层类登记表。
+        Stmt::Class(class) => Err(LowerError::unsupported(
+            class.pos,
+            "Stmt::Class",
+            "模型声明仅支持模块顶层，函数或块内模型声明暂不支持",
+        )),
         other => Err(LowerError::unsupported(
             other.pos(),
             stmt_name(other),
@@ -607,6 +670,38 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             value: Box::new(lower_expr(&sp.value)?),
             pos: sp.pos,
         }),
+        // 普通模型 Composite：本档仅接受标识符模型，字段值递归降级。
+        Expr::Composite(lit) => {
+            let model = match &*lit.model {
+                Expr::Ident(id) => HirExpr::Ident {
+                    name: id.name.clone(),
+                    pos: id.pos,
+                },
+                other => {
+                    return Err(LowerError::unsupported(
+                        other.pos(),
+                        "Expr::Composite.model",
+                        "复合字面量本档仅支持标识符模型，成员/调用等模型表达式暂不支持",
+                    ));
+                }
+            };
+            let fields = lit
+                .fields
+                .iter()
+                .map(|field| {
+                    Ok(HirCompositeField {
+                        name: field.name.clone(),
+                        name_pos: field.name_pos,
+                        value: field.value.as_ref().map(lower_expr).transpose()?,
+                    })
+                })
+                .collect::<LowerResult<Vec<_>>>()?;
+            Ok(HirExpr::Composite {
+                model: Box::new(model),
+                fields,
+                pos: lit.pos,
+            })
+        }
         // 并发派生属 EVOLVING，给出明确原因。
         Expr::Spawn(inner) => Err(LowerError::unsupported(
             inner.pos(),

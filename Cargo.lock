@@ -212,6 +212,7 @@ version = "0.10.0"
 dependencies = [
  "fan-ast",
  "fan-code",
+ "fan-hir",
  "fan-native",
  "fan-object",
  "fan-parser",

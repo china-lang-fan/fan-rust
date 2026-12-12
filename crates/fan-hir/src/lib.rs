@@ -31,8 +31,9 @@ pub mod version;
 pub use error::LowerError;
 pub use lower::{lower_program, LowerResult};
 pub use node::{
-    HirBranch, HirExpr, HirFunction, HirMixfix, HirNativeDecl, HirParam, HirProgram, HirStmt,
-    HirSwitchBranch, HirSwitchKind, HirTopItem, HirVisibility,
+    HirBranch, HirClass, HirCompositeField, HirExpr, HirField, HirFunction, HirMixfix,
+    HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind, HirTopItem,
+    HirVisibility,
 };
 pub use version::{HirVersion, HIR_VERSION};
 
@@ -50,9 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点十三() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 13));
-        assert_eq!(HIR_VERSION.to_string(), "0.13");
+    fn 初始版本为零点十四() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 14));
+        assert_eq!(HIR_VERSION.to_string(), "0.14");
     }
 
     #[test]
@@ -777,31 +778,18 @@ mod tests {
     }
 
     #[test]
-    fn 类实例化与类型转换仍显式报错() {
-        // Composite（NewInstance 类面）与 TypeCast（类型面）不在复合量档，应 fail-fast。
-        let cases = [
-            "\
-定义 模型 坐标
-    公开 属性 整数 横向
-结束
-定义 函数 实例化() -> 整数
-    变量 物 = 坐标{横向: 1}
-    返回 1
-结束
-",
-            "\
+    fn 类型转换仍显式报错() {
+        // TypeCast（类型面）不属于普通模型数据面，应继续 fail-fast。
+        let source = "\
 定义 函数 转换(任意 甲) -> 整数
     变量 乙 = 甲 转为 整数
     返回 1
 结束
-",
-        ];
-        for source in cases {
-            let (program, errors) = parse_program(source);
-            assert!(errors.is_empty(), "{errors:?}");
-            let err = lower_program(&program).expect_err("切片外构造应被拒绝");
-            assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
-        }
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let err = lower_program(&program).expect_err("类型转换应被拒绝");
+        assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
     }
 
     #[test]
@@ -1319,5 +1307,146 @@ mod tests {
             &hir.entry[2],
             HirStmt::Expr(HirExpr::Update { prefix: false, .. })
         ));
+    }
+
+    #[test]
+    fn 普通模型保留字段顺序可见性与顶层顺序() {
+        let source = "\
+定义 函数 前置()
+    返回 空
+结束
+定义 公开 模型 坐标
+    公开 属性 整数 横向
+    属性 字符串 名称
+结束
+模型 空模型
+结束
+变量 p = 坐标{}
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.classes.len(), 2);
+        assert_eq!(hir.exports, vec!["坐标".to_string()]);
+
+        let class = &hir.classes[0];
+        assert_eq!(class.name, "坐标");
+        assert_eq!(class.visibility, HirVisibility::Public);
+        assert_eq!(class.pos.line, 4);
+        assert_eq!(class.fields.len(), 2);
+        assert_eq!(class.fields[0].name, "横向");
+        assert_eq!(class.fields[0].type_name, "整数");
+        assert_eq!(class.fields[0].visibility, HirVisibility::Public);
+        assert_eq!(class.fields[0].pos.line, 5);
+        assert_eq!(class.fields[1].name, "名称");
+        assert_eq!(class.fields[1].type_name, "字符串");
+        assert_eq!(class.fields[1].visibility, HirVisibility::File);
+        assert!(hir.classes[1].fields.is_empty());
+
+        assert_eq!(
+            hir.top_order,
+            vec![
+                HirTopItem::Function {
+                    name: "前置".to_string(),
+                    func_index: 0,
+                },
+                HirTopItem::Class { class_index: 0 },
+                HirTopItem::Class { class_index: 1 },
+                HirTopItem::Entry(0),
+            ]
+        );
+    }
+
+    #[test]
+    fn composite保留模型字段顺序与嵌套表达式() {
+        let source = "\
+模型 坐标
+    属性 整数 横向
+    属性 坐标 嵌套
+    属性 字符串 名称
+结束
+定义 函数 构造()
+    变量 p = 坐标{横向: 3, 嵌套: 坐标{横向: 4}, 名称: \"凡\"}
+    返回 p
+结束
+";
+        let hir = lower_src(source);
+        let function = &hir.functions[0];
+        let HirStmt::Let { value, .. } = &function.body[0] else {
+            panic!("首条语句应为 Let");
+        };
+        let HirExpr::Composite { model, fields, pos } = value else {
+            panic!("Let 值应为 Composite");
+        };
+        assert!(matches!(model.as_ref(), HirExpr::Ident { name, .. } if name == "坐标"));
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].name, "横向");
+        assert_eq!(fields[0].name_pos.line, 7);
+        assert!(matches!(fields[0].value, Some(HirExpr::Int(3, _))));
+        assert_eq!(fields[1].name, "嵌套");
+        let Some(HirExpr::Composite {
+            model: inner_model,
+            fields: inner_fields,
+            ..
+        }) = &fields[1].value
+        else {
+            panic!("第二字段值应为嵌套 Composite");
+        };
+        assert!(matches!(inner_model.as_ref(), HirExpr::Ident { name, .. } if name == "坐标"));
+        assert_eq!(inner_fields[0].name, "横向");
+        assert!(matches!(inner_fields[0].value, Some(HirExpr::Int(4, _))));
+        assert_eq!(fields[2].name, "名称");
+        assert!(matches!(
+            fields[2].value,
+            Some(HirExpr::Str(ref value, _)) if value == "凡"
+        ));
+        assert_eq!(value.pos(), *pos);
+        let debug = format!("{value:?}");
+        assert!(!debug.contains("Const("));
+        assert!(!debug.contains("NewInstance"));
+    }
+
+    #[test]
+    fn 模型切片外构造与非标识符composite均显式报错() {
+        let cases = [
+            (
+                "模型 带嵌入\n    嵌入 基础\n结束\n",
+                "Stmt::Class",
+                "模型嵌入",
+            ),
+            (
+                "定义 原生(\"codec.user\") 模型 用户\n    属性 字符串 姓名\n结束\n",
+                "Stmt::Class",
+                "native 模型契约",
+            ),
+            (
+                "模型 用户\n    原生(\"name\") 属性 字符串 姓名\n结束\n",
+                "FieldDecl.native_alias",
+                "字段级 native 契约",
+            ),
+            ("@标记\n模型 带标签\n结束\n", "Stmt::Class", "模型标签"),
+            (
+                "定义 函数 构造()\n    变量 p = 模块.坐标{横向: 1}\n    返回 p\n结束\n",
+                "Expr::Composite.model",
+                "仅支持标识符模型",
+            ),
+            (
+                "定义 函数 内部声明()\n    模型 内部\n    结束\n结束\n",
+                "Stmt::Class",
+                "模型",
+            ),
+        ];
+        for (source, expected_what, expected_reason) in cases {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "源码应无解析错误：{source}\n{errors:?}");
+            let err = lower_program(&program).expect_err("切片外构造必须报错");
+            match err {
+                LowerError::UnsupportedConstruct {
+                    what, reason, pos, ..
+                } => {
+                    assert_eq!(what, expected_what, "用例：{source}");
+                    assert!(reason.contains(expected_reason), "实际原因：{reason}");
+                    assert!(pos.line > 0, "错误应携带源码位置");
+                }
+            }
+        }
     }
 }

@@ -56,4 +56,6 @@ impl std::fmt::Display for HirVersion {
 ///   HirExpr::Call 的 mixfix 承载，major 不变。
 /// - `0.13`（读改写档）：minor 追加 HirStmt::CompoundAssign 与 HirExpr::Update，
 ///   major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 13);
+/// - `0.14`（普通模型数据面档）：minor 追加 HirClass/HirField/HirCompositeField、
+///   HirProgram.classes、HirTopItem::Class 与 HirExpr::Composite，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 14);

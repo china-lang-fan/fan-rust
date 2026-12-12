@@ -14,7 +14,7 @@
 
 use fan_hir::{HirExpr, HirProgram, HirStmt, HirSwitchKind};
 
-use crate::chunk::{Arity, ChunkBuilder, FunctionChunk, MixfixChunk, ModuleChunk};
+use crate::chunk::{Arity, ChunkBuilder, ClassChunk, FunctionChunk, MixfixChunk, ModuleChunk};
 use crate::compiler::scope::ScopeTracker;
 use crate::opcode::{
     Opcode, FOR_NO_INDEX_SLOT, FOR_TAG_ARRAY, FOR_TAG_DICT, FOR_TAG_DYNAMIC, FOR_TAG_STRING,
@@ -29,6 +29,7 @@ pub type HirLowerResult<T> = Result<T, String>;
 /// 把一份 HIR 程序降级为模块字节码块。
 pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     let mut functions = Vec::with_capacity(program.functions.len());
+    let mut classes = Vec::with_capacity(program.classes.len());
     let mut entry = ChunkBuilder::new();
     let mut root_scope = ScopeTracker::new();
 
@@ -99,6 +100,26 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                 // 模块入口对函数声明不保留该临时值，再存回同一槽位使栈净空（对齐 AST 直降）。
                 entry.emit(Opcode::StoreLocal(slot));
             }
+            fan_hir::HirTopItem::Class { class_index } => {
+                let class = program.classes.get(*class_index).ok_or_else(|| {
+                    format!("top_order 的模型下标 {class_index} 超出 classes 范围")
+                })?;
+                let index = classes.len() as u16;
+                classes.push(ClassChunk {
+                    name: class.name.clone(),
+                    fields: class
+                        .fields
+                        .iter()
+                        .map(|field| field.name.clone())
+                        .collect(),
+                    embeds: Vec::new(),
+                    native_name: None,
+                    field_aliases: vec![None; class.fields.len()],
+                });
+                entry.emit(Opcode::BindClass(index));
+                let slot = root_scope.declare_or_reuse_root(&class.name);
+                entry.emit(Opcode::StoreLocal(slot));
+            }
             fan_hir::HirTopItem::Entry(index) => {
                 let stmt = program
                     .entry
@@ -117,6 +138,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     Ok(ModuleChunk {
         entry: entry.build(),
         functions,
+        classes,
         top_slots,
         exports: program.exports.clone(),
         native_exports: program.native_exports.clone(),
@@ -1073,6 +1095,32 @@ impl LowerCtx {
                 builder.emit(Opcode::GetSlice);
                 Ok(())
             }
+            HirExpr::Composite { model, fields, .. } => {
+                // 与 AST 直降一致：字段名/值逐对入栈，随后模型值、类名和字段数。
+                let class_name = match model.as_ref() {
+                    HirExpr::Ident { name, .. } => name.clone(),
+                    other => {
+                        return Err(format!(
+                            "复合字面量本档仅支持标识符模型，实际 HIR 为 {other:?}"
+                        ));
+                    }
+                };
+                for field in fields {
+                    let name_idx = builder.add_constant(ConstValue::Str(field.name.clone()));
+                    builder.emit(Opcode::Const(name_idx));
+                    match &field.value {
+                        Some(value) => self.lower_expr(value, builder, scope)?,
+                        None => {
+                            let nil = builder.add_constant(ConstValue::Nil);
+                            builder.emit(Opcode::Const(nil));
+                        }
+                    }
+                }
+                self.lower_expr(model, builder, scope)?;
+                let name_idx = builder.add_constant(ConstValue::Str(class_name));
+                builder.emit(Opcode::NewInstance(name_idx, fields.len() as u8));
+                Ok(())
+            }
             HirExpr::Spread { value, .. } => {
                 // 独立展开（数组元素/实参上下文已由父节点处理）；兜底压 value 后 Spread。
                 self.lower_expr(value, builder, scope)?;
@@ -1178,7 +1226,11 @@ mod tests {
         let ast_chunk: ModuleChunk = compile_program(&program).expect("AST 直降应成功");
         let hir = lower_program(&program).expect("AST→HIR 应成功");
         let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_chunks_parity(ast_chunk, hir_chunk);
+    }
 
+    /// 比较两份已生成模块的完整结构；也供手工调整 HIR 的边界测试复用。
+    fn assert_chunks_parity(ast_chunk: ModuleChunk, hir_chunk: ModuleChunk) {
         // 入口块指令序列等价（忽略行号/偏移/常量索引数值，跳转归一为目标指令序号）。
         assert_eq!(
             op_texts(&ast_chunk.entry),
@@ -1232,6 +1284,9 @@ mod tests {
                 a.name
             );
         }
+
+        // 模型元数据完整比较：字段顺序、嵌入、native 名和字段 alias 均不可丢失。
+        assert_eq!(ast_chunk.classes, hir_chunk.classes, "classes 元数据不一致");
 
         // 顶层槽位与导出一致。
         assert_eq!(ast_chunk.top_slots, hir_chunk.top_slots, "top_slots 不一致");
@@ -2690,5 +2745,121 @@ mod tests {
             let err = lower_hir(&program).expect_err("非法读改写应返回错误");
             assert_eq!(err, expected);
         }
+    }
+
+    #[test]
+    fn 普通模型函数与入口交错对拍() {
+        let source = "\
+定义 函数 前置()
+    返回 空
+结束
+定义 公开 模型 坐标
+    公开 属性 整数 横向
+    属性 字符串 名称
+结束
+变量 起点 = 坐标{横向: 1, 名称: \"家\"}
+模型 空模型
+结束
+定义 函数 后置()
+    返回 空
+结束
+变量 终点 = 坐标{横向: 2}
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn composite全字段部分字段嵌套与字段读写对拍() {
+        let source = "\
+模型 坐标
+    公开 属性 整数 横向
+    公开 属性 整数 纵向
+结束
+模型 线段
+    公开 属性 坐标 起点
+    公开 属性 坐标 终点
+结束
+模型 空盒
+结束
+定义 函数 更新(任意 物)
+    物.纵向 = 5
+    返回 物.横向 加 物.纵向
+结束
+变量 p = 坐标{横向: 3, 纵向: 4}
+变量 q = 坐标{横向: 9}
+变量 线 = 线段{起点: p, 终点: 坐标{横向: 6, 纵向: 7}}
+变量 空对象 = 空盒{}
+变量 结果 = 更新(p) 加 q.横向 加 线.终点.横向
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 无参构造复用普通调用对拍() {
+        let source = "\
+模型 坐标
+    属性 整数 横向
+结束
+变量 p = 坐标()
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn composite缺省字段值按nil降级并与ast对拍() {
+        let source = "\
+模型 坐标
+    属性 整数 横向
+结束
+变量 p = 坐标{横向: 空}
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+        let mut hir = lower_program(&program).expect("AST→HIR 应成功");
+        let HirStmt::Let { value, .. } = &mut hir.entry[0] else {
+            panic!("首条入口语句应为 Let");
+        };
+        let HirExpr::Composite { fields, .. } = value else {
+            panic!("Let 值应为 Composite");
+        };
+        fields[0].value = None;
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_chunks_parity(ast_chunk, hir_chunk);
+    }
+
+    #[test]
+    fn 非法非标识符hir模型在后端明确报错() {
+        use fan_ast::Position;
+        let pos = Position::new(1, 1);
+        let program = HirProgram {
+            entry: vec![HirStmt::Expr(HirExpr::Composite {
+                model: Box::new(HirExpr::Nil(pos)),
+                fields: Vec::new(),
+                pos,
+            })],
+            top_order: vec![fan_hir::HirTopItem::Entry(0)],
+            ..Default::default()
+        };
+        let err = lower_hir(&program).expect_err("非标识符模型应被拒绝");
+        assert!(err.contains("仅支持标识符模型"), "实际错误：{err}");
+    }
+
+    #[test]
+    #[should_panic(expected = "classes 元数据不一致")]
+    fn classes字段顺序差异不会被指令对拍漏掉() {
+        let source = "\
+模型 坐标
+    属性 整数 横向
+    属性 整数 纵向
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let mut hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        hir_chunk.classes[0].fields.reverse();
+        assert_chunks_parity(ast_chunk, hir_chunk);
     }
 }

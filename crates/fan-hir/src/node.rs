@@ -14,8 +14,9 @@
 //!   字面量、展开与多目标声明/赋值、标识符目标的复合赋值与自增自减；另承载原生绑定
 //!   （`定义 原生("...") 函数`）、顶层可见性/公开导出（`公开`）、模块导入
 //!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
-//!   （`HirMixfix`，定义与调用两处承载）。字段/下标目标的读改写、插值字符串、
-//!   类实例化复合字面量、类型转换及其余构造仍由降级器 fail-fast 拒绝。
+//!   （`HirMixfix`，定义与调用两处承载），以及普通模型声明与 Composite 字面量。
+//!   字段/下标目标的读改写、插值字符串、模型方法/嵌入/native 契约、
+//!   类型转换及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -26,6 +27,8 @@ pub struct HirProgram {
     pub entry: Vec<HirStmt>,
     /// 顶层函数集合（含原生绑定函数；后者不生成字节码函数体）。
     pub functions: Vec<HirFunction>,
+    /// 顶层普通模型集合，按源码声明顺序排列。
+    pub classes: Vec<HirClass>,
     /// 公开导出的顶层绑定名，按源码首次出现顺序去重。
     pub exports: Vec<String>,
     /// 公开原生别名：(凡语函数名, Runtime 原生 spec 名)，按首次出现顺序。
@@ -37,7 +40,7 @@ pub struct HirProgram {
     pub top_order: Vec<HirTopItem>,
 }
 
-/// 顶层声明顺序项：函数引用 [`HirProgram::functions`] 中的对应项，
+/// 顶层声明顺序项：函数/模型分别引用 `functions`/`classes` 中的对应项，
 /// 入口语句以索引引用 [`HirProgram::entry`] 中的语句（按推入顺序）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirTopItem {
@@ -51,6 +54,11 @@ pub enum HirTopItem {
         name: String,
         /// 在 `HirProgram.functions` 中的下标。
         func_index: usize,
+    },
+    /// 顶层模型声明，以 `HirProgram.classes` 下标引用对应模型。
+    Class {
+        /// 在 `HirProgram.classes` 中的下标；不是后端类表索引。
+        class_index: usize,
     },
     /// 一条模块入口语句（导入、顶层变量声明、表达式/赋值/返回等），承载其在 entry 的索引。
     Entry(usize),
@@ -66,6 +74,43 @@ pub enum HirVisibility {
     Public,
     /// `私有`：模块级等同默认；模型字段/方法仅本模型方法内可访问。
     Private,
+}
+
+/// 一个普通模型字段的源码语义。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirField {
+    /// 字段名。
+    pub name: String,
+    /// 声明类型名；未标注（动态类型）为空串。
+    pub type_name: String,
+    /// 字段可见性。
+    pub visibility: HirVisibility,
+    /// 字段声明位置。
+    pub pos: Position,
+}
+
+/// 一个普通模型声明；嵌入、native 契约和标签不在本档承接范围内。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirClass {
+    /// 模型名。
+    pub name: String,
+    /// 自身声明字段，严格按源码顺序。
+    pub fields: Vec<HirField>,
+    /// 模型可见性。
+    pub visibility: HirVisibility,
+    /// 模型声明位置。
+    pub pos: Position,
+}
+
+/// Composite 字面量中的一个具名字段初始化项。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirCompositeField {
+    /// 字段名。
+    pub name: String,
+    /// 字段名在源码中的位置。
+    pub name_pos: Position,
+    /// 字段值；AST 缺省形态为 None，后端按既有规则压入 Nil。
+    pub value: Option<HirExpr>,
 }
 
 /// `定义 原生("模块.函数") 函数 ...` 的原生绑定（后端中立，只承载契约字符串）。
@@ -491,6 +536,15 @@ pub enum HirExpr {
         /// 切片起始位置。
         pos: Position,
     },
+    /// 模型复合字面量 `模型{字段: 值, ...}`；本档 model 仅降级标识符表达式。
+    Composite {
+        /// 模型表达式；保留表达式树，本档实际为 Ident。
+        model: Box<HirExpr>,
+        /// 按源码顺序排列的具名字段。
+        fields: Vec<HirCompositeField>,
+        /// 字面量起始位置。
+        pos: Position,
+    },
     /// 展开 `...值`，作数组元素或按名调用实参；标记栈摊平属后端细节。
     Spread {
         /// 被展开的表达式。
@@ -523,6 +577,7 @@ impl HirExpr {
             HirExpr::Tuple { pos, .. } => *pos,
             HirExpr::Dict { pos, .. } => *pos,
             HirExpr::Slice { pos, .. } => *pos,
+            HirExpr::Composite { pos, .. } => *pos,
             HirExpr::Spread { pos, .. } => *pos,
         }
     }

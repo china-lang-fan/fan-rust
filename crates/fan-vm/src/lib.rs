@@ -1869,4 +1869,93 @@ mod tests {
             err.message
         );
     }
+
+    /// 同一源码分别走 AST 直降与 HIR 并行降级，由两个全新 VM 执行并比较结果。
+    /// 错误只比较稳定 message/code；HIR 尚无源码行号，不比较 offset/line。
+    fn run_hir_execution_parity(source: &str) -> Result<Object, VmError> {
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "测试源码不应有解析错误：{errors:?}");
+        let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = fan_hir::lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = fan_code::hir_lower::lower_hir(&hir).expect("HIR→字节码应成功");
+
+        let run = |chunk: &fan_code::ModuleChunk| {
+            let runtime = Rc::new(RefCell::new(Runtime::new()));
+            let mut vm = Vm::new(chunk, runtime);
+            vm.run()
+        };
+        let ast_result = run(&ast_chunk);
+        let hir_result = run(&hir_chunk);
+        match (ast_result, hir_result) {
+            (Ok(ast), Ok(hir)) => {
+                assert_eq!(ast, hir, "AST/HIR VM 返回对象不一致");
+                Ok(ast)
+            }
+            (Err(ast), Err(hir)) => {
+                assert_eq!(ast.message, hir.message, "AST/HIR 运行错误消息不一致");
+                assert_eq!(ast.code, hir.code, "AST/HIR 运行错误码不一致");
+                Err(ast)
+            }
+            (ast, hir) => panic!("AST/HIR 执行成功状态不一致：AST={ast:?}, HIR={hir:?}"),
+        }
+    }
+
+    #[test]
+    fn hir普通模型字段写入与读取执行对拍() {
+        let source = "\
+模型 坐标
+    公开 属性 整数 横向
+    公开 属性 整数 纵向
+结束
+定义 函数 写入并求和(任意 物)
+    物.纵向 = 5
+    返回 物.横向 加 物.纵向
+结束
+变量 p = 坐标{横向: 3, 纵向: 4}
+变量 结果 = 写入并求和(p)
+结果
+";
+        assert_eq!(run_hir_execution_parity(source).unwrap(), Object::Int(8));
+    }
+
+    #[test]
+    fn hir未提供字段保持空值执行对拍() {
+        let source = "\
+模型 坐标
+    属性 整数 横向
+    属性 整数 纵向
+结束
+变量 p = 坐标{横向: 9}
+p.纵向
+";
+        assert_eq!(run_hir_execution_parity(source).unwrap(), Object::Nil);
+    }
+
+    #[test]
+    fn hir嵌套composite字段链执行对拍() {
+        let source = "\
+模型 坐标
+    属性 整数 横向
+结束
+模型 线段
+    属性 坐标 起点
+    属性 坐标 终点
+结束
+变量 线 = 线段{起点: 坐标{横向: 1}, 终点: 坐标{横向: 6}}
+线.终点.横向
+";
+        assert_eq!(run_hir_execution_parity(source).unwrap(), Object::Int(6));
+    }
+
+    #[test]
+    fn hir无参构造不调用初始化且可读取执行对拍() {
+        let source = "\
+模型 坐标
+    属性 整数 横向
+结束
+变量 p = 坐标()
+p.横向
+";
+        assert_eq!(run_hir_execution_parity(source).unwrap(), Object::Nil);
+    }
 }
