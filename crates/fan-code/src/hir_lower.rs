@@ -12,10 +12,12 @@
 //! - 仅覆盖 H2-1 切片：Int/Ident/普通 Call，Let/Assign/Expr/Return，顶层函数与入口。
 //! - 不产生 upvalue（无嵌套函数）；不需要的复杂构造在 AST→HIR 阶段已被拒绝。
 
+use fan_ast::DeclType;
 use fan_hir::{HirExpr, HirProgram, HirStmt, HirSwitchKind};
 
 use crate::chunk::{
     Arity, ChunkBuilder, ClassChunk, FunctionChunk, MethodChunk, MixfixChunk, ModuleChunk,
+    NamedTypeChunk,
 };
 use crate::compiler::scope::ScopeTracker;
 use crate::opcode::{
@@ -23,6 +25,7 @@ use crate::opcode::{
 };
 use crate::ConstValue;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 /// HIR 降级结果。
@@ -32,6 +35,18 @@ pub type HirLowerResult<T> = Result<T, String>;
 pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     let mut functions = Vec::with_capacity(program.functions.len() + program.methods.len());
     let mut classes = Vec::with_capacity(program.classes.len());
+    let named_types: Vec<NamedTypeChunk> = program
+        .named_types
+        .iter()
+        .map(|named_type| {
+            let base_type = DeclType(named_type.base_type.clone());
+            NamedTypeChunk {
+                name: named_type.name.clone(),
+                base_members: base_type.members().into_iter().map(str::to_owned).collect(),
+                is_union: base_type.is_union(),
+            }
+        })
+        .collect();
     let mut entry = ChunkBuilder::new();
     let mut root_scope = ScopeTracker::new();
 
@@ -55,7 +70,11 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     let mut seen_functions = vec![false; program.functions.len()];
     let mut seen_methods = vec![false; program.methods.len()];
     let mut seen_classes = vec![false; program.classes.len()];
+    let mut seen_named_types = vec![false; program.named_types.len()];
     let mut seen_entries = vec![false; program.entry.len()];
+    // AST 直降按顶层语句编译顺序追加 named_types。函数只看到其声明点之前的类型，
+    // 因此第一遍必须随 top_order 推进，而不能使用全程序预注册表。
+    let mut available_named_types = HashSet::new();
 
     for item in &program.top_order {
         match item {
@@ -70,8 +89,13 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                 if func.native.is_some() {
                     continue;
                 }
-                let chunk =
-                    compile_function(func, None, &native_aliases, Rc::clone(&mixfix_calls))?;
+                let chunk = compile_function(
+                    func,
+                    None,
+                    &native_aliases,
+                    Rc::clone(&mixfix_calls),
+                    &available_named_types,
+                )?;
                 let index = functions.len() as u16;
                 functions.push(chunk);
                 function_index[*func_index] = Some(index);
@@ -89,6 +113,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                     Some(method),
                     &native_aliases,
                     Rc::clone(&mixfix_calls),
+                    &available_named_types,
                 )?;
                 let index = functions.len() as u16;
                 functions.push(chunk);
@@ -104,6 +129,16 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                     return Err(format!("top_order 重复引用模型下标 {class_index}"));
                 }
                 seen_classes[*class_index] = true;
+            }
+            fan_hir::HirTopItem::NamedType { named_type_index } => {
+                let named_type = program.named_types.get(*named_type_index).ok_or_else(|| {
+                    format!("top_order 的命名类型下标 {named_type_index} 超出 named_types 范围")
+                })?;
+                if seen_named_types[*named_type_index] {
+                    return Err(format!("top_order 重复引用命名类型下标 {named_type_index}"));
+                }
+                seen_named_types[*named_type_index] = true;
+                available_named_types.insert(named_type.name.clone());
             }
             fan_hir::HirTopItem::Entry(index) => {
                 if *index >= seen_entries.len() {
@@ -132,6 +167,11 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
             return Err(format!("classes[{index}] 未在 top_order 中登记"));
         }
     }
+    for (index, seen) in seen_named_types.iter().enumerate() {
+        if !seen {
+            return Err(format!("named_types[{index}] 未在 top_order 中登记"));
+        }
+    }
     for (index, seen) in seen_entries.iter().enumerate() {
         if !seen {
             return Err(format!("entry[{index}] 未在 top_order 中登记"));
@@ -156,7 +196,12 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         });
     }
 
-    let mut ctx = LowerCtx::new(true, native_aliases, Rc::clone(&mixfix_calls));
+    let mut ctx = LowerCtx::new(
+        true,
+        native_aliases,
+        Rc::clone(&mixfix_calls),
+        HashSet::new(),
+    );
     for item in &program.top_order {
         match item {
             fan_hir::HirTopItem::Function { name, func_index } => {
@@ -205,6 +250,14 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                 entry.emit(Opcode::MakeClosure(function_index));
                 entry.emit(Opcode::Pop);
             }
+            fan_hir::HirTopItem::NamedType { named_type_index } => {
+                let named_type = program
+                    .named_types
+                    .get(*named_type_index)
+                    .expect("第一遍已确认命名类型下标有效");
+                // 类型声明不发指令、不占根槽；只推进后续入口表达式的构造识别时序。
+                ctx.available_named_types.insert(named_type.name.clone());
+            }
             fan_hir::HirTopItem::Entry(index) => {
                 let stmt = program
                     .entry
@@ -225,6 +278,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         functions,
         classes,
         methods,
+        named_types,
         top_slots,
         exports: program.exports.clone(),
         native_exports: program.native_exports.clone(),
@@ -240,6 +294,7 @@ fn compile_function(
     method: Option<&fan_hir::HirMethod>,
     native_aliases: &std::collections::HashMap<String, String>,
     mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
+    available_named_types: &HashSet<String>,
 ) -> HirLowerResult<FunctionChunk> {
     if method.is_some() && (func.native.is_some() || func.mixfix.is_some()) {
         return Err("方法不能是 native 或分段函数".to_string());
@@ -276,7 +331,12 @@ fn compile_function(
     }
 
     // 默认值序言：与 AST 直降逐条同构。方法的 argc 比较与槽位均因接收者偏移 1。
-    let mut ctx = LowerCtx::new(false, native_aliases.clone(), mixfix_calls);
+    let mut ctx = LowerCtx::new(
+        false,
+        native_aliases.clone(),
+        mixfix_calls,
+        available_named_types.clone(),
+    );
     for (body_index, param) in body_params.iter().enumerate() {
         if let Some(default) = &param.default {
             let arg_index = offset + body_index;
@@ -366,6 +426,8 @@ struct LowerCtx {
     native_aliases: std::collections::HashMap<String, String>,
     /// 模块级分段调用段结构表，跨全部函数共享，MixfixCall 以索引引用（与老编译器同构）。
     mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
+    /// 当前编译点之前已经声明的命名类型；函数保存顶层时序快照，入口随声明逐项推进。
+    available_named_types: HashSet<String>,
     /// 嵌套循环的跳转回填栈，与 AST 直降编译器的 LoopCtx 同构。
     loops: Vec<LoopCtx>,
 }
@@ -383,11 +445,13 @@ impl LowerCtx {
         in_module: bool,
         native_aliases: std::collections::HashMap<String, String>,
         mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
+        available_named_types: HashSet<String>,
     ) -> Self {
         LowerCtx {
             in_module,
             native_aliases,
             mixfix_calls,
+            available_named_types,
             loops: Vec::new(),
         }
     }
@@ -951,6 +1015,26 @@ impl LowerCtx {
                     builder.emit(Opcode::MixfixCall(info_index, args.len() as u8));
                     return Ok(());
                 }
+                // 命名类型构造：类型名不是运行期 callee。参数/局部绑定优先；native 别名
+                // 在 AST 根作用域中已函数提升，也属于同名值绑定，须继续走无条件 native 分派。
+                if self.available_named_types.contains(name)
+                    && scope.resolve(name).is_none()
+                    && !self.native_aliases.contains_key(name)
+                {
+                    if args.len() != 1 {
+                        return Err(format!(
+                            "命名类型 {name} 构造需要恰好 1 个参数，实际 {} 个",
+                            args.len()
+                        ));
+                    }
+                    if matches!(&args[0], HirExpr::Spread { .. }) {
+                        return Err("命名类型构造暂不支持展开实参 ...".to_string());
+                    }
+                    self.lower_expr(&args[0], builder, scope)?;
+                    let name_idx = builder.add_constant(ConstValue::Str(name.clone()));
+                    builder.emit(Opcode::NewNamed(name_idx));
+                    return Ok(());
+                }
                 let has_spread = args.iter().any(|a| matches!(a, HirExpr::Spread { .. }));
                 // 与 AST 直降 compile_call 一致：native 别名查询无条件、不检查局部遮蔽
                 // （别名表只登记顶层 定义 原生 名；遮蔽语义由运行期名字解析负责）。
@@ -1244,6 +1328,22 @@ impl LowerCtx {
                 builder.emit(Opcode::NewInstance(name_idx, fields.len() as u8));
                 Ok(())
             }
+            HirExpr::TypeTest {
+                object, type_name, ..
+            } => {
+                self.lower_expr(object, builder, scope)?;
+                let name_idx = builder.add_constant(ConstValue::Str(type_name.clone()));
+                builder.emit(Opcode::TypeTest(name_idx));
+                Ok(())
+            }
+            HirExpr::TypeCast {
+                object, type_name, ..
+            } => {
+                self.lower_expr(object, builder, scope)?;
+                let name_idx = builder.add_constant(ConstValue::Str(type_name.clone()));
+                builder.emit(Opcode::TypeCast(name_idx));
+                Ok(())
+            }
             HirExpr::Spread { value, .. } => {
                 // 独立展开（数组元素/实参上下文已由父节点处理）；兜底压 value 后 Spread。
                 self.lower_expr(value, builder, scope)?;
@@ -1411,6 +1511,10 @@ mod tests {
         // 模型与方法元数据完整比较；methods 中的 function_index 同时锁定混合函数表顺序。
         assert_eq!(ast_chunk.classes, hir_chunk.classes, "classes 元数据不一致");
         assert_eq!(ast_chunk.methods, hir_chunk.methods, "methods 元数据不一致");
+        assert_eq!(
+            ast_chunk.named_types, hir_chunk.named_types,
+            "named_types 元数据不一致"
+        );
 
         // 顶层槽位与导出一致。
         assert_eq!(ast_chunk.top_slots, hir_chunk.top_slots, "top_slots 不一致");
@@ -1686,12 +1790,10 @@ mod tests {
     }
 
     #[test]
-    fn 切片外构造在ast到hir阶段即被拒绝() {
-        // 类型测试（Expr::TypeTest）仍不在 HIR 切片内：lower_program 直接报错，
-        // HIR 降级不被触发。数组/字典/切片/多目标现已纳管，其正向覆盖见同档对拍用例。
+    fn 接口声明仍在ast到hir阶段被拒绝() {
         let source = "\
-定义 函数 类型判断(任意 甲) -> 布尔
-    返回 甲 是 整数
+接口 说话者
+    方法 说话() -> 字符串
 结束
 ";
         let (program, errors) = parse_program(source);
@@ -3172,5 +3274,249 @@ c.累加(2)
         let mut hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
         hir_chunk.methods[0].function_index += 1;
         assert_chunks_parity(ast_chunk, hir_chunk);
+    }
+
+    #[test]
+    fn 参数局部与模块根同名绑定遮蔽类型构造() {
+        let source = "\
+类型 状态 整数
+定义 函数 参数遮蔽(任意 状态)
+    变量 结果 = 状态(1)
+    返回 结果
+结束
+定义 函数 局部遮蔽()
+    变量 状态 = 1
+    变量 结果 = 状态(1)
+    返回 结果
+结束
+定义 函数 块后恢复()
+    如果 真 那么
+        变量 状态 = 1
+        状态(1)
+    结束
+    返回 状态(1)
+结束
+变量 状态 = 1
+变量 入口结果 = 状态(1)
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        for name in ["参数遮蔽", "局部遮蔽"] {
+            let function = chunk.functions.iter().find(|f| f.name == name).unwrap();
+            let ops = mnemonics(&function.body);
+            assert!(!ops.iter().any(|m| m == "NEW_NAMED"), "{name}: {ops:?}");
+            assert!(ops.iter().any(|m| m == "CALL"), "{name}: {ops:?}");
+        }
+        let after_block = chunk
+            .functions
+            .iter()
+            .find(|f| f.name == "块后恢复")
+            .unwrap();
+        let ops = mnemonics(&after_block.body);
+        assert_eq!(ops.iter().filter(|m| *m == "CALL").count(), 1);
+        assert_eq!(ops.iter().filter(|m| *m == "NEW_NAMED").count(), 1);
+        let entry_ops = mnemonics(&chunk.entry);
+        assert!(!entry_ops.iter().any(|m| m == "NEW_NAMED"));
+        assert!(entry_ops.iter().any(|m| m == "CALL"));
+    }
+
+    #[test]
+    fn 同名native别名继续优先于命名类型构造() {
+        let source = "\
+定义 原生(\"print\") 函数 状态(任意 值)
+    返回 空
+结束
+类型 状态 整数
+定义 函数 调用原生(任意 值)
+    返回 状态(值)
+结束
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let function = &chunk.functions[0];
+        let ops = mnemonics(&function.body);
+        assert!(ops.iter().any(|m| m == "CALL_NATIVE"), "{ops:?}");
+        assert!(!ops.iter().any(|m| m == "NEW_NAMED"), "{ops:?}");
+    }
+
+    #[test]
+    fn 类型声明不占根槽且入口无指令() {
+        let source = "\
+公开 类型 状态 整数
+类型 标识 字符串 或 整数
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert!(chunk.top_slots.is_empty(), "类型名不应占根槽");
+        assert_eq!(chunk.exports, vec!["状态".to_string()]);
+        assert_eq!(mnemonics(&chunk.entry), vec!["Halt".to_string()]);
+    }
+
+    #[test]
+    fn 命名类型构造按顶层声明时序识别() {
+        let source = "\
+定义 函数 前置(任意 值)
+    返回 状态(值)
+结束
+类型 状态 整数
+定义 函数 后置(任意 值)
+    返回 状态(值)
+结束
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(chunk.functions.len(), 2);
+        let before = mnemonics(&chunk.functions[0].body);
+        let after = mnemonics(&chunk.functions[1].body);
+        assert!(
+            before.iter().any(|m| m == "CALL"),
+            "类型声明前应是普通调用：{before:?}"
+        );
+        assert!(!before.iter().any(|m| m == "NEW_NAMED"));
+        assert!(
+            after.iter().any(|m| m == "NEW_NAMED"),
+            "类型声明后应发 NewNamed：{after:?}"
+        );
+        assert!(!after.iter().any(|m| m == "CALL"));
+    }
+
+    #[test]
+    fn 命名类型构造参数与展开错误两路径同文() {
+        let cases = [
+            (
+                "类型 状态 整数\n状态()\n",
+                "命名类型 状态 构造需要恰好 1 个参数，实际 0 个",
+            ),
+            (
+                "类型 状态 整数\n状态(1, 2)\n",
+                "命名类型 状态 构造需要恰好 1 个参数，实际 2 个",
+            ),
+            (
+                "类型 状态 整数\n状态(...值)\n",
+                "命名类型构造暂不支持展开实参 ...",
+            ),
+        ];
+        for (source, expected) in cases {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "{source}\n{errors:?}");
+            let ast_err = compile_program(&program).expect_err("AST 直降应拒绝非法构造");
+            let hir = lower_program(&program).expect("AST→HIR 应成功");
+            let hir_err = lower_hir(&hir).expect_err("HIR 降级应拒绝非法构造");
+            assert_eq!(ast_err, hir_err, "用例：{source}");
+            assert!(hir_err.contains(expected), "实际错误：{hir_err}");
+        }
+    }
+
+    #[test]
+    fn 非法命名类型顶层引用明确报错() {
+        let source = "类型 状态 整数\n";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+
+        let mut duplicate = hir.clone();
+        let item = duplicate
+            .top_order
+            .iter()
+            .find(|item| matches!(item, fan_hir::HirTopItem::NamedType { .. }))
+            .cloned()
+            .unwrap();
+        duplicate.top_order.push(item);
+        let err = lower_hir(&duplicate).expect_err("重复命名类型引用应失败");
+        assert!(err.contains("重复引用命名类型下标"), "实际错误：{err}");
+
+        let mut out_of_range = hir.clone();
+        out_of_range.top_order.push(fan_hir::HirTopItem::NamedType {
+            named_type_index: 99,
+        });
+        let err = lower_hir(&out_of_range).expect_err("越界命名类型引用应失败");
+        assert!(err.contains("超出 named_types 范围"), "实际错误：{err}");
+
+        let mut missing = hir;
+        missing
+            .top_order
+            .retain(|item| !matches!(item, fan_hir::HirTopItem::NamedType { .. }));
+        let err = lower_hir(&missing).expect_err("遗漏命名类型登记应失败");
+        assert!(err.contains("未在 top_order 中登记"), "实际错误：{err}");
+    }
+
+    #[test]
+    #[should_panic(expected = "named_types 元数据不一致")]
+    fn named_types成员或联合标记差异不会被漏掉() {
+        let source = "类型 标识 字符串 或 整数\n";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let mut hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        hir_chunk.named_types[0].base_members.reverse();
+        assert_chunks_parity(ast_chunk, hir_chunk);
+    }
+
+    #[test]
+    fn 类型判断转换与命名类型元数据对拍() {
+        let source = "\
+公开 类型 状态 整数
+类型 标识 字符串 或 整数
+定义 函数 类型面(任意 输入)
+    变量 整数吗 = 输入 是 整数
+    变量 状态吗 = 输入 是 状态
+    变量 标识吗 = 输入 是 标识
+    变量 值、成功 = 输入 转为 状态
+    变量 复杂 = 取得输入() 转为 标识
+    返回 整数吗
+结束
+变量 入口值 = \"42\" 转为 整数
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(
+            chunk.named_types,
+            vec![
+                NamedTypeChunk {
+                    name: "状态".to_string(),
+                    base_members: vec!["整数".to_string()],
+                    is_union: false,
+                },
+                NamedTypeChunk {
+                    name: "标识".to_string(),
+                    base_members: vec!["字符串".to_string(), "整数".to_string()],
+                    is_union: true,
+                },
+            ]
+        );
+        assert_eq!(chunk.exports, vec!["状态".to_string()]);
+
+        let function = chunk
+            .functions
+            .iter()
+            .find(|f| f.name == "类型面")
+            .expect("应有类型面函数");
+        let ops = mnemonics(&function.body);
+        assert_eq!(ops.iter().filter(|m| *m == "TYPE_TEST").count(), 3);
+        assert_eq!(ops.iter().filter(|m| *m == "TYPE_CAST").count(), 2);
+        assert_eq!(
+            mnemonics(&chunk.entry)
+                .iter()
+                .filter(|m| *m == "TYPE_CAST")
+                .count(),
+            1
+        );
     }
 }

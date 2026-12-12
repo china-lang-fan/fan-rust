@@ -51,9 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点十五() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 15));
-        assert_eq!(HIR_VERSION.to_string(), "0.15");
+    fn 初始版本为零点十六() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 16));
+        assert_eq!(HIR_VERSION.to_string(), "0.16");
     }
 
     #[test]
@@ -531,25 +531,16 @@ mod tests {
     }
 
     #[test]
-    fn 插值字符串与类型测试仍显式报错() {
-        let cases = [
-            "\
+    fn 插值字符串仍显式报错() {
+        let source = "\
 定义 函数 插值(整数 甲) -> 字符串
     返回 \"值=$甲\"
 结束
-",
-            "\
-定义 函数 类型判断(任意 甲) -> 布尔
-    返回 甲 是 整数
-结束
-",
-        ];
-        for source in cases {
-            let (program, errors) = parse_program(source);
-            assert!(errors.is_empty(), "{errors:?}");
-            let err = lower_program(&program).expect_err("切片外表达式应被拒绝");
-            assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
-        }
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let err = lower_program(&program).expect_err("插值字符串应被拒绝");
+        assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
     }
 
     #[test]
@@ -778,18 +769,67 @@ mod tests {
     }
 
     #[test]
-    fn 类型转换仍显式报错() {
-        // TypeCast（类型面）不属于普通模型数据面，应继续 fail-fast。
+    fn 类型判断与转换保留值表达式和类型名() {
         let source = "\
-定义 函数 转换(任意 甲) -> 整数
-    变量 乙 = 甲 转为 整数
-    返回 1
+定义 函数 类型面(任意 输入)
+    变量 结果 = 输入 是 整数
+    变量 值、成功 = 输入 转为 状态
+    变量 复杂 = 取得输入() 转为 说话者
+    变量 未知 = 输入 是 未来类型
+    返回 结果
 结束
 ";
-        let (program, errors) = parse_program(source);
-        assert!(errors.is_empty(), "{errors:?}");
-        let err = lower_program(&program).expect_err("类型转换应被拒绝");
-        assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+        let hir = lower_src(source);
+        let body = &hir.functions[0].body;
+
+        let HirStmt::Let { value, .. } = &body[0] else {
+            panic!("第一条应为 Let");
+        };
+        let HirExpr::TypeTest {
+            object,
+            type_name,
+            pos,
+        } = value
+        else {
+            panic!("第一条应为 TypeTest，实际 {value:?}");
+        };
+        assert_eq!(type_name, "整数");
+        assert!(matches!(object.as_ref(), HirExpr::Ident { name, .. } if name == "输入"));
+        assert_eq!(value.pos(), *pos);
+        assert_eq!(pos.line, 2);
+
+        let HirStmt::MultiDecl { names, value, .. } = &body[1] else {
+            panic!("第二条应为 MultiDecl");
+        };
+        assert_eq!(names, &["值".to_string(), "成功".to_string()]);
+        let HirExpr::TypeCast {
+            object, type_name, ..
+        } = value
+        else {
+            panic!("右侧应为 TypeCast，实际 {value:?}");
+        };
+        assert_eq!(type_name, "状态");
+        assert!(matches!(object.as_ref(), HirExpr::Ident { name, .. } if name == "输入"));
+
+        let HirStmt::Let { value, .. } = &body[2] else {
+            panic!("第三条应为 Let");
+        };
+        let HirExpr::TypeCast {
+            object, type_name, ..
+        } = value
+        else {
+            panic!("第三条应为 TypeCast");
+        };
+        assert_eq!(type_name, "说话者");
+        assert!(matches!(object.as_ref(), HirExpr::Call { name, .. } if name == "取得输入"));
+
+        let HirStmt::Let { value, .. } = &body[3] else {
+            panic!("第四条应为 Let");
+        };
+        assert!(matches!(
+            value,
+            HirExpr::TypeTest { type_name, .. } if type_name == "未来类型"
+        ));
     }
 
     #[test]
@@ -1451,6 +1491,79 @@ mod tests {
     }
 
     #[test]
+    fn 命名类型保留底层类型可见性与顶层顺序() {
+        let source = "\
+定义 函数 甲()
+    返回 空
+结束
+公开 类型 状态 整数
+类型 标识 字符串 或 整数
+模型 点
+结束
+变量 x = 1
+定义 点 的 方法 面积()
+    返回 1
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.named_types.len(), 2);
+        assert_eq!(hir.named_types[0].name, "状态");
+        assert_eq!(hir.named_types[0].base_type, "整数");
+        assert_eq!(hir.named_types[0].visibility, HirVisibility::Public);
+        assert_eq!(hir.named_types[0].pos.line, 4);
+        assert_eq!(hir.named_types[1].name, "标识");
+        assert_eq!(hir.named_types[1].base_type, "字符串|整数");
+        assert_eq!(hir.named_types[1].visibility, HirVisibility::File);
+        assert_eq!(hir.exports, vec!["状态".to_string()]);
+        assert_eq!(hir.entry.len(), 1, "TypeDef 不应产生 entry 语句");
+        assert_eq!(
+            hir.top_order,
+            vec![
+                HirTopItem::Function {
+                    name: "甲".to_string(),
+                    func_index: 0,
+                },
+                HirTopItem::NamedType {
+                    named_type_index: 0,
+                },
+                HirTopItem::NamedType {
+                    named_type_index: 1,
+                },
+                HirTopItem::Class { class_index: 0 },
+                HirTopItem::Entry(0),
+                HirTopItem::Method { method_index: 0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn 类型声明与接口的块级和顶层边界明确报错() {
+        let cases = [
+            (
+                "定义 函数 内部()\n    类型 状态 整数\n结束\n",
+                "Stmt::TypeDef",
+                "仅支持模块顶层",
+            ),
+            (
+                "接口 说话者\n    方法 说话() -> 字符串\n结束\n",
+                "Stmt::Interface",
+                "暂不支持",
+            ),
+        ];
+        for (source, expected_what, expected_reason) in cases {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "源码应无解析错误：{errors:?}");
+            let err = lower_program(&program).expect_err("范围外类型面构造应被拒绝");
+            let LowerError::UnsupportedConstruct {
+                what, reason, pos, ..
+            } = err;
+            assert_eq!(what, expected_what);
+            assert!(reason.contains(expected_reason), "实际原因：{reason}");
+            assert!(pos.line > 0);
+        }
+    }
+
+    #[test]
     fn 普通方法保留接收者原形参默认值与返回类型() {
         let source = "\
 模型 点
@@ -1550,6 +1663,10 @@ mod tests {
 
         let primitive = parse_method("定义 字符串 的 方法 感叹()\n    返回 自己\n结束\n");
         assert_method_error(&primitive, "MethodDef.primitive");
+
+        let named_extension =
+            parse_method("类型 姓名 字符串\n定义 姓名 的 方法 问候()\n    返回 自己\n结束\n");
+        assert_method_error(&named_extension, "MethodDef.named_type");
 
         let mut tagged = parse_method("定义 点 的 方法 计算()\n    返回 1\n结束\n");
         let Stmt::MethodDef(method) = &mut tagged.statements[0] else {

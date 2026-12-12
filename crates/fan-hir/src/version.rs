@@ -60,4 +60,6 @@ impl std::fmt::Display for HirVersion {
 ///   HirProgram.classes、HirTopItem::Class 与 HirExpr::Composite，major 不变。
 /// - `0.15`（模型方法与初始化档）：minor 追加 HirMethod、HirProgram.methods 与
 ///   HirTopItem::Method，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 15);
+/// - `0.16`（类型判断、转换及命名类型档）：minor 追加 TypeTest/TypeCast、
+///   HirNamedType、HirProgram.named_types 与 HirTopItem::NamedType，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 16);

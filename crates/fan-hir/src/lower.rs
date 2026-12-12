@@ -9,13 +9,13 @@
 //! 方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片字面量、展开与
 //! 多目标声明/赋值、普通模型声明与 Composite、普通模型方法；顶层公开（`公开`）绑定与
 //! 公开原生别名被收集进 HirProgram 的 exports/native_exports，顶层导入被承接为
-//! HirStmt::Import 并收集静态路径到 imports，模型与方法经 classes/methods/top_order
-//! 保留声明顺序。
-//! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法声明、
-//! 扩展方法、方法标签/native/分段形态、模型嵌入/native 契约/标签、非标识符模型
-//! Composite、插值字符串、类型转换、隐式接收者调用、非 VarDecl/Class/MethodDef 的
-//! Public 或非 Public 顶层可见性包裹等）时返回 [`LowerError::UnsupportedConstruct`]，
-//! fail-fast、不静默跳过。
+//! HirStmt::Import 并收集静态路径到 imports，模型、方法与命名类型经
+//! classes/methods/named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式。
+//! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
+//! 类型声明、扩展方法、方法标签/native/分段形态、模型嵌入/native 契约/标签、
+//! 非标识符模型 Composite、插值字符串、隐式接收者调用、Interface、非
+//! VarDecl/Class/MethodDef/TypeDef 的 Public 或非 Public 顶层可见性包裹等）时返回
+//! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
 use fan_ast::stmt::{Stmt, Visibility};
@@ -24,8 +24,8 @@ use fan_ast::Program;
 use crate::error::LowerError;
 use crate::node::{
     HirBranch, HirClass, HirCompositeField, HirDictPair, HirExpr, HirField, HirFunction, HirMethod,
-    HirMixfix, HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind,
-    HirTopItem, HirVisibility,
+    HirMixfix, HirNamedType, HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch,
+    HirSwitchKind, HirTopItem, HirVisibility,
 };
 
 /// 降级结果别名。
@@ -33,16 +33,41 @@ pub type LowerResult<T> = Result<T, LowerError>;
 
 /// 把一份 AST 程序降级为 HIR 程序。
 pub fn lower_program(ast: &Program) -> LowerResult<HirProgram> {
+    let named_type_names = collect_top_level_named_type_names(&ast.statements);
     let mut hir = HirProgram::default();
     for stmt in &ast.statements {
-        lower_top_level(stmt, &mut hir)?;
+        lower_top_level(stmt, &mut hir, &named_type_names)?;
     }
     Ok(hir)
 }
 
+/// 预扫描本模块全部顶层 TypeDef 名字。parser 的 `MethodDef.primitive` 只标识
+/// 内置类型名，自定义命名类型上的扩展方法需要借助该集合识别，且不能受声明顺序影响。
+fn collect_top_level_named_type_names(statements: &[Stmt]) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for stmt in statements {
+        match stmt {
+            Stmt::TypeDef(type_def) => {
+                names.insert(type_def.name.clone());
+            }
+            Stmt::Visibility(visibility) => {
+                if let Stmt::TypeDef(type_def) = &*visibility.inner {
+                    names.insert(type_def.name.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
 /// 降级顶层语句：函数/模型声明进入对应元数据表，其余受支持语句进入模块入口；
 /// 公开绑定、原生别名与导入路径按首次出现去重，所有顶层项按源码顺序登记。
-fn lower_top_level(stmt: &Stmt, hir: &mut HirProgram) -> LowerResult<()> {
+fn lower_top_level(
+    stmt: &Stmt,
+    hir: &mut HirProgram,
+    named_type_names: &std::collections::HashSet<String>,
+) -> LowerResult<()> {
     match stmt {
         Stmt::VarDecl(decl) => lower_var_decl_top(
             decl,
@@ -52,7 +77,7 @@ fn lower_top_level(stmt: &Stmt, hir: &mut HirProgram) -> LowerResult<()> {
             &mut hir.native_exports,
             &mut hir.top_order,
         ),
-        // 穿透 `公开`/`私有` 包裹：本档仅承接 Public + VarDecl/Class。
+        // 穿透 `公开`/`私有` 包裹：本档仅承接 Public + VarDecl/Class/MethodDef/TypeDef。
         Stmt::Visibility(v) => {
             if v.visibility != Visibility::Public {
                 return Err(LowerError::unsupported(
@@ -77,9 +102,18 @@ fn lower_top_level(stmt: &Stmt, hir: &mut HirProgram) -> LowerResult<()> {
                     &mut hir.top_order,
                 ),
                 Stmt::MethodDef(method) => {
-                    lower_top_method(method, hir)?;
+                    lower_top_method(method, hir, named_type_names)?;
                     // AST 直降在 Visibility 包裹层另行导出 declared_name；方法自身的
                     // visibility 不会在 compile_method_def 内自动登记 exports。
+                    if !hir.exports.contains(&v.name) {
+                        hir.exports.push(v.name.clone());
+                    }
+                    Ok(())
+                }
+                Stmt::TypeDef(type_def) => {
+                    lower_top_type_def(type_def, hir)?;
+                    // compile_type_def 已按内层 visibility 导出；外层包裹再按 v.name
+                    // 去重登记，确保手工构造的 AST 也与 compile_stmt 行为一致。
                     if !hir.exports.contains(&v.name) {
                         hir.exports.push(v.name.clone());
                     }
@@ -88,7 +122,7 @@ fn lower_top_level(stmt: &Stmt, hir: &mut HirProgram) -> LowerResult<()> {
                 other => Err(LowerError::unsupported(
                     other.pos(),
                     stmt_name(other),
-                    "可见性包裹内层仅支持 VarDecl（函数/变量声明）、Class（普通模型）或 MethodDef（模型方法）",
+                    "可见性包裹内层仅支持 VarDecl（函数/变量声明）、Class（普通模型）、MethodDef（模型方法）或 TypeDef（命名类型）",
                 )),
             }
         }
@@ -98,7 +132,8 @@ fn lower_top_level(stmt: &Stmt, hir: &mut HirProgram) -> LowerResult<()> {
             &mut hir.exports,
             &mut hir.top_order,
         ),
-        Stmt::MethodDef(method) => lower_top_method(method, hir),
+        Stmt::MethodDef(method) => lower_top_method(method, hir, named_type_names),
+        Stmt::TypeDef(type_def) => lower_top_type_def(type_def, hir),
         // 顶层导入：语句进 entry 保序，路径首次出现时进 imports 元数据（去重）。
         Stmt::Import(import) => {
             if !hir.imports.contains(&import.path) {
@@ -191,11 +226,20 @@ fn lower_top_class(
 
 /// 降级一个顶层普通模型方法。方法名/可见性存入 `HirFunction`，原形参保持不变；
 /// 外层 Visibility 的导出由调用方按 AST 直降规则另行处理。
-fn lower_top_method(method: &fan_ast::stmt::MethodDef, hir: &mut HirProgram) -> LowerResult<()> {
-    if method.primitive {
+fn lower_top_method(
+    method: &fan_ast::stmt::MethodDef,
+    hir: &mut HirProgram,
+    named_type_names: &std::collections::HashSet<String>,
+) -> LowerResult<()> {
+    if method.primitive || named_type_names.contains(&method.class_name) {
+        let what = if method.primitive {
+            "MethodDef.primitive"
+        } else {
+            "MethodDef.named_type"
+        };
         return Err(LowerError::unsupported(
             method.pos,
-            "MethodDef.primitive",
+            what,
             "基本类型/命名类型扩展方法暂未纳入 HIR 普通模型方法档",
         ));
     }
@@ -230,6 +274,26 @@ fn lower_top_method(method: &fan_ast::stmt::MethodDef, hir: &mut HirProgram) -> 
         function,
     });
     hir.top_order.push(HirTopItem::Method { method_index });
+    Ok(())
+}
+
+/// 降级一个顶层命名类型声明。类型声明是纯元数据，不进入 entry、不占模块根槽。
+fn lower_top_type_def(
+    type_def: &fan_ast::stmt::TypeDefStmt,
+    hir: &mut HirProgram,
+) -> LowerResult<()> {
+    if type_def.visibility == Visibility::Public && !hir.exports.contains(&type_def.name) {
+        hir.exports.push(type_def.name.clone());
+    }
+    let named_type_index = hir.named_types.len();
+    hir.named_types.push(HirNamedType {
+        name: type_def.name.clone(),
+        base_type: type_def.base_type.0.clone(),
+        visibility: map_visibility(type_def.visibility),
+        pos: type_def.pos,
+    });
+    hir.top_order
+        .push(HirTopItem::NamedType { named_type_index });
     Ok(())
 }
 
@@ -519,7 +583,7 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             value: lower_expr(&a.value)?,
             pos: a.pos,
         }),
-        // 多目标声明：names 透传，右侧递归（含 TypeCast 等切片外构造时自然 fail-fast）。
+        // 多目标声明：names 透传，右侧递归（含其他切片外构造时自然 fail-fast）。
         Stmt::MultiDecl(d) => Ok(HirStmt::MultiDecl {
             names: d.names.clone(),
             value: lower_expr(&d.value)?,
@@ -541,6 +605,11 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             method.pos,
             "Stmt::MethodDef",
             "模型方法仅支持模块顶层，函数或块内方法声明暂不支持",
+        )),
+        Stmt::TypeDef(type_def) => Err(LowerError::unsupported(
+            type_def.pos,
+            "Stmt::TypeDef",
+            "命名类型声明仅支持模块顶层，函数或块内类型声明暂不支持",
         )),
         other => Err(LowerError::unsupported(
             other.pos(),
@@ -763,6 +832,17 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
                 pos: lit.pos,
             })
         }
+        // 类型判断/转换：目标类型名只作为字符串保留，不求值、不要求已注册。
+        Expr::TypeTest(test) => Ok(HirExpr::TypeTest {
+            object: Box::new(lower_expr(&test.object)?),
+            type_name: test.type_name.clone(),
+            pos: test.pos,
+        }),
+        Expr::TypeCast(cast) => Ok(HirExpr::TypeCast {
+            object: Box::new(lower_expr(&cast.object)?),
+            type_name: cast.type_name.clone(),
+            pos: cast.pos,
+        }),
         // 并发派生属 EVOLVING，给出明确原因。
         Expr::Spawn(inner) => Err(LowerError::unsupported(
             inner.pos(),

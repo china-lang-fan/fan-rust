@@ -14,10 +14,10 @@
 //!   字面量、展开与多目标声明/赋值、标识符目标的复合赋值与自增自减；另承载原生绑定
 //!   （`定义 原生("...") 函数`）、顶层可见性/公开导出（`公开`）、模块导入
 //!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
-//!   （`HirMixfix`，定义与调用两处承载）、普通模型声明与 Composite 字面量，
-//!   以及普通模型方法与 `自己` 接收者。字段/下标目标的读改写、插值字符串、
-//!   扩展方法/模型嵌入/native 契约/方法标签、类型转换及其余构造仍由降级器
-//!   fail-fast 拒绝。
+//!   （`HirMixfix`，定义与调用两处承载）、普通模型声明与 Composite 字面量、
+//!   普通模型方法与 `自己` 接收者，以及 `是`/`转为` 和命名类型声明。字段/下标
+//!   目标的读改写、插值字符串、扩展方法/模型嵌入/native 契约/方法标签、
+//!   Interface 及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -32,6 +32,8 @@ pub struct HirProgram {
     pub classes: Vec<HirClass>,
     /// 顶层普通模型方法集合，按源码声明顺序排列。
     pub methods: Vec<HirMethod>,
+    /// 顶层命名类型声明集合，按源码声明顺序排列。
+    pub named_types: Vec<HirNamedType>,
     /// 公开导出的顶层绑定名，按源码首次出现顺序去重。
     pub exports: Vec<String>,
     /// 公开原生别名：(凡语函数名, Runtime 原生 spec 名)，按首次出现顺序。
@@ -70,6 +72,11 @@ pub enum HirTopItem {
     },
     /// 一条模块入口语句（导入、顶层变量声明、表达式/赋值/返回等），承载其在 entry 的索引。
     Entry(usize),
+    /// 顶层命名类型声明，以 `HirProgram.named_types` 下标引用对应类型。
+    NamedType {
+        /// 在 `HirProgram.named_types` 中的下标；不是后端类型表索引。
+        named_type_index: usize,
+    },
 }
 
 /// 顶层声明的可见性级别，对齐 `fan_ast::stmt::Visibility`。
@@ -122,6 +129,19 @@ pub struct HirMethod {
     pub pos: Position,
     /// 方法函数体、形参、返回类型与可见性。
     pub function: HirFunction,
+}
+
+/// 一个顶层命名类型声明（如 `类型 状态 整数` 或其联合底层类型）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirNamedType {
+    /// 类型名。
+    pub name: String,
+    /// `DeclType.0` 的规范化完整底层类型串；联合成员以 `|` 连接。
+    pub base_type: String,
+    /// 类型声明可见性。
+    pub visibility: HirVisibility,
+    /// 类型声明位置。
+    pub pos: Position,
 }
 
 /// Composite 字面量中的一个具名字段初始化项。
@@ -574,6 +594,24 @@ pub enum HirExpr {
         /// 展开起始位置。
         pos: Position,
     },
+    /// 类型判断 `值 是 类型名`；目标类型名不求值。
+    TypeTest {
+        /// 被检查的值表达式。
+        object: Box<HirExpr>,
+        /// 目标类型名（基本类型、模型、命名类型或接口名）。
+        type_name: String,
+        /// 表达式起始位置。
+        pos: Position,
+    },
+    /// 类型转换 `值 转为 类型名`；运行期产生 `(结果, 是否成功)`。
+    TypeCast {
+        /// 被转换的值表达式。
+        object: Box<HirExpr>,
+        /// 目标类型名（基本类型、命名类型、模型或接口名）。
+        type_name: String,
+        /// 表达式起始位置。
+        pos: Position,
+    },
 }
 
 impl HirExpr {
@@ -601,6 +639,7 @@ impl HirExpr {
             HirExpr::Slice { pos, .. } => *pos,
             HirExpr::Composite { pos, .. } => *pos,
             HirExpr::Spread { pos, .. } => *pos,
+            HirExpr::TypeTest { pos, .. } | HirExpr::TypeCast { pos, .. } => *pos,
         }
     }
 }

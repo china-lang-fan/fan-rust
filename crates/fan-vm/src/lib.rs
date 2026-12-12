@@ -2064,4 +2064,78 @@ c.收集(1, 2, 3)
             Object::array(vec![Object::Int(1), Object::Int(2), Object::Int(3)])
         );
     }
+
+    #[test]
+    fn hir命名类型身份包装与构造执行对拍() {
+        let source = "\
+类型 状态 整数
+定义 函数 类型面()
+    变量 s = 状态(1)
+    变量 甲、成功 = 1 转为 状态
+    变量 乙、失败 = \"x\" 转为 状态
+    返回 [s 是 状态, s 是 整数, 1 是 状态, 甲 是 状态, 甲 是 整数, 成功, 乙, 失败, s 加 1]
+结束
+类型面()
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::Bool(true),
+                Object::Bool(true),
+                Object::Bool(true),
+                Object::Bool(true),
+                Object::Bool(true),
+                Object::Bool(true),
+                Object::Nil,
+                Object::Bool(false),
+                Object::Int(2),
+            ])
+        );
+    }
+
+    #[test]
+    fn hir命名类型构造底层不匹配错误一致() {
+        let source = "\
+类型 状态 整数
+状态(\"x\")
+";
+        let err = run_hir_execution_parity(source).expect_err("底层类型不匹配应报错");
+        assert!(
+            err.message.contains("无法转换为 状态"),
+            "实际错误：{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn hir基本与联合类型判断及转换执行对拍() {
+        let source = "\
+类型 标识 字符串 或 整数
+定义 函数 类型面()
+    变量 整数吗 = 42 是 整数
+    变量 字符串吗 = 42 是 字符串
+    变量 整数标识吗 = 42 是 标识
+    变量 文本标识吗 = \"凡\" 是 标识
+    变量 小数吗 = 42 是 小数
+    变量 值、成功 = \"42\" 转为 整数
+    变量 坏值、坏成功 = \"x\" 转为 整数
+    返回 [整数吗, 字符串吗, 整数标识吗, 文本标识吗, 小数吗, 值, 成功, 坏值, 坏成功]
+结束
+类型面()
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::Bool(true),
+                Object::Bool(false),
+                Object::Bool(true),
+                Object::Bool(true),
+                Object::Bool(false),
+                Object::Int(42),
+                Object::Bool(true),
+                Object::Nil,
+                Object::Bool(false),
+            ])
+        );
+    }
 }
