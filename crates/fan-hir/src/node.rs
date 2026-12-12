@@ -16,9 +16,9 @@
 //!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
 //!   （`HirMixfix`，定义与调用两处承载）、普通模型声明（含嵌入目标名）与
 //!   Composite 字面量、普通模型方法、基本类型/命名类型扩展方法与 `自己` 接收者，
-//!   以及 `是`/`转为`、命名类型声明和 `通过 模块` 作用域表达式。字段/下标目标的读改写、
-//!   匿名函数、隐式接收者调用、Spawn/Defer、模型 native 契约/方法标签、Interface 及其余
-//!   构造仍由降级器 fail-fast 拒绝。
+//!   以及 `是`/`转为`、命名类型声明、`通过 模块` 作用域表达式和隐式接收者调用。
+//!   字段/下标目标的读改写、匿名函数、Spawn/Defer、模型 native 契约/方法标签、
+//!   Interface 及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -584,6 +584,21 @@ pub enum HirExpr {
         /// 调用起始位置。
         pos: Position,
     },
+    /// 隐式接收者调用 `名单 追加 "张三"`，语义等价于 `名单.追加("张三")`。
+    ///
+    /// 保留独立源码形态与 `spaced`；后端按「实参 → 接收者 → GetMember → 调用」降级。
+    ImplicitReceiverCall {
+        /// 接收者表达式。
+        receiver: Box<HirExpr>,
+        /// 被读取并调用的成员名。
+        name: String,
+        /// 显式实参（不含接收者），可包含 Spread。
+        args: Vec<HirExpr>,
+        /// 本段与前一段之间是否存在空白，供源码链分析使用。
+        spaced: bool,
+        /// 调用起始位置。
+        pos: Position,
+    },
     /// 无括号零参调用：运行期值为函数时才零参调用，否则原样保留。
     MaybeCall {
         /// 被引用的表达式。
@@ -686,7 +701,7 @@ impl HirExpr {
             HirExpr::Update { pos, .. } => *pos,
             HirExpr::Member { pos, .. } => *pos,
             HirExpr::Index { pos, .. } => *pos,
-            HirExpr::MethodCall { pos, .. } => *pos,
+            HirExpr::MethodCall { pos, .. } | HirExpr::ImplicitReceiverCall { pos, .. } => *pos,
             HirExpr::MaybeCall { pos, .. } => *pos,
             HirExpr::Array { pos, .. } => *pos,
             HirExpr::Tuple { pos, .. } => *pos,

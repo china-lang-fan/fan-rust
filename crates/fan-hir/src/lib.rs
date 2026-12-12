@@ -51,9 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn 当前版本为零点二十一() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 21));
-        assert_eq!(HIR_VERSION.to_string(), "0.21");
+    fn 当前版本为零点二十二() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 22));
+        assert_eq!(HIR_VERSION.to_string(), "0.22");
     }
 
     #[test]
@@ -750,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn 下标callee调用与隐式接收者仍被拒() {
+    fn 下标callee调用仍被拒() {
         // Index 作 callee 的调用不在本档承接（fan-sdk 仅 2 例），应 fail-fast。
         let source = "\
 定义 函数 下标调用(数组 名单) -> 整数
@@ -1253,6 +1253,105 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let err = lower_program(&program).expect_err("Through 内的 Spawn 不应被跳过");
         assert!(format!("{err}").contains("Expr::Spawn"), "实际：{err}");
+    }
+
+    #[test]
+    fn 隐式接收者调用保留形态位置与全部实参() {
+        let source = "\
+变量 包 = {\"算\": 空, \"合计\": 空, \"答案\": 空, \"收集\": 空}
+变量 更多 = [2, 3]
+包 算 \"张三\"
+包 合计(1 加 2, 3)
+包 答案()
+包 收集(1, ...更多)
+包 的 内层 算(3)
+包 算(包 的 值)
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let expected: Vec<_> = program
+            .statements
+            .iter()
+            .filter_map(|stmt| match stmt {
+                fan_ast::stmt::Stmt::Expr(s) => match &s.expr {
+                    fan_ast::expr::Expr::ImplicitReceiverCall(c) => Some(c),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expected.len(), 6, "测试源码应含 6 个隐式接收者调用");
+
+        let hir = lower_program(&program).expect("隐式接收者调用应成功降级");
+        let actual: Vec<_> = hir
+            .entry
+            .iter()
+            .filter_map(|stmt| match stmt {
+                HirStmt::Expr(HirExpr::ImplicitReceiverCall {
+                    receiver,
+                    name,
+                    args,
+                    spaced,
+                    pos,
+                }) => Some((receiver, name, args, spaced, pos)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actual.len(), expected.len());
+
+        let names: Vec<_> = actual.iter().map(|(_, name, ..)| name.as_str()).collect();
+        assert_eq!(names, vec!["算", "合计", "答案", "收集", "算", "算"]);
+        let arg_counts: Vec<_> = actual.iter().map(|(_, _, args, ..)| args.len()).collect();
+        assert_eq!(arg_counts, vec![1, 2, 0, 2, 1, 1]);
+        for (actual_call, expected) in actual.iter().zip(&expected) {
+            assert_eq!(*actual_call.3, expected.spaced);
+            assert_eq!(*actual_call.4, expected.pos);
+        }
+
+        let (receiver, _, args, _, _) = &actual[0];
+        assert!(matches!(receiver.as_ref(), HirExpr::Ident { name, .. } if name == "包"));
+        assert!(matches!(&args[0], HirExpr::Str(value, _) if value == "张三"));
+
+        let (_, _, args, _, _) = &actual[1];
+        assert!(matches!(&args[0], HirExpr::Binary { .. }));
+        assert!(matches!(&args[1], HirExpr::Int(3, _)));
+
+        let (_, _, args, _, _) = &actual[3];
+        assert!(matches!(&args[0], HirExpr::Int(1, _)));
+        let HirExpr::Spread { value, .. } = &args[1] else {
+            panic!("第二个实参应为 Spread");
+        };
+        assert!(matches!(value.as_ref(), HirExpr::Ident { name, .. } if name == "更多"));
+
+        let (receiver, _, _, _, _) = &actual[4];
+        assert!(matches!(receiver.as_ref(), HirExpr::Member { name, .. } if name == "内层"));
+        let (_, _, args, _, _) = &actual[5];
+        let HirExpr::MaybeCall { callee, .. } = &args[0] else {
+            panic!(
+                "括号末尾的成员实参按 parser 规则应为 MaybeCall，实际 {:?}",
+                args[0]
+            );
+        };
+        assert!(matches!(callee.as_ref(), HirExpr::Member { name, .. } if name == "值"));
+
+        let debug = format!("{hir:?}");
+        assert!(!debug.contains("GetMember"));
+        assert!(!debug.contains("CallMarked"));
+        assert!(!debug.contains("ConstValue"));
+    }
+
+    #[test]
+    fn 隐式接收者的未支持子表达式仍明确报错() {
+        for source in ["包 算(名单[0](1))\n", "(名单[0](1)) 算(2)\n"] {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "测试源码应无解析错误：{errors:?}");
+            let err = lower_program(&program).expect_err("未支持的 Index-callee 不应被递归跳过");
+            assert!(
+                matches!(err, LowerError::UnsupportedConstruct { .. }),
+                "实际：{err:?}"
+            );
+            assert!(format!("{err}").contains("CallExpr.callee"), "实际：{err}");
+        }
     }
 
     #[test]

@@ -2445,4 +2445,41 @@ c.收集(1, 2, 3)
             ])
         );
     }
+
+    #[test]
+    fn hir隐式接收者普通零参与展开调用执行对拍() {
+        let ordinary = "\
+定义 函数 翻倍(整数 x)
+    返回 x 乘 2
+结束
+变量 包 = {\"算\": 翻倍}
+包 算(21)
+";
+        assert_eq!(run_hir_execution_parity(ordinary).unwrap(), Object::Int(42));
+
+        let zero_args = "\
+定义 函数 答案()
+    返回 42
+结束
+变量 包 = {\"答案\": 答案}
+包 答案()
+";
+        assert_eq!(
+            run_hir_execution_parity(zero_args).unwrap(),
+            Object::Int(42)
+        );
+
+        let spread = "\
+定义 函数 收集(任意... 值)
+    返回 值
+结束
+变量 包 = {\"收集\": 收集}
+变量 更多 = [2, 3]
+包 收集(1, ...更多)
+";
+        assert_eq!(
+            run_hir_execution_parity(spread).unwrap(),
+            Object::array(vec![Object::Int(1), Object::Int(2), Object::Int(3)])
+        );
+    }
 }

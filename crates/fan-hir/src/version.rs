@@ -72,4 +72,6 @@ impl std::fmt::Display for HirVersion {
 ///   显式保留 value=None 的声明形态，major 不变。
 /// - `0.21`（Through 模块作用域档）：minor 追加 HirExpr::Through，
 ///   保留模块别名与递归内部表达式，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 21);
+/// - `0.22`（隐式接收者调用档）：minor 追加 HirExpr::ImplicitReceiverCall，
+///   保留接收者、成员名、实参与源码间隔标记，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 22);

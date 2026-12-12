@@ -1353,6 +1353,41 @@ impl LowerCtx {
                 builder.emit(Opcode::Call(args.len() as u8));
                 Ok(())
             }
+            HirExpr::ImplicitReceiverCall {
+                receiver,
+                name,
+                args,
+                pos: _,
+                spaced: _,
+            } => {
+                // 对齐 AST compile_implicit_receiver_call：实参先于接收者求值。
+                let has_spread = args.iter().any(|a| matches!(a, HirExpr::Spread { .. }));
+                if has_spread {
+                    builder.emit(Opcode::PushMark);
+                    for arg in args {
+                        match arg {
+                            HirExpr::Spread { value, .. } => {
+                                self.lower_expr(value, builder, scope)?;
+                                builder.emit(Opcode::Spread);
+                            }
+                            other => self.lower_expr(other, builder, scope)?,
+                        }
+                    }
+                } else {
+                    for arg in args {
+                        self.lower_expr(arg, builder, scope)?;
+                    }
+                }
+                self.lower_expr(receiver, builder, scope)?;
+                let idx = builder.add_constant(ConstValue::Str(name.clone()));
+                builder.emit(Opcode::GetMember(idx));
+                if has_spread {
+                    builder.emit(Opcode::CallMarked);
+                } else {
+                    builder.emit(Opcode::Call(args.len() as u8));
+                }
+                Ok(())
+            }
             HirExpr::MaybeCall { callee, pos: _ } => {
                 // 压入被引用值，运行期是函数才零参调用，否则原样保留。
                 self.lower_expr(callee, builder, scope)?;
@@ -1602,6 +1637,16 @@ mod tests {
             .into_iter()
             .map(|text| text.split([' ', '；']).next().unwrap_or("").to_string())
             .collect()
+    }
+
+    /// 确认测试源码确实解析出指定数量的隐式接收者调用，而非普通 Call/MaybeCall。
+    fn assert_ast_implicit_count(source: &str, expected: usize) {
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "测试源码应无解析错误：{errors:?}");
+        let count = format!("{program:?}")
+            .matches("ImplicitReceiverCallExpr")
+            .count();
+        assert_eq!(count, expected, "AST 中隐式接收者调用数量不符");
     }
 
     /// 双路径对拍：同一源码分别走 AST 直降与 AST→HIR→字节码，断言结构等价。
@@ -4250,5 +4295,178 @@ c.累加(2)
 变量 退出后 = 答案
 ";
         assert_parity(source);
+    }
+
+    #[test]
+    fn 隐式接收者普通调用精确栈序与argc对拍() {
+        let source = "\
+定义 函数 调用面(任意 包)
+    包 算(21)
+    包 合计(1, 2)
+    包 答案()
+结束
+";
+        assert_ast_implicit_count(source, 3);
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let function = chunk
+            .functions
+            .iter()
+            .find(|function| function.name == "调用面")
+            .expect("缺少调用面函数");
+        let texts = op_texts(&function.body);
+
+        let member_index = |name: &str| {
+            texts
+                .iter()
+                .position(|text| {
+                    text.starts_with("GET_MEMBER") && text.contains(&format!("\"{name}\""))
+                })
+                .unwrap_or_else(|| panic!("缺少成员 {name} 的 GetMember：{texts:?}"))
+        };
+
+        let suan = member_index("算");
+        assert!(texts[suan - 2].starts_with("CONST"), "{texts:?}");
+        assert!(texts[suan - 2].contains("Int(21)"), "{texts:?}");
+        assert!(texts[suan - 1].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert_eq!(texts[suan + 1], "CALL argc=1", "{texts:?}");
+
+        let total = member_index("合计");
+        assert!(texts[total - 3].contains("Int(1)"), "{texts:?}");
+        assert!(texts[total - 2].contains("Int(2)"), "{texts:?}");
+        assert!(texts[total - 1].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert_eq!(texts[total + 1], "CALL argc=2", "{texts:?}");
+
+        let answer = member_index("答案");
+        assert!(texts[answer - 1].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert_eq!(texts[answer + 1], "CALL argc=0", "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.starts_with("CALL_NATIVE")),
+            "隐式成员名不得走 native 分派：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.starts_with("MIXFIX_CALL")),
+            "隐式调用不得走 mixfix 分派：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn 隐式接收者展开实参使用标记栈与标记调用() {
+        let source = "\
+定义 函数 收集面(任意 包, 任意 更多)
+    包 收集(1, ...更多)
+结束
+";
+        assert_ast_implicit_count(source, 1);
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let function = chunk
+            .functions
+            .iter()
+            .find(|function| function.name == "收集面")
+            .expect("缺少收集面函数");
+        let texts = op_texts(&function.body);
+        let marked = texts
+            .iter()
+            .position(|text| text == "CALL_MARKED")
+            .unwrap_or_else(|| panic!("缺少 CallMarked：{texts:?}"));
+
+        assert!(texts[marked - 1].starts_with("GET_MEMBER"), "{texts:?}");
+        assert!(texts[marked - 1].contains("\"收集\""), "{texts:?}");
+        assert!(texts[marked - 2].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert_eq!(texts[marked - 3], "SPREAD", "{texts:?}");
+        assert!(texts[marked - 4].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert!(texts[marked - 5].contains("Int(1)"), "{texts:?}");
+        assert_eq!(texts[marked - 6], "PUSH_MARK", "{texts:?}");
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.as_str() == "SPREAD")
+                .count(),
+            1,
+            "每个 Spread 实参只能发一次 Spread：{texts:?}"
+        );
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.as_str() == "PUSH_MARK")
+                .count(),
+            1,
+            "Marked 调用只能有一个标记：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.starts_with("CALL argc=")),
+            "含 Spread 时不得改发带 argc 的 Call：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn 隐式接收者复杂程序与through作用域完整对拍() {
+        let source = "\
+导入 \"工具\" 作为 工具
+变量 前置 = 1
+定义 函数 隐式面(任意 包, 任意 更多)
+    包 算 \"张三\"
+    包 合计(1 加 2, 3)
+    包 答案()
+    包 收集(1, ...更多)
+    包 的 内层 算(3)
+    包 算(包 的 值)
+结束
+变量 后置 = 2
+定义 函数 穿透(任意 工具, 任意 包, 任意 甲)
+    通过 工具 包 算(甲)
+    包 算(甲)
+结束
+变量 末尾 = 前置
+";
+        assert_ast_implicit_count(source, 8);
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let function = chunk
+            .functions
+            .iter()
+            .find(|function| function.name == "穿透")
+            .expect("缺少穿透函数");
+        let texts = op_texts(&function.body);
+        let member_ops: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.starts_with("GET_MEMBER"))
+            .collect();
+        // Through 内：甲、包各经一次模块 GetMember，随后取成员 算；退出后甲为局部读取，
+        // 只剩 receiver 包的局部读取和成员 算的 GetMember。
+        assert!(member_ops.len() >= 4, "{texts:?}");
+        let suan_positions: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.starts_with("GET_MEMBER") && text.contains("\"算\""))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(suan_positions.len(), 2, "{texts:?}");
+        let through_suan = suan_positions[0];
+        assert!(texts[through_suan - 1].contains("\"包\""), "{texts:?}");
+        assert!(texts[through_suan - 3].contains("\"甲\""), "{texts:?}");
+        let ordinary_suan = suan_positions[1];
+        assert!(
+            texts[ordinary_suan - 1].starts_with("LOAD_LOCAL"),
+            "{texts:?}"
+        );
+        assert!(
+            !texts[ordinary_suan - 1].contains("GetMember"),
+            "Through 退出后 receiver 应恢复局部读取：{texts:?}"
+        );
     }
 }

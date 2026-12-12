@@ -13,10 +13,11 @@
 //! HirProgram 的 exports/native_exports，顶层导入被承接为 HirStmt::Import 并收集
 //! 静态路径到 imports，模型、普通/扩展方法与命名类型经 classes/methods/
 //! extension_methods/named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式，
-//! `通过 模块` 保留为带模块别名的递归作用域表达式。
+//! `通过 模块` 保留为带模块别名的递归作用域表达式，隐式接收者调用保留 receiver、
+//! 成员名、实参与 spaced 标记。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
 //! 类型声明、方法标签/native/分段形态、模型 native 契约/标签、字段 native alias、
-//! 非标识符模型 Composite、匿名函数、Spawn、隐式接收者调用、Interface、非
+//! 非标识符模型 Composite、匿名函数、Spawn、Interface、非
 //! VarDecl/Class/MethodDef/TypeDef 的 Public 或非 Public 顶层可见性包裹等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
@@ -736,6 +737,18 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             target: Box::new(lower_expr(&i.target)?),
             index: Box::new(lower_expr(&i.index)?),
             pos: i.pos,
+        }),
+        // 隐式接收者调用：保留独立语法形态与 spaced，receiver/args 递归降级。
+        Expr::ImplicitReceiverCall(c) => Ok(HirExpr::ImplicitReceiverCall {
+            receiver: Box::new(lower_expr(&c.receiver)?),
+            name: c.name.clone(),
+            args: c
+                .args
+                .iter()
+                .map(lower_expr)
+                .collect::<LowerResult<Vec<_>>>()?,
+            spaced: c.spaced,
+            pos: c.pos,
         }),
         // 无括号零参调用：仅承接 auto_call=true（运行期是函数才调用）。
         Expr::MaybeCall(mc) => {
