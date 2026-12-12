@@ -16,8 +16,9 @@
 //!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
 //!   （`HirMixfix`，定义与调用两处承载）、普通模型声明（含嵌入目标名）与
 //!   Composite 字面量、普通模型方法、基本类型/命名类型扩展方法与 `自己` 接收者，
-//!   以及 `是`/`转为` 和命名类型声明。字段/下标目标的读改写、匿名函数、Spawn/Through、
-//!   模型 native 契约/方法标签、Interface 及其余构造仍由降级器 fail-fast 拒绝。
+//!   以及 `是`/`转为`、命名类型声明和 `通过 模块` 作用域表达式。字段/下标目标的读改写、
+//!   匿名函数、隐式接收者调用、Spawn/Defer、模型 native 契约/方法标签、Interface 及其余
+//!   构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -656,6 +657,15 @@ pub enum HirExpr {
         /// 表达式起始位置。
         pos: Position,
     },
+    /// `通过 模块 表达式`：内部裸名在后端按该模块的公开成员解析。
+    Through {
+        /// 模块别名（不解析为模块路径或槽位）。
+        module_name: String,
+        /// 受模块作用域影响的内部表达式。
+        expr: Box<HirExpr>,
+        /// 表达式起始位置。
+        pos: Position,
+    },
 }
 
 impl HirExpr {
@@ -685,6 +695,7 @@ impl HirExpr {
             HirExpr::Composite { pos, .. } => *pos,
             HirExpr::Spread { pos, .. } => *pos,
             HirExpr::TypeTest { pos, .. } | HirExpr::TypeCast { pos, .. } => *pos,
+            HirExpr::Through { pos, .. } => *pos,
         }
     }
 }

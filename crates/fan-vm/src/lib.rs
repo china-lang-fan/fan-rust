@@ -1266,6 +1266,8 @@ mod tests {
         mixfix: SharedMixfixRegistry,
         methods: SharedMethodTables,
         next_id: Rc<RefCell<ModuleId>>,
+        /// 仅测试使用：子模块是否走 AST→HIR→字节码。
+        use_hir: bool,
     }
 
     impl MemoryLoader {
@@ -1276,6 +1278,7 @@ mod tests {
             modules: SharedModules,
             mixfix: SharedMixfixRegistry,
             methods: SharedMethodTables,
+            use_hir: bool,
         ) -> Self {
             MemoryLoader {
                 sources,
@@ -1285,6 +1288,7 @@ mod tests {
                 mixfix,
                 methods,
                 next_id: Rc::new(RefCell::new(1)),
+                use_hir,
             }
         }
 
@@ -1297,6 +1301,7 @@ mod tests {
                 mixfix: Rc::clone(&self.mixfix),
                 methods: Rc::clone(&self.methods),
                 next_id: Rc::clone(&self.next_id),
+                use_hir: self.use_hir,
             }
         }
     }
@@ -1309,7 +1314,12 @@ mod tests {
                 .ok_or_else(|| VmError::new(format!("测试加载器找不到模块 {path}")))?;
             let (program, errors) = parse_program(source);
             assert!(errors.is_empty(), "子模块解析错误：{errors:?}");
-            let chunk = compile_program(&program).expect("子模块编译应成功");
+            let chunk = if self.use_hir {
+                let hir = fan_hir::lower_program(&program).expect("子模块 AST→HIR 应成功");
+                fan_code::hir_lower::lower_hir(&hir).expect("子模块 HIR→字节码应成功")
+            } else {
+                compile_program(&program).expect("子模块编译应成功")
+            };
             let id = {
                 let mut next = self.next_id.borrow_mut();
                 let id = *next;
@@ -1346,9 +1356,23 @@ mod tests {
         main: &str,
         sources: std::collections::HashMap<String, String>,
     ) -> Result<Object, VmError> {
+        run_with_modules_mode(main, sources, false)
+    }
+
+    /// 可选 HIR 编译路径的内存模块执行入口；仅供 HIR 对拍测试使用。
+    fn run_with_modules_mode(
+        main: &str,
+        sources: std::collections::HashMap<String, String>,
+        use_hir: bool,
+    ) -> Result<Object, VmError> {
         let (program, errors) = parse_program(main);
         assert!(errors.is_empty(), "主模块解析错误：{errors:?}");
-        let module = compile_program(&program).expect("主模块编译应成功");
+        let module = if use_hir {
+            let hir = fan_hir::lower_program(&program).expect("主模块 AST→HIR 应成功");
+            fan_code::hir_lower::lower_hir(&hir).expect("主模块 HIR→字节码应成功")
+        } else {
+            compile_program(&program).expect("主模块编译应成功")
+        };
         let runtime = Rc::new(RefCell::new(Runtime::new()));
         fan_native::register_natives(&mut runtime.borrow_mut());
         let vm = Vm::new_unlinked(MAIN_MODULE, &module, runtime.clone());
@@ -1363,6 +1387,7 @@ mod tests {
             Rc::clone(&modules),
             Rc::clone(&mixfix),
             Rc::clone(&methods),
+            use_hir,
         );
         let mut vm = vm
             .with_shared_registry(registry)
@@ -1403,6 +1428,68 @@ mod tests {
         );
         let main = "导入 \"命名扩展\" 作为 扩\n变量 标 = 扩.造(21)\n标.翻倍()";
         assert_eq!(run_with_modules(main, sources).unwrap(), Object::Int(42));
+    }
+
+    /// 同一主/子模块源码分别走 AST 与 HIR 编译，在独立 VM 和模块表中执行并比较。
+    fn run_hir_modules_execution_parity(
+        main: &str,
+        sources: std::collections::HashMap<String, String>,
+    ) -> Result<Object, VmError> {
+        let ast_result = run_with_modules_mode(main, sources.clone(), false);
+        let hir_result = run_with_modules_mode(main, sources, true);
+        match (ast_result, hir_result) {
+            (Ok(ast), Ok(hir)) => {
+                assert_eq!(ast, hir, "AST/HIR 跨模块返回对象不一致");
+                Ok(ast)
+            }
+            (Err(ast), Err(hir)) => {
+                assert_eq!(ast.message, hir.message, "AST/HIR 跨模块错误消息不一致");
+                assert_eq!(ast.code, hir.code, "AST/HIR 跨模块错误码不一致");
+                Err(ast)
+            }
+            (ast, hir) => panic!("AST/HIR 跨模块执行成功状态不一致：AST={ast:?}, HIR={hir:?}"),
+        }
+    }
+
+    #[test]
+    fn hir_through跨模块值普通调用嵌套与分段执行对拍() {
+        let mut sources = std::collections::HashMap::new();
+        sources.insert(
+            "工具".to_string(),
+            "公开 变量 答案 = 21\n\
+             公开 函数 加倍(整数 数) -> 整数\n\
+             \t返回 数 乘 2\n\
+             结束\n\
+             公开 函数 求(数组 数列)的最大值() -> 整数\n\
+             \t变量 结果 = 数列[0]\n\
+             \t遍历 数列 中的 值\n\
+             \t\t如果 值 > 结果 那么\n\
+             \t\t\t结果 = 值\n\
+             \t\t结束\n\
+             \t结束\n\
+             \t返回 结果\n\
+             结束\n"
+                .to_string(),
+        );
+        sources.insert("备选".to_string(), "公开 变量 答案 = 20\n".to_string());
+        let main = "\
+导入 \"工具\" 作为 工具
+导入 \"备选\" 作为 备选
+变量 模块值 = 通过 工具 答案
+变量 普通调用 = 通过 工具 加倍(3)
+变量 嵌套调用 = 通过 工具 加倍(通过 备选 答案)
+变量 分段调用 = 通过 工具 求([7, 1, 4])的最大值()
+[模块值, 普通调用, 嵌套调用, 分段调用]
+";
+        assert_eq!(
+            run_hir_modules_execution_parity(main, sources).unwrap(),
+            Object::array(vec![
+                Object::Int(21),
+                Object::Int(6),
+                Object::Int(40),
+                Object::Int(7),
+            ])
+        );
     }
 
     #[test]

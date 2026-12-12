@@ -437,7 +437,7 @@ fn compile_function(
     builder.emit(Opcode::Const(nil));
     builder.emit(Opcode::Return);
 
-    // 分段函数：段结构写入 FunctionChunk.mixfix（signature 留空，与调用侧/老调用臂一致）。
+    // 分段函数：定义侧签名用于 VM 重载注册；调用侧 MixfixChunk 的签名才留空。
     let mixfix = if method.is_some() {
         None
     } else {
@@ -446,7 +446,7 @@ fn compile_function(
             segments: m.segments.clone(),
             connectors: m.connectors.clone(),
             group_sizes: m.group_sizes.clone(),
-            signature: String::new(),
+            signature: build_mixfix_definition_signature(m, &func.params),
         })
     };
 
@@ -487,6 +487,31 @@ fn compile_function(
     })
 }
 
+/// 重建分段函数定义的声明期签名，与 parser 的 `build_mixfix_signature` 同构。
+/// 参数按各段 group_sizes 依次分组，类型名使用 HIR 已保留的显式声明类型。
+fn build_mixfix_definition_signature(
+    mixfix: &fan_hir::HirMixfix,
+    params: &[fan_hir::HirParam],
+) -> String {
+    let mut out = String::new();
+    let mut index = 0usize;
+    for (segment_index, segment) in mixfix.segments.iter().enumerate() {
+        out.push_str(&mixfix.connectors[segment_index]);
+        out.push_str(segment);
+        out.push('(');
+        let group_size = mixfix.group_sizes[segment_index];
+        for offset in 0..group_size {
+            if offset > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&params[index + offset].type_name);
+        }
+        out.push(')');
+        index += group_size;
+    }
+    out
+}
+
 /// 降级上下文：区分模块入口与函数体（决定表达式语句是否 Pop）。
 struct LowerCtx {
     in_module: bool,
@@ -498,6 +523,8 @@ struct LowerCtx {
     available_named_types: HashSet<String>,
     /// 嵌套循环的跳转回填栈，与 AST 直降编译器的 LoopCtx 同构。
     loops: Vec<LoopCtx>,
+    /// `通过 模块` 的嵌套作用域栈，仅影响裸名字读取。
+    through_modules: Vec<String>,
 }
 
 /// 一个循环的控制流回填点（待回填跳转指令的字节偏移）。
@@ -521,6 +548,7 @@ impl LowerCtx {
             mixfix_calls,
             available_named_types,
             loops: Vec::new(),
+            through_modules: Vec::new(),
         }
     }
 
@@ -1454,6 +1482,14 @@ impl LowerCtx {
                 builder.emit(Opcode::TypeCast(name_idx));
                 Ok(())
             }
+            HirExpr::Through {
+                module_name, expr, ..
+            } => {
+                self.through_modules.push(module_name.clone());
+                let result = self.lower_expr(expr, builder, scope);
+                self.through_modules.pop();
+                result
+            }
             HirExpr::Spread { value, .. } => {
                 // 独立展开（数组元素/实参上下文已由父节点处理）；兜底压 value 后 Spread。
                 self.lower_expr(value, builder, scope)?;
@@ -1463,8 +1499,25 @@ impl LowerCtx {
         }
     }
 
-    /// 按名读取：命中局部发 LoadLocal，否则发 LoadGlobal（H2-1 无 upvalue）。
+    /// 按名读取：Through 模块作用域优先，其次局部槽/全局名。
     fn emit_load_name(&self, name: &str, builder: &mut ChunkBuilder, scope: &ScopeTracker) {
+        if let Some(module_name) = self.through_modules.last() {
+            // 模块别名自身必须走 unscoped，避免递归套用同一个 Through。
+            self.emit_load_name_unscoped(module_name, builder, scope);
+            let name_idx = builder.add_constant(ConstValue::Str(name.to_string()));
+            builder.emit(Opcode::GetMember(name_idx));
+            return;
+        }
+        self.emit_load_name_unscoped(name, builder, scope);
+    }
+
+    /// 不经过 Through 覆盖的名字读取：命中局部发 LoadLocal，否则发 LoadGlobal。
+    fn emit_load_name_unscoped(
+        &self,
+        name: &str,
+        builder: &mut ChunkBuilder,
+        scope: &ScopeTracker,
+    ) {
         match scope.resolve(name) {
             Some(slot) => {
                 builder.emit(Opcode::LoadLocal(slot));
@@ -1591,15 +1644,23 @@ mod tests {
             assert_eq!(a.params, h.params, "{} 参数表不一致", a.name);
             assert_eq!(a.param_types, h.param_types, "{} 参数类型不一致", a.name);
             assert_eq!(a.return_types, h.return_types, "{} 返回类型不一致", a.name);
-            // 分段结构只比对四个确定性段字段；signature 为运行期注册派生串，两路径可不同。
+            // 定义侧声明签名参与 VM 重载注册，必须与段结构一起完整一致。
             assert_eq!(
-                a.mixfix
-                    .as_ref()
-                    .map(|m| (&m.root, &m.segments, &m.connectors, &m.group_sizes)),
-                h.mixfix
-                    .as_ref()
-                    .map(|m| (&m.root, &m.segments, &m.connectors, &m.group_sizes)),
-                "{} mixfix 段结构不一致",
+                a.mixfix.as_ref().map(|m| (
+                    &m.root,
+                    &m.segments,
+                    &m.connectors,
+                    &m.group_sizes,
+                    &m.signature
+                )),
+                h.mixfix.as_ref().map(|m| (
+                    &m.root,
+                    &m.segments,
+                    &m.connectors,
+                    &m.group_sizes,
+                    &m.signature
+                )),
+                "{} mixfix 段结构或定义签名不一致",
                 a.name
             );
             assert_eq!(
@@ -2829,6 +2890,18 @@ mod tests {
             .filter(|f| f.mixfix.is_some())
             .count();
         assert_eq!(seg_count, 3);
+        assert_eq!(
+            hir_chunk.functions[0]
+                .mixfix
+                .as_ref()
+                .expect("首个函数应为分段定义")
+                .signature,
+            "修改(字符串)的状态为(字符串)"
+        );
+        assert_eq!(
+            hir_chunk.functions[0].mixfix.as_ref().unwrap().signature,
+            ast_chunk.functions[0].mixfix.as_ref().unwrap().signature
+        );
         // 模块段结构表两路径内容集合一致（去重后）。
         assert_eq!(ast_chunk.mixfix_calls.len(), hir_chunk.mixfix_calls.len());
         // 主函数体发出 MIXFIX_CALL。
@@ -4095,5 +4168,87 @@ c.累加(2)
                 "{name} 应保留 Nil 初始化：{texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn through嵌套普通调用与特殊分派对拍() {
+        let source = "\
+定义 原生(\"sqrt\") 函数 平方根(任意 x)
+    返回 空
+结束
+定义 类型 状态 为 整数
+定义 函数 读取(任意 工具, 任意 备选)
+    变量 c = 0
+    变量 值 = 通过 工具 答案
+    变量 调用 = 通过 工具 加倍(3)
+    变量 嵌套 = 通过 工具 加倍(通过 备选 答案)
+    变量 列表结果 = 通过 工具 求和([1, 2, 3])
+    变量 原生结果 = 通过 工具 平方根(9)
+    变量 命名结果 = 通过 工具 状态(1)
+    c = 2
+    返回 答案
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let function = chunk
+            .functions
+            .iter()
+            .find(|function| function.name == "读取")
+            .expect("缺少读取函数");
+        let texts = op_texts(&function.body);
+        let first_member = texts
+            .iter()
+            .position(|text| text.starts_with("GET_MEMBER") && text.contains("答案"))
+            .expect("首个模块值应生成 GetMember");
+        assert!(
+            texts[first_member - 1].starts_with("LOAD_LOCAL"),
+            "模块别名应先按原作用域读取：{texts:?}"
+        );
+        assert!(
+            texts[first_member].starts_with("GET_MEMBER")
+                && texts[first_member].contains("Str(\"答案\")"),
+            "成员名应作为 GetMember 的字符串常量：{:?}",
+            texts[first_member]
+        );
+        assert!(
+            !texts[first_member - 1].contains("答案"),
+            "不得把模块别名误当成目标名：{:?}",
+            texts[first_member - 1]
+        );
+        assert!(
+            texts[first_member + 1].starts_with("STORE_LOCAL"),
+            "模块值读取后应直接写声明槽，不得插入 Pop：{:?}",
+            texts[first_member + 1]
+        );
+
+        let last_load = texts
+            .iter()
+            .rev()
+            .find(|text| text.starts_with("LOAD_"))
+            .expect("Through 外的答案应有普通读取");
+        assert!(
+            last_load.starts_with("LOAD_GLOBAL") && last_load.contains("答案"),
+            "Through 退出后应恢复普通名字读取：{last_load:?}\n{texts:?}"
+        );
+    }
+
+    #[test]
+    fn through顶层导入与分段调用对拍() {
+        let source = "\
+导入 \"工具\" 作为 工具
+变量 前置 = 1
+定义 函数 加倍(整数 数) -> 整数
+    返回 数 乘 2
+结束
+变量 值 = 通过 工具 答案
+变量 分段 = 通过 工具 求([7, 1, 4])的最大值()
+变量 退出后 = 答案
+";
+        assert_parity(source);
     }
 }

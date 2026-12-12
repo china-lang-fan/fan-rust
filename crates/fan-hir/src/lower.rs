@@ -12,10 +12,11 @@
 //! 基本类型/命名类型扩展方法；顶层公开（`公开`）绑定与公开原生别名被收集进
 //! HirProgram 的 exports/native_exports，顶层导入被承接为 HirStmt::Import 并收集
 //! 静态路径到 imports，模型、普通/扩展方法与命名类型经 classes/methods/
-//! extension_methods/named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式。
+//! extension_methods/named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式，
+//! `通过 模块` 保留为带模块别名的递归作用域表达式。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
 //! 类型声明、方法标签/native/分段形态、模型 native 契约/标签、字段 native alias、
-//! 非标识符模型 Composite、匿名函数、Spawn、Through、隐式接收者调用、Interface、非
+//! 非标识符模型 Composite、匿名函数、Spawn、隐式接收者调用、Interface、非
 //! VarDecl/Class/MethodDef/TypeDef 的 Public 或非 Public 顶层可见性包裹等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
@@ -846,6 +847,12 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             object: Box::new(lower_expr(&cast.object)?),
             type_name: cast.type_name.clone(),
             pos: cast.pos,
+        }),
+        // Through 只保留模块别名与表达式树；裸名如何解析由后端作用域决定。
+        Expr::Through(through) => Ok(HirExpr::Through {
+            module_name: through.module_name.clone(),
+            expr: Box::new(lower_expr(&through.expr)?),
+            pos: through.pos,
         }),
         // 并发派生属 EVOLVING，给出明确原因。
         Expr::Spawn(inner) => Err(LowerError::unsupported(

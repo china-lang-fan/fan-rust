@@ -70,4 +70,6 @@ impl std::fmt::Display for HirVersion {
 ///   保留文本片段与递归表达式，major 不变。
 /// - `0.20`（无初值单变量声明档）：minor 追加 HirStmt::NoInitDecl，
 ///   显式保留 value=None 的声明形态，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 20);
+/// - `0.21`（Through 模块作用域档）：minor 追加 HirExpr::Through，
+///   保留模块别名与递归内部表达式，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 21);

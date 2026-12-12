@@ -51,9 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn 当前版本为零点二十() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 20));
-        assert_eq!(HIR_VERSION.to_string(), "0.20");
+    fn 当前版本为零点二十一() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 21));
+        assert_eq!(HIR_VERSION.to_string(), "0.21");
     }
 
     #[test]
@@ -1180,6 +1180,79 @@ mod tests {
             HirTopItem::Function { name, .. } if name == "占位"
         ));
         assert!(matches!(&hir.top_order[3], HirTopItem::Entry(2)));
+    }
+
+    #[test]
+    fn through保留模块名位置与嵌套表达式() {
+        let source = "\
+变量 普通 = 通过 工具 加倍(3)
+变量 值 = 通过 工具 答案
+变量 嵌套 = 通过 甲 加倍(通过 乙 答案)
+";
+        let hir = lower_src(source);
+        let through_of = |index: usize| match &hir.entry[index] {
+            HirStmt::Let { value, .. } => value,
+            other => panic!("入口 {index} 应为 Let，实际 {other:?}"),
+        };
+
+        let HirExpr::Through {
+            module_name,
+            expr,
+            pos,
+        } = through_of(0)
+        else {
+            panic!("普通调用应为 Through");
+        };
+        assert_eq!(module_name, "工具");
+        assert_eq!(pos.line, 1);
+        assert!(matches!(
+            expr.as_ref(),
+            HirExpr::Call { name, args, .. }
+                if name == "加倍" && matches!(args.as_slice(), [HirExpr::Int(3, _)])
+        ));
+
+        let HirExpr::Through {
+            module_name, expr, ..
+        } = through_of(1)
+        else {
+            panic!("模块值应为 Through");
+        };
+        assert_eq!(module_name, "工具");
+        assert!(matches!(
+            expr.as_ref(),
+            HirExpr::Ident { name, .. } if name == "答案"
+        ));
+
+        let HirExpr::Through {
+            module_name, expr, ..
+        } = through_of(2)
+        else {
+            panic!("外层应为 Through");
+        };
+        assert_eq!(module_name, "甲");
+        let HirExpr::Call { args, .. } = expr.as_ref() else {
+            panic!("外层内部应为 Call");
+        };
+        let HirExpr::Through {
+            module_name, expr, ..
+        } = &args[0]
+        else {
+            panic!("实参应为内层 Through");
+        };
+        assert_eq!(module_name, "乙");
+        assert!(matches!(
+            expr.as_ref(),
+            HirExpr::Ident { name, .. } if name == "答案"
+        ));
+    }
+
+    #[test]
+    fn through内部未支持构造仍明确报错() {
+        let source = "变量 坏 = 通过 工具 加倍(启动 工人())\n";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let err = lower_program(&program).expect_err("Through 内的 Spawn 不应被跳过");
+        assert!(format!("{err}").contains("Expr::Spawn"), "实际：{err}");
     }
 
     #[test]
