@@ -557,6 +557,13 @@ impl LowerCtx {
                 builder.emit(Opcode::StoreLocal(slot));
                 Ok(())
             }
+            HirStmt::NoInitDecl { name, .. } => {
+                let nil = builder.add_constant(ConstValue::Nil);
+                builder.emit(Opcode::Const(nil));
+                let slot = scope.declare_or_reuse_root(name);
+                builder.emit(Opcode::StoreLocal(slot));
+                Ok(())
+            }
             HirStmt::Assign { name, value, .. } => {
                 self.lower_expr(value, builder, scope)?;
                 self.emit_store_name(name, builder, scope);
@@ -4000,5 +4007,93 @@ c.累加(2)
             err.contains("parts 数量 2 必须为 exprs 数量 2 加 1"),
             "实际错误：{err}"
         );
+    }
+
+    #[test]
+    fn 无初值单变量声明与顶层函数及有初值变量交错对拍() {
+        let source = "\
+变量 首 = 1
+定义 函数 前置()
+    返回 空
+结束
+定义 公开 变量 顶层空
+定义 函数 局部()
+    变量 a
+    变量 整数 b
+    变量 整数 或 字符串 u
+    a = 1
+    b = 42
+    u = \"文本\"
+    如果 真 那么
+        变量 块内
+        块内 = 9
+    结束
+    返回 [a, b, u]
+结束
+变量 尾
+变量 结果 = 局部()
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 无初值声明保持nil存储且多目标不发unpack() {
+        let source = "\
+定义 函数 单声明()
+    变量 a
+    返回 a
+结束
+定义 函数 多目标()
+    变量 m, n
+    返回 m
+结束
+定义 函数 显式空值()
+    变量 a = 空
+    返回 a
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+
+        let function = |name: &str| {
+            chunk
+                .functions
+                .iter()
+                .find(|function| function.name == name)
+                .unwrap_or_else(|| panic!("缺少函数 {name}"))
+        };
+
+        let single = function("单声明");
+        let texts = op_texts(&single.body);
+        let ops = mnemonics(&single.body);
+        assert_eq!(&ops[..2], &["CONST", "STORE_LOCAL"], "{texts:?}");
+        assert!(texts[0].contains("Nil"), "首条应为 Nil 常量：{texts:?}");
+        assert_eq!(
+            ops.iter().filter(|op| op.as_str() == "STORE_LOCAL").count(),
+            1,
+            "声明与返回读值不得重复写槽：{texts:?}"
+        );
+        assert!(!ops.iter().any(|op| op == "UNPACK_TUPLE"));
+        assert!(!ops.iter().any(|op| op == "Pop"));
+
+        for name in ["多目标", "显式空值"] {
+            let texts = op_texts(&function(name).body);
+            let ops = mnemonics(&function(name).body);
+            assert!(
+                !ops.iter().any(|op| op == "UNPACK_TUPLE"),
+                "{name} 不应走 UnpackTuple：{texts:?}"
+            );
+            assert!(!ops.iter().any(|op| op == "Pop"));
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| { text.starts_with("CONST") && text.contains("Nil") }),
+                "{name} 应保留 Nil 初始化：{texts:?}"
+            );
+        }
     }
 }

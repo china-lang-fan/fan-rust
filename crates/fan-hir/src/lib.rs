@@ -51,9 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn 当前版本为零点十九() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 19));
-        assert_eq!(HIR_VERSION.to_string(), "0.19");
+    fn 当前版本为零点二十() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 20));
+        assert_eq!(HIR_VERSION.to_string(), "0.20");
     }
 
     #[test]
@@ -1106,15 +1106,80 @@ mod tests {
     }
 
     #[test]
-    fn 无初值声明仍被拒绝() {
+    fn 无初值声明保留名字位置且不混淆显式空值与多目标() {
         let source = "\
-定义 函数 占位()
-    变量 甲
+定义 函数 声明()
+    变量 a
+    变量 整数 b
+    变量 整数 或 字符串 u
+    变量 显式空 = 空
+    变量 m, n
+    a = 1
+    如果 真 那么
+        变量 块内
+    结束
 结束
 ";
-        let (program, errors) = parse_program(source);
-        assert!(errors.is_empty(), "{errors:?}");
-        assert!(lower_program(&program).is_err());
+        let hir = lower_src(source);
+        let body = &hir.functions[0].body;
+        let assert_no_init = |stmt: &HirStmt, name: &str, line: usize| {
+            let HirStmt::NoInitDecl { name: actual, pos } = stmt else {
+                panic!("应为 NoInitDecl({name})，实际 {stmt:?}");
+            };
+            assert_eq!(actual, name);
+            assert_eq!(pos.line, line);
+        };
+        assert_no_init(&body[0], "a", 2);
+        assert_no_init(&body[1], "b", 3);
+        assert_no_init(&body[2], "u", 4);
+
+        let HirStmt::Let { name, value, .. } = &body[3] else {
+            panic!("显式空值应为 Let");
+        };
+        assert_eq!(name, "显式空");
+        assert!(matches!(value, HirExpr::Nil(_)));
+
+        let HirStmt::MultiDecl { names, value, .. } = &body[4] else {
+            panic!("多目标无初值应保持 MultiDecl");
+        };
+        assert_eq!(names, &vec!["m".to_string(), "n".to_string()]);
+        assert!(matches!(
+            value,
+            HirExpr::Tuple { elements, .. } if elements.is_empty()
+        ));
+        assert!(
+            matches!(&body[5], HirStmt::Let { name, value, .. } if name == "a" && matches!(value, HirExpr::Int(1, _)))
+        );
+
+        let HirStmt::If { branches, .. } = &body[6] else {
+            panic!("末条应为 If");
+        };
+        assert_no_init(&branches[0].body[0], "块内", 9);
+    }
+
+    #[test]
+    fn 顶层公开无初值声明进入入口顺序与导出() {
+        let source = "\
+变量 首 = 1
+定义 公开 变量 顶层空
+定义 函数 占位()
+    返回 空
+结束
+变量 尾
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.entry.len(), 3);
+        assert!(matches!(&hir.entry[0], HirStmt::Let { name, .. } if name == "首"));
+        assert!(matches!(&hir.entry[1], HirStmt::NoInitDecl { name, .. } if name == "顶层空"));
+        assert!(matches!(&hir.entry[2], HirStmt::NoInitDecl { name, .. } if name == "尾"));
+        assert_eq!(hir.exports, vec!["顶层空".to_string()]);
+        assert!(matches!(&hir.top_order[0], HirTopItem::Entry(0)));
+        assert!(matches!(&hir.top_order[1], HirTopItem::Entry(1)));
+        assert!(matches!(
+            &hir.top_order[2],
+            HirTopItem::Function { name, .. } if name == "占位"
+        ));
+        assert!(matches!(&hir.top_order[3], HirTopItem::Entry(2)));
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //!
 //! 覆盖切片：顶层函数声明（可被可见性包裹，含 `定义 原生(...) 函数` 原生绑定、
 //! 默认参数 `HirParam.default` 与分段/混fix 函数 `HirMixfix`）、
-//! 模块入口语句、局部声明/赋值与标识符复合赋值、标识符引用、返回语句、表达式语句、
+//! 模块入口语句、局部声明/赋值（含无初值单变量声明）与标识符复合赋值、标识符引用、
+//! 返回语句、表达式语句、
 //! 整数字面量、普通函数调用与分段（mixfix）调用、二元运算（含短路逻辑）、控制流
 //! （Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、基础
 //! 字面量（字符串/布尔/空值/小数/字符）、字符串插值、一元运算与标识符自增自减，成员/下标访问、
@@ -330,8 +331,8 @@ fn lower_var_decl_top(
             });
             Ok(())
         }
-        // 顶层非函数变量声明：作为模块入口的局部声明。
-        Some(_) => {
+        // 顶层非函数变量声明（含无初值声明）：作为模块入口语句。
+        Some(_) | None => {
             let entry_index = entry.len();
             entry.push(lower_var_decl(decl)?);
             top_order.push(HirTopItem::Entry(entry_index));
@@ -340,22 +341,22 @@ fn lower_var_decl_top(
             }
             Ok(())
         }
-        None => Err(LowerError::unsupported(
-            decl.pos,
-            "Stmt::VarDecl",
-            "无初值变量声明暂不支持",
-        )),
     }
 }
 
-/// 把一个非函数的 `变量/定义` 声明降级为 `Let`。
+/// 把一个非函数的 `变量/定义` 声明降级为 `Let` 或 `NoInitDecl`。
 fn lower_var_decl(decl: &fan_ast::stmt::VarDecl) -> LowerResult<HirStmt> {
-    let value = lower_expr(decl.value.as_ref().expect("已确认带初值"))?;
-    Ok(HirStmt::Let {
-        name: decl.name.clone(),
-        value,
-        pos: decl.pos,
-    })
+    match &decl.value {
+        Some(value) => Ok(HirStmt::Let {
+            name: decl.name.clone(),
+            value: lower_expr(value)?,
+            pos: decl.pos,
+        }),
+        None => Ok(HirStmt::NoInitDecl {
+            name: decl.name.clone(),
+            pos: decl.pos,
+        }),
+    }
 }
 
 /// 把 AST 可见性三态映射为 HIR 可见性。
@@ -468,17 +469,8 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             Ok(HirStmt::Return(values, ret.pos))
         }
         Stmt::Expr(e) => Ok(HirStmt::Expr(lower_expr(&e.expr)?)),
-        // 函数体内的局部声明。
-        Stmt::VarDecl(decl) => {
-            if decl.value.is_none() {
-                return Err(LowerError::unsupported(
-                    decl.pos,
-                    "Stmt::VarDecl",
-                    "无初值局部声明暂不支持",
-                ));
-            }
-            lower_var_decl(decl)
-        }
+        // 函数体或块内的局部声明（含无初值声明）。
+        Stmt::VarDecl(decl) => lower_var_decl(decl),
         Stmt::Assign(a) => Ok(HirStmt::Assign {
             name: a.name.clone(),
             value: lower_expr(&a.value)?,

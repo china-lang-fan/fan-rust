@@ -68,4 +68,6 @@ impl std::fmt::Display for HirVersion {
 ///   不解析或展平目标模型，major 不变。
 /// - `0.19`（字符串插值档）：minor 追加 HirExpr::InterpStr，
 ///   保留文本片段与递归表达式，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 19);
+/// - `0.20`（无初值单变量声明档）：minor 追加 HirStmt::NoInitDecl，
+///   显式保留 value=None 的声明形态，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 20);

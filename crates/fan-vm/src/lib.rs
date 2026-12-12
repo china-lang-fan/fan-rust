@@ -2315,4 +2315,47 @@ c.收集(1, 2, 3)
             ])
         );
     }
+
+    #[test]
+    fn hir无初值声明局部多目标与模块入口执行对拍() {
+        let source = "\
+定义 函数 局部流程()
+    变量 a
+    变量 整数 b
+    变量 整数 或 字符串 u
+    变量 初始 = [a, b, u]
+    a = 1
+    b = 42
+    u = \"文本\"
+    变量 后续 = [a, b, u]
+    变量 m, n
+    变量 初始多 = [m, n]
+    m = 3
+    n = \"三\"
+    返回 [初始, 后续, 初始多, [m, n]]
+结束
+变量 结果 = 局部流程()
+变量 入口空
+变量 入口初始 = 入口空
+入口空 = 7
+[结果, 入口初始, 入口空]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::array(vec![
+                    Object::array(vec![Object::Nil, Object::Nil, Object::Nil]),
+                    Object::array(vec![
+                        Object::Int(1),
+                        Object::Int(42),
+                        Object::string("文本".to_string()),
+                    ]),
+                    Object::array(vec![Object::Nil, Object::Nil]),
+                    Object::array(vec![Object::Int(3), Object::string("三".to_string())]),
+                ]),
+                Object::Nil,
+                Object::Int(7),
+            ])
+        );
+    }
 }
