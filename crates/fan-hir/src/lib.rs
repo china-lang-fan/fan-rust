@@ -16,9 +16,9 @@
 //!
 //! ## H1 切片范围
 //!
-//! 当前为最小垂直切片，仅降级 FROZEN 子集：顶层函数、整数字面量、普通函数
-//! 调用与返回/表达式语句。EVOLVING 特性（并发、FFI 句柄、高级分派、分段函数等）
-//! 由降级器显式返回 [`LowerError::UnsupportedConstruct`]，不静默分歧。
+//! 当前切片已覆盖顶层函数、调用、控制流、模型/方法与 Spawn 等构造。仍未承接的
+//! EVOLVING 特性（lambda、Defer、Interface、模型 native 契约等）由降级器显式返回
+//! [`LowerError::UnsupportedConstruct`]，不静默分歧。
 //!
 //! 三套版本号职责平行：语言契约版本管接口稳定性、[`HirVersion`] 管 HIR 结构、
 //! `BYTECODE_VERSION` 管字节码兼容，互不混用。
@@ -51,9 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn 当前版本为零点二十二() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 22));
-        assert_eq!(HIR_VERSION.to_string(), "0.22");
+    fn 当前版本为零点二十三() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 23));
+        assert_eq!(HIR_VERSION.to_string(), "0.23");
     }
 
     #[test]
@@ -122,26 +122,129 @@ mod tests {
     }
 
     #[test]
-    fn 命中启动协程显式报错() {
-        // 启动 派生 Spawn，属 EVOLVING 并发面；作为表达式语句出现以触达降级器。
+    fn 启动调用保留表达式与独立语句形态() {
         let source = "\
-定义 函数 工人()
-    返回 1
+定义 函数 工作(任意 值)
+    返回 值
 结束
-
-定义 函数 主()
-    启动 工人()
-结束
+变量 包 = {\"工作\": 工作}
+变量 参数 = [2, 3]
+变量 任务甲 = 启动 工作(40 加 2)
+变量 任务乙 = 启动 包.工作(41)
+变量 任务丙 = 启动 工作(1, ...参数)
+启动 工作(0)
 ";
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "{errors:?}");
-        let err = lower_program(&program).expect_err("Spawn 应被拒绝");
-        match err {
-            LowerError::UnsupportedConstruct { what, .. } => {
-                // 独立成句为 Stmt::Spawn，作为初值则为 Expr::Spawn，两者都须 fail-fast。
-                assert!(what.contains("Spawn"), "实际 {what}");
-            }
+        let expected_stmt_pos = program
+            .statements
+            .iter()
+            .find_map(|stmt| match stmt {
+                fan_ast::stmt::Stmt::Spawn(sp) => Some(sp.pos),
+                _ => None,
+            })
+            .expect("应存在独立 Spawn 语句");
+
+        let hir = lower_program(&program).expect("Spawn 应成功降级");
+        let expr_spawns: Vec<_> = hir
+            .entry
+            .iter()
+            .filter_map(|stmt| match stmt {
+                HirStmt::Let {
+                    name,
+                    value: HirExpr::Spawn { call, pos },
+                    ..
+                } => Some((name.as_str(), call.as_ref(), *pos)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expr_spawns.len(), 3);
+        assert_eq!(
+            expr_spawns
+                .iter()
+                .map(|(name, ..)| *name)
+                .collect::<Vec<_>>(),
+            vec!["任务甲", "任务乙", "任务丙"]
+        );
+
+        let (_, first, first_pos) = expr_spawns[0];
+        let HirExpr::Call { name, args, .. } = first else {
+            panic!("按名 Spawn 内部应为 Call，实际 {first:?}");
+        };
+        assert_eq!(name, "工作");
+        assert_eq!(args.len(), 1);
+        assert!(matches!(args[0], HirExpr::Binary { .. }));
+        assert_eq!(first_pos, first.pos());
+
+        let (_, second, second_pos) = expr_spawns[1];
+        let HirExpr::MethodCall {
+            receiver,
+            name,
+            args,
+            ..
+        } = second
+        else {
+            panic!("成员 Spawn 内部应为 MethodCall，实际 {second:?}");
+        };
+        assert!(matches!(receiver.as_ref(), HirExpr::Ident { name, .. } if name == "包"));
+        assert_eq!(name, "工作");
+        assert!(matches!(&args[0], HirExpr::Int(41, _)));
+        assert_eq!(second_pos, second.pos());
+
+        let (_, third, _) = expr_spawns[2];
+        let HirExpr::Call { args, .. } = third else {
+            panic!("Spread Spawn 内部应为 Call，实际 {third:?}");
+        };
+        assert_eq!(args.len(), 2);
+        let HirExpr::Spread { value, .. } = &args[1] else {
+            panic!("第二个实参应保留为 Spread");
+        };
+        assert!(matches!(value.as_ref(), HirExpr::Ident { name, .. } if name == "参数"));
+
+        let standalone = hir
+            .entry
+            .iter()
+            .find_map(|stmt| match stmt {
+                HirStmt::Spawn { call, pos } => Some((call, pos)),
+                _ => None,
+            })
+            .expect("应保留 HirStmt::Spawn");
+        assert!(matches!(standalone.0.as_ref(), HirExpr::Call { .. }));
+        assert_eq!(*standalone.1, expected_stmt_pos);
+
+        let debug = format!("{hir:?}");
+        assert!(!debug.contains("Opcode::Spawn"));
+        assert!(!debug.contains("ConstValue"));
+    }
+
+    #[test]
+    fn 启动的非法内部调用与未支持实参仍明确报错() {
+        for source in ["启动 名单[0](1)\n", "启动 工人(名单[0](1))\n"] {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "{errors:?}");
+            let err = lower_program(&program).expect_err("非法 callee 应被拒绝");
+            assert!(
+                matches!(err, LowerError::UnsupportedConstruct { .. }),
+                "实际：{err:?}"
+            );
+            assert!(format!("{err}").contains("CallExpr.callee"), "实际：{err}");
         }
+
+        let source = "启动 工人()\n";
+        let (mut program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let Some(fan_ast::stmt::Stmt::Spawn(sp)) = program.statements.first_mut() else {
+            panic!("首条应为 Spawn 语句");
+        };
+        sp.call = fan_ast::Expr::Integer(fan_ast::expr::IntegerLit {
+            pos: sp.pos,
+            value: 1,
+        });
+        let err = lower_program(&program).expect_err("非 Call 的手工 AST 应被拒绝");
+        assert!(
+            format!("{err}").contains("启动 后必须是函数调用"),
+            "实际：{err}"
+        );
     }
 
     #[test]
@@ -1248,11 +1351,11 @@ mod tests {
 
     #[test]
     fn through内部未支持构造仍明确报错() {
-        let source = "变量 坏 = 通过 工具 加倍(启动 工人())\n";
+        let source = "变量 坏 = 通过 工具 加倍(名单[0](1))\n";
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "{errors:?}");
-        let err = lower_program(&program).expect_err("Through 内的 Spawn 不应被跳过");
-        assert!(format!("{err}").contains("Expr::Spawn"), "实际：{err}");
+        let err = lower_program(&program).expect_err("Through 内的非法 callee 不应被跳过");
+        assert!(format!("{err}").contains("CallExpr.callee"), "实际：{err}");
     }
 
     #[test]

@@ -2482,4 +2482,44 @@ c.收集(1, 2, 3)
             Object::array(vec![Object::Int(1), Object::Int(2), Object::Int(3)])
         );
     }
+
+    #[test]
+    fn hir_spawn按名任务执行对拍() {
+        let no_args = format!(
+            "{并发原语前缀}\n\
+             定义 函数 答案()\n\
+             \t返回 42\n\
+             结束\n\
+             变量 任务 = 启动 答案()\n\
+             等待(任务)"
+        );
+        assert_eq!(run_hir_execution_parity(&no_args).unwrap(), Object::Int(42));
+
+        let with_args = format!(
+            "{并发原语前缀}\n\
+             定义 函数 加一(整数 值)\n\
+             \t返回 值 加 1\n\
+             结束\n\
+             变量 任务 = 启动 加一(41)\n\
+             等待(任务)"
+        );
+        assert_eq!(
+            run_hir_execution_parity(&with_args).unwrap(),
+            Object::Int(42)
+        );
+    }
+
+    #[test]
+    fn hir_spawn成员任务执行对拍() {
+        let source = format!(
+            "{并发原语前缀}\n\
+             定义 函数 翻倍(整数 值)\n\
+             \t返回 值 乘 2\n\
+             结束\n\
+             变量 包 = {{\"翻倍\": 翻倍}}\n\
+             变量 任务 = 启动 包.翻倍(21)\n\
+             等待(任务)"
+        );
+        assert_eq!(run_hir_execution_parity(&source).unwrap(), Object::Int(42));
+    }
 }

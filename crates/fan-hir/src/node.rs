@@ -16,8 +16,9 @@
 //!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
 //!   （`HirMixfix`，定义与调用两处承载）、普通模型声明（含嵌入目标名）与
 //!   Composite 字面量、普通模型方法、基本类型/命名类型扩展方法与 `自己` 接收者，
-//!   以及 `是`/`转为`、命名类型声明、`通过 模块` 作用域表达式和隐式接收者调用。
-//!   字段/下标目标的读改写、匿名函数、Spawn/Defer、模型 native 契约/方法标签、
+//!   以及 `是`/`转为`、命名类型声明、`通过 模块` 作用域表达式、隐式接收者调用与
+//!   Spawn 派生表达式/语句。
+//!   字段/下标目标的读改写、匿名函数、Defer、模型 native 契约/方法标签、
 //!   Interface 及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
@@ -264,6 +265,13 @@ pub enum HirStmt {
     Return(Vec<HirExpr>, Position),
     /// 单独的表达式语句。
     Expr(HirExpr),
+    /// 独立 `启动 调用(...)` 语句；后端不得再按普通表达式语句补发 Pop。
+    Spawn {
+        /// 内部调用，仅为 HirExpr::Call 或 HirExpr::MethodCall。
+        call: Box<HirExpr>,
+        /// `启动` 语句位置。
+        pos: Position,
+    },
     /// 显式局部声明 `变量 名 = 值`（HIR 不预判绑定层级，槽位由后端分配）。
     Let {
         /// 被声明的名字。
@@ -490,6 +498,15 @@ pub enum HirExpr {
         /// 调用起始位置。
         pos: Position,
     },
+    /// `启动 调用(...)` 表达式，求值为任务句柄。
+    ///
+    /// 内部调用保留 Call/MethodCall 结构；Spawn 指令、argc 与栈布局属后端细节。
+    Spawn {
+        /// 被派生执行的调用，仅为 Call 或 MethodCall。
+        call: Box<HirExpr>,
+        /// Spawn 表达式位置（AST 中为内部调用位置）。
+        pos: Position,
+    },
     /// 二元运算 `左 op 右`。
     ///
     /// `op` 如实保留源码运算符字符串（算术/比较/逻辑，含短路 `且`/`或`、`&&`/`||`）；
@@ -689,7 +706,7 @@ impl HirExpr {
         match self {
             HirExpr::Int(_, pos) => *pos,
             HirExpr::Ident { pos, .. } => *pos,
-            HirExpr::Call { pos, .. } => *pos,
+            HirExpr::Call { pos, .. } | HirExpr::Spawn { pos, .. } => *pos,
             HirExpr::Binary { pos, .. } => *pos,
             HirExpr::Str(_, pos) => *pos,
             HirExpr::InterpStr { pos, .. } => *pos,

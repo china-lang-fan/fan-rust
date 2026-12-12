@@ -14,10 +14,10 @@
 //! 静态路径到 imports，模型、普通/扩展方法与命名类型经 classes/methods/
 //! extension_methods/named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式，
 //! `通过 模块` 保留为带模块别名的递归作用域表达式，隐式接收者调用保留 receiver、
-//! 成员名、实参与 spaced 标记。
+//! 成员名、实参与 spaced 标记，Spawn 保留内部调用并区分表达式与独立语句。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
 //! 类型声明、方法标签/native/分段形态、模型 native 契约/标签、字段 native alias、
-//! 非标识符模型 Composite、匿名函数、Spawn、Interface、非
+//! 非标识符模型 Composite、匿名函数、Defer、Interface、非
 //! VarDecl/Class/MethodDef/TypeDef 的 Public 或非 Public 顶层可见性包裹等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
@@ -153,7 +153,11 @@ fn lower_top_level(
             Ok(())
         }
         // 模块入口允许的普通语句（含标识符复合赋值；Update 经 Expr 进入）。
-        Stmt::Assign(_) | Stmt::CompoundAssign(_) | Stmt::Expr(_) | Stmt::Return(_) => {
+        Stmt::Assign(_)
+        | Stmt::CompoundAssign(_)
+        | Stmt::Expr(_)
+        | Stmt::Spawn(_)
+        | Stmt::Return(_) => {
             let entry_index = hir.entry.len();
             let lowered = lower_stmt(stmt)?;
             hir.entry.push(lowered);
@@ -471,6 +475,11 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             Ok(HirStmt::Return(values, ret.pos))
         }
         Stmt::Expr(e) => Ok(HirStmt::Expr(lower_expr(&e.expr)?)),
+        // 独立 Spawn 保留专门语句形态：后端不能再按普通表达式语句补 Pop。
+        Stmt::Spawn(sp) => Ok(HirStmt::Spawn {
+            call: lower_spawn_call(&sp.call, "Stmt::Spawn")?,
+            pos: sp.pos,
+        }),
         // 函数体或块内的局部声明（含无初值声明）。
         Stmt::VarDecl(decl) => lower_var_decl(decl),
         Stmt::Assign(a) => Ok(HirStmt::Assign {
@@ -608,7 +617,7 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
         other => Err(LowerError::unsupported(
             other.pos(),
             stmt_name(other),
-            "该语句暂不支持（若为 启动 则属演进中的并发调度面）",
+            "该语句暂不支持",
         )),
     }
 }
@@ -867,18 +876,29 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             expr: Box::new(lower_expr(&through.expr)?),
             pos: through.pos,
         }),
-        // 并发派生属 EVOLVING，给出明确原因。
-        Expr::Spawn(inner) => Err(LowerError::unsupported(
-            inner.pos(),
-            "Expr::Spawn",
-            "启动 派生协程属演进中的并发调度面，H1 暂不支持",
-        )),
+        // Spawn 保留外层表达式位置；内部 Call/MethodCall 由既有调用规则降级。
+        Expr::Spawn(inner) => Ok(HirExpr::Spawn {
+            pos: inner.pos(),
+            call: lower_spawn_call(inner, "Expr::Spawn")?,
+        }),
         other => Err(LowerError::unsupported(
             other.pos(),
             expr_name(other),
             "该表达式构造不在 H1 最小切片内，暂不支持",
         )),
     }
+}
+
+/// 降级 Spawn 内的调用；parser 只允许 `启动 调用(...)`，手工 AST 也不得绕过该校验。
+fn lower_spawn_call(call: &Expr, node: &'static str) -> LowerResult<Box<HirExpr>> {
+    if !matches!(call, Expr::Call(_)) {
+        return Err(LowerError::unsupported(
+            call.pos(),
+            node,
+            "启动 后必须是函数调用",
+        ));
+    }
+    Ok(Box::new(lower_expr(call)?))
 }
 
 /// 取语句变体名用于诊断。

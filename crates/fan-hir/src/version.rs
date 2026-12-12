@@ -74,4 +74,6 @@ impl std::fmt::Display for HirVersion {
 ///   保留模块别名与递归内部表达式，major 不变。
 /// - `0.22`（隐式接收者调用档）：minor 追加 HirExpr::ImplicitReceiverCall，
 ///   保留接收者、成员名、实参与源码间隔标记，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 22);
+/// - `0.23`（Spawn 派生档）：minor 追加 HirExpr::Spawn 与 HirStmt::Spawn，
+///   分别保留表达式位置和独立语句的内部调用，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 23);

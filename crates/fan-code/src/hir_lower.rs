@@ -624,6 +624,8 @@ impl LowerCtx {
                 }
                 Ok(())
             }
+            // AST 的 Stmt::Spawn 不经过 Stmt::Expr，因此这里不补 Pop。
+            HirStmt::Spawn { call, .. } => self.lower_spawn_call(call, builder, scope),
             HirStmt::Return(values, _pos) => {
                 match values.as_slice() {
                     [] => {
@@ -1066,6 +1068,49 @@ impl LowerCtx {
         Ok(())
     }
 
+    /// 降级 `启动 调用(...)`：与 AST compile_spawn_expr 一致，实参先入栈，
+    /// 再压 callee，最后发 Spawn(argc)。不能复用普通 Call 的 native/mixfix/
+    /// 命名类型构造分派，也不能以 Call 或 CallMarked 收尾。
+    fn lower_spawn_call(
+        &mut self,
+        call: &HirExpr,
+        builder: &mut ChunkBuilder,
+        scope: &mut ScopeTracker,
+    ) -> HirLowerResult<()> {
+        let argc = match call {
+            HirExpr::Call { name, args, .. } => {
+                if args.iter().any(|a| matches!(a, HirExpr::Spread { .. })) {
+                    return Err("启动 派生协程暂不支持展开实参 ...".to_string());
+                }
+                for arg in args {
+                    self.lower_expr(arg, builder, scope)?;
+                }
+                self.emit_load_name(name, builder, scope);
+                args.len()
+            }
+            HirExpr::MethodCall {
+                receiver,
+                name,
+                args,
+                ..
+            } => {
+                if args.iter().any(|a| matches!(a, HirExpr::Spread { .. })) {
+                    return Err("启动 派生协程暂不支持展开实参 ...".to_string());
+                }
+                for arg in args {
+                    self.lower_expr(arg, builder, scope)?;
+                }
+                self.lower_expr(receiver, builder, scope)?;
+                let idx = builder.add_constant(ConstValue::Str(name.clone()));
+                builder.emit(Opcode::GetMember(idx));
+                args.len()
+            }
+            _ => return Err("启动 后必须是函数调用".to_string()),
+        };
+        builder.emit(Opcode::Spawn(argc as u8));
+        Ok(())
+    }
+
     fn lower_expr(
         &mut self,
         expr: &HirExpr,
@@ -1189,6 +1234,7 @@ impl LowerCtx {
                 }
                 Ok(())
             }
+            HirExpr::Spawn { call, .. } => self.lower_spawn_call(call, builder, scope),
             HirExpr::Binary {
                 op,
                 left,
@@ -4468,5 +4514,168 @@ c.累加(2)
             !texts[ordinary_suan - 1].contains("GetMember"),
             "Through 退出后 receiver 应恢复局部读取：{texts:?}"
         );
+    }
+
+    #[test]
+    fn spawn表达式与独立语句多位置对拍() {
+        let source = "\
+定义 函数 零参()
+    返回 1
+结束
+定义 函数 工作(任意 甲, 任意 乙)
+    返回 甲
+结束
+定义 函数 主(任意 工作, 任意 包)
+    启动 工作(1, 2)
+    变量 任务 = 启动 工作(3, 4 加 5)
+    等待(启动 工作(6, 7))
+    如果 真 那么
+        启动 工作(10, 11)
+    结束
+    返回 启动 工作(8, 9)
+结束
+变量 包 = {\"工作\": 工作}
+启动 零参()
+启动 工作(10, 11)
+变量 顶层任务 = 启动 包.工作(12, 13)
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn spawn绕过native命名类型与mixfix分派对拍() {
+        let native = "\
+定义 原生(\"goTaskWait\") 函数 等待(任意 任务)
+    返回 空
+结束
+启动 等待(空)
+变量 任务 = 启动 等待(空)
+";
+        assert_parity(native);
+
+        let named = "\
+类型 状态 整数
+启动 状态(1)
+";
+        assert_parity(named);
+
+        let mixfix = "\
+定义 函数 修改(整数 值)的状态为(字符串 状态) -> 字符串
+    返回 状态
+结束
+启动 修改(1)的状态为(\"x\")
+";
+        assert_parity(mixfix);
+
+        let (program, errors) = parse_program(mixfix);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let entry = op_texts(&chunk.entry);
+        assert!(
+            entry.iter().any(|text| text.starts_with("SPAWN")),
+            "{entry:?}"
+        );
+        assert!(!entry.iter().any(|text| text.starts_with("MIXFIX_CALL")));
+        assert!(
+            chunk.mixfix_calls.is_empty(),
+            "Spawn 不应登记 mixfix 调用表"
+        );
+    }
+
+    #[test]
+    fn spawn精确指令与语句pop差异() {
+        let source = "\
+定义 函数 工作()
+    返回 空
+结束
+定义 函数 主(任意 工作)
+    启动 工作(1, 2)
+    (启动 工作(3))
+    变量 任务 = 启动 工作(4)
+    返回 任务
+结束
+启动 工作()
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let function = chunk
+            .functions
+            .iter()
+            .find(|function| function.name == "主")
+            .expect("缺少主函数");
+        let texts = op_texts(&function.body);
+        let spawns: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.starts_with("SPAWN argc="))
+            .map(|(index, text)| (index, text.as_str()))
+            .collect();
+        assert_eq!(spawns.len(), 3, "{texts:?}");
+
+        let (first, first_text) = spawns[0];
+        assert_eq!(first_text, "SPAWN argc=2");
+        assert!(texts[first - 1].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert!(texts[first - 2].contains("Int(2)"), "{texts:?}");
+        assert!(texts[first - 3].contains("Int(1)"), "{texts:?}");
+        assert!(
+            texts[first + 1].starts_with("CONST"),
+            "独立 Spawn 后不应 Pop：{texts:?}"
+        );
+
+        let (second, second_text) = spawns[1];
+        assert_eq!(second_text, "SPAWN argc=1");
+        assert_eq!(
+            texts[second + 1],
+            "Pop",
+            "ExprStmt 应在函数体内 Pop：{texts:?}"
+        );
+
+        let (third, third_text) = spawns[2];
+        assert_eq!(third_text, "SPAWN argc=1");
+        assert!(
+            texts[third + 1].starts_with("STORE_LOCAL"),
+            "Let 应消费任务句柄：{texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text.starts_with("CALL argc=")));
+
+        let entry = op_texts(&chunk.entry);
+        let last_real = entry.iter().rev().find(|text| text.as_str() != "Halt");
+        assert_eq!(
+            last_real.map(String::as_str),
+            Some("SPAWN argc=0"),
+            "{entry:?}"
+        );
+    }
+
+    #[test]
+    fn spawn展开错误同文且非法内部hir明确失败() {
+        for source in ["启动 工人(...更多)\n", "启动 包.工作(...更多)\n"] {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "{errors:?}");
+            let ast_err = compile_program(&program).expect_err("AST 直降应拒绝 Spawn Spread");
+            let hir = lower_program(&program).expect("AST→HIR 应保留 Spread");
+            let hir_err = lower_hir(&hir).expect_err("HIR 后端应拒绝 Spawn Spread");
+            assert_eq!(ast_err, hir_err);
+            assert_eq!(ast_err, "启动 派生协程暂不支持展开实参 ...");
+        }
+
+        let source = "启动 工人()\n";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut hir = lower_program(&program).expect("AST→HIR 应成功");
+        let HirStmt::Spawn { call, .. } = &mut hir.entry[0] else {
+            panic!("首条应为 HirStmt::Spawn");
+        };
+        **call = HirExpr::Ident {
+            name: "工人".to_string(),
+            pos: fan_ast::Position::new(1, 4),
+        };
+        let err = lower_hir(&hir).expect_err("非调用内部 HIR 应失败");
+        assert_eq!(err, "启动 后必须是函数调用");
     }
 }
