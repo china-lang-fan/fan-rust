@@ -14,9 +14,10 @@
 //!   字面量、展开与多目标声明/赋值、标识符目标的复合赋值与自增自减；另承载原生绑定
 //!   （`定义 原生("...") 函数`）、顶层可见性/公开导出（`公开`）、模块导入
 //!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
-//!   （`HirMixfix`，定义与调用两处承载），以及普通模型声明与 Composite 字面量。
-//!   字段/下标目标的读改写、插值字符串、模型方法/嵌入/native 契约、
-//!   类型转换及其余构造仍由降级器 fail-fast 拒绝。
+//!   （`HirMixfix`，定义与调用两处承载）、普通模型声明与 Composite 字面量，
+//!   以及普通模型方法与 `自己` 接收者。字段/下标目标的读改写、插值字符串、
+//!   扩展方法/模型嵌入/native 契约/方法标签、类型转换及其余构造仍由降级器
+//!   fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -29,18 +30,20 @@ pub struct HirProgram {
     pub functions: Vec<HirFunction>,
     /// 顶层普通模型集合，按源码声明顺序排列。
     pub classes: Vec<HirClass>,
+    /// 顶层普通模型方法集合，按源码声明顺序排列。
+    pub methods: Vec<HirMethod>,
     /// 公开导出的顶层绑定名，按源码首次出现顺序去重。
     pub exports: Vec<String>,
     /// 公开原生别名：(凡语函数名, Runtime 原生 spec 名)，按首次出现顺序。
     pub native_exports: Vec<(String, String)>,
     /// 静态导入路径（去重、按首次出现顺序），对齐 ModuleChunk.imports，不含别名。
     pub imports: Vec<String>,
-    /// 顶层声明的源码顺序视图：函数（按名引用 `functions`）与入口语句交错排列，
-    /// 供后端按源码顺序内联函数绑定与导入等带效果语句，避免函数被统一前置。
+    /// 顶层声明的源码顺序视图：函数、模型、方法与入口语句交错排列，
+    /// 供后端按源码顺序内联函数/方法绑定与导入等带效果语句，避免声明被统一前置。
     pub top_order: Vec<HirTopItem>,
 }
 
-/// 顶层声明顺序项：函数/模型分别引用 `functions`/`classes` 中的对应项，
+/// 顶层声明顺序项：函数/模型/方法分别引用对应向量中的项，
 /// 入口语句以索引引用 [`HirProgram::entry`] 中的语句（按推入顺序）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirTopItem {
@@ -59,6 +62,11 @@ pub enum HirTopItem {
     Class {
         /// 在 `HirProgram.classes` 中的下标；不是后端类表索引。
         class_index: usize,
+    },
+    /// 顶层普通模型方法声明，以 `HirProgram.methods` 下标引用对应方法。
+    Method {
+        /// 在 `HirProgram.methods` 中的下标；不是后端函数表或方法表索引。
+        method_index: usize,
     },
     /// 一条模块入口语句（导入、顶层变量声明、表达式/赋值/返回等），承载其在 entry 的索引。
     Entry(usize),
@@ -100,6 +108,20 @@ pub struct HirClass {
     pub visibility: HirVisibility,
     /// 模型声明位置。
     pub pos: Position,
+}
+
+/// 一个普通模型方法声明；方法名与可见性分别保存在 `function.name` 和
+/// `function.visibility`，形参仍按源码顺序保留（可能含显式首个接收者）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirMethod {
+    /// 所属模型名。
+    pub class_name: String,
+    /// 接收者名（通常为 `自己`）。
+    pub receiver_name: String,
+    /// `MethodDef` 语句起始位置；`function.pos` 保留函数字面量位置。
+    pub pos: Position,
+    /// 方法函数体、形参、返回类型与可见性。
+    pub function: HirFunction,
 }
 
 /// Composite 字面量中的一个具名字段初始化项。

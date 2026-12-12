@@ -14,7 +14,9 @@
 
 use fan_hir::{HirExpr, HirProgram, HirStmt, HirSwitchKind};
 
-use crate::chunk::{Arity, ChunkBuilder, ClassChunk, FunctionChunk, MixfixChunk, ModuleChunk};
+use crate::chunk::{
+    Arity, ChunkBuilder, ClassChunk, FunctionChunk, MethodChunk, MixfixChunk, ModuleChunk,
+};
 use crate::compiler::scope::ScopeTracker;
 use crate::opcode::{
     Opcode, FOR_NO_INDEX_SLOT, FOR_TAG_ARRAY, FOR_TAG_DICT, FOR_TAG_DYNAMIC, FOR_TAG_STRING,
@@ -28,7 +30,7 @@ pub type HirLowerResult<T> = Result<T, String>;
 
 /// 把一份 HIR 程序降级为模块字节码块。
 pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
-    let mut functions = Vec::with_capacity(program.functions.len());
+    let mut functions = Vec::with_capacity(program.functions.len() + program.methods.len());
     let mut classes = Vec::with_capacity(program.classes.len());
     let mut entry = ChunkBuilder::new();
     let mut root_scope = ScopeTracker::new();
@@ -46,36 +48,112 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     // 模块级分段调用段结构表，跨全部函数共享，MixfixCall 以索引引用（对齐老编译器）。
     let mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>> = Rc::new(RefCell::new(Vec::new()));
 
-    // 先编译各普通函数体（函数表顺序即声明顺序，MakeClosure 以索引引用）。
-    // native 函数跳过，不占函数表索引。
-    for func in &program.functions {
-        if func.native.is_some() {
-            continue;
+    // 第一遍按 top_order 的源码交错顺序编译普通函数与方法，共享同一个函数表。
+    // 两个映射均使用 HIR 向量下标而非名字，避免同名分段函数或方法造成冲突。
+    let mut function_index = vec![None; program.functions.len()];
+    let mut method_function_index = vec![None; program.methods.len()];
+    let mut seen_functions = vec![false; program.functions.len()];
+    let mut seen_methods = vec![false; program.methods.len()];
+    let mut seen_classes = vec![false; program.classes.len()];
+    let mut seen_entries = vec![false; program.entry.len()];
+
+    for item in &program.top_order {
+        match item {
+            fan_hir::HirTopItem::Function { func_index, .. } => {
+                let func = program.functions.get(*func_index).ok_or_else(|| {
+                    format!("top_order 的函数下标 {func_index} 超出 functions 范围")
+                })?;
+                if seen_functions[*func_index] {
+                    return Err(format!("top_order 重复引用函数下标 {func_index}"));
+                }
+                seen_functions[*func_index] = true;
+                if func.native.is_some() {
+                    continue;
+                }
+                let chunk =
+                    compile_function(func, None, &native_aliases, Rc::clone(&mixfix_calls))?;
+                let index = functions.len() as u16;
+                functions.push(chunk);
+                function_index[*func_index] = Some(index);
+            }
+            fan_hir::HirTopItem::Method { method_index } => {
+                let method = program.methods.get(*method_index).ok_or_else(|| {
+                    format!("top_order 的方法下标 {method_index} 超出 methods 范围")
+                })?;
+                if seen_methods[*method_index] {
+                    return Err(format!("top_order 重复引用方法下标 {method_index}"));
+                }
+                seen_methods[*method_index] = true;
+                let chunk = compile_function(
+                    &method.function,
+                    Some(method),
+                    &native_aliases,
+                    Rc::clone(&mixfix_calls),
+                )?;
+                let index = functions.len() as u16;
+                functions.push(chunk);
+                method_function_index[*method_index] = Some(index);
+            }
+            fan_hir::HirTopItem::Class { class_index } => {
+                if *class_index >= seen_classes.len() {
+                    return Err(format!(
+                        "top_order 的模型下标 {class_index} 超出 classes 范围"
+                    ));
+                }
+                if seen_classes[*class_index] {
+                    return Err(format!("top_order 重复引用模型下标 {class_index}"));
+                }
+                seen_classes[*class_index] = true;
+            }
+            fan_hir::HirTopItem::Entry(index) => {
+                if *index >= seen_entries.len() {
+                    return Err(format!("top_order 的 entry 下标 {index} 超出 entry 范围"));
+                }
+                if seen_entries[*index] {
+                    return Err(format!("top_order 重复引用 entry 下标 {index}"));
+                }
+                seen_entries[*index] = true;
+            }
         }
-        let chunk = compile_function(func, &native_aliases, Rc::clone(&mixfix_calls))?;
-        functions.push(chunk);
     }
 
-    // 建立 program.functions 下标 → 函数表索引（仅普通函数占表项；native 不进表，记 None）。
-    // 用位置而非名字映射，规避同根分段重载声明名相同导致的 HashMap 键冲突。
-    let mut function_index: Vec<Option<u16>> = Vec::with_capacity(program.functions.len());
-    let mut next_index: u16 = 0;
-    for func in &program.functions {
-        if func.native.is_some() {
-            function_index.push(None);
-        } else {
-            function_index.push(Some(next_index));
-            next_index += 1;
+    for (index, seen) in seen_functions.iter().enumerate() {
+        if !seen {
+            return Err(format!("functions[{index}] 未在 top_order 中登记"));
+        }
+    }
+    for (index, seen) in seen_methods.iter().enumerate() {
+        if !seen {
+            return Err(format!("methods[{index}] 未在 top_order 中登记"));
+        }
+    }
+    for (index, seen) in seen_classes.iter().enumerate() {
+        if !seen {
+            return Err(format!("classes[{index}] 未在 top_order 中登记"));
+        }
+    }
+    for (index, seen) in seen_entries.iter().enumerate() {
+        if !seen {
+            return Err(format!("entry[{index}] 未在 top_order 中登记"));
         }
     }
 
-    // 模块入口按顶层源码顺序（top_order）内联：函数发 MakeClosure 绑定，native 仅占槽，
-    // 入口语句（导入/顶层变量/表达式等）按其 entry 索引降级。与 AST 直降的源码顺序一致。
-    //
-    // 槽位对齐 AST 直降的函数提升：先预扫描让全部顶层函数（含 native）在根作用域占槽，
-    // 导入/顶层变量再续号；后续 declare_or_reuse_root 复用这些预占槽而非重新分配。
+    // 槽位对齐 AST 直降的函数提升：先预扫描让全部顶层普通函数（含 native）在根作用域
+    // 占槽，导入/顶层变量再续号；方法名不占模块根槽。
     for func in &program.functions {
         root_scope.declare_or_reuse_root(&func.name);
+    }
+
+    let mut methods = Vec::with_capacity(program.methods.len());
+    for (index, method) in program.methods.iter().enumerate() {
+        let function_index =
+            method_function_index[index].expect("已确认每个方法均在 top_order 中登记并编译");
+        methods.push(MethodChunk {
+            class_name: method.class_name.clone(),
+            method_name: method.function.name.clone(),
+            function_index,
+            primitive: false,
+        });
     }
 
     let mut ctx = LowerCtx::new(true, native_aliases, Rc::clone(&mixfix_calls));
@@ -120,6 +198,13 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                 let slot = root_scope.declare_or_reuse_root(&class.name);
                 entry.emit(Opcode::StoreLocal(slot));
             }
+            fan_hir::HirTopItem::Method { method_index } => {
+                let function_index = method_function_index[*method_index]
+                    .expect("已确认方法在第一遍编译并取得函数表索引");
+                // 与 AST 直降一致：方法闭包只用于捕获/方法表关联，不绑定模块槽，随即丢弃。
+                entry.emit(Opcode::MakeClosure(function_index));
+                entry.emit(Opcode::Pop);
+            }
             fan_hir::HirTopItem::Entry(index) => {
                 let stmt = program
                     .entry
@@ -139,6 +224,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         entry: entry.build(),
         functions,
         classes,
+        methods,
         top_slots,
         exports: program.exports.clone(),
         native_exports: program.native_exports.clone(),
@@ -148,21 +234,40 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     })
 }
 
-/// 编译单个 HIR 函数为 FunctionChunk。
+/// 编译单个 HIR 函数为 FunctionChunk；`method` 为 Some 时额外前置接收者槽。
 fn compile_function(
     func: &fan_hir::HirFunction,
+    method: Option<&fan_hir::HirMethod>,
     native_aliases: &std::collections::HashMap<String, String>,
     mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
 ) -> HirLowerResult<FunctionChunk> {
+    if method.is_some() && (func.native.is_some() || func.mixfix.is_some()) {
+        return Err("方法不能是 native 或分段函数".to_string());
+    }
+
     let mut builder = ChunkBuilder::new();
     let mut scope = ScopeTracker::new();
 
-    // 参数前置占槽：固定参数按 0..fixed 顺序，可变参数落末槽（与老编译器一致）。
-    let fixed_count = func.params.iter().filter(|p| !p.variadic).count();
-    let mut fixed_index: u16 = 0;
-    for param in &func.params {
+    // 显式首参接收者复用槽 0，不占调用实参位；否则保留全部原参数并隐式前置接收者。
+    let explicit_self = method
+        .and_then(|m| func.params.first().map(|p| p.name == m.receiver_name))
+        .unwrap_or(false);
+    let body_params: Vec<&fan_hir::HirParam> = if explicit_self {
+        func.params.iter().skip(1).collect()
+    } else {
+        func.params.iter().collect()
+    };
+    let receiver_name = method.map(|m| m.receiver_name.as_str());
+    let offset = usize::from(receiver_name.is_some());
+
+    // 参数前置占槽：普通函数从 0 开始；方法槽 0 固定给接收者，其余参数从 1 开始。
+    if let Some(name) = receiver_name {
+        scope.declare_at(name, 0);
+    }
+    let mut fixed_index = offset as u16;
+    for param in &body_params {
         if param.variadic {
-            let slot = func.params.len() as u16 - 1;
+            let slot = (offset + body_params.len() - 1) as u16;
             scope.declare_at(&param.name, slot);
         } else {
             scope.declare_at(&param.name, fixed_index);
@@ -170,13 +275,13 @@ fn compile_function(
         }
     }
 
-    // 默认值序言：与 AST 直降 compile_function_literal 逐条同构。对每个带默认值参数，
-    // 在实参不足（argc <= idx）时求值默认表达式写回槽位；Dup/双 Pop 维持两路径栈平衡。
+    // 默认值序言：与 AST 直降逐条同构。方法的 argc 比较与槽位均因接收者偏移 1。
     let mut ctx = LowerCtx::new(false, native_aliases.clone(), mixfix_calls);
-    for (idx, param) in func.params.iter().enumerate() {
+    for (body_index, param) in body_params.iter().enumerate() {
         if let Some(default) = &param.default {
+            let arg_index = offset + body_index;
             builder.emit(Opcode::ArgCount);
-            let idx_const = builder.add_constant(ConstValue::Int(idx as i64));
+            let idx_const = builder.add_constant(ConstValue::Int(arg_index as i64));
             builder.emit(Opcode::Const(idx_const));
             let op = builder.add_constant(ConstValue::Str("小于等于".to_string()));
             builder.emit(Opcode::BinOp(op));
@@ -185,9 +290,9 @@ fn compile_function(
             builder.emit(Opcode::Pop); // 缺省路径：弹出比较值副本
             ctx.lower_expr(default, &mut builder, &mut scope)?;
             let slot = if param.variadic {
-                func.params.len() as u16 - 1
+                (offset + body_params.len() - 1) as u16
             } else {
-                idx as u16
+                arg_index as u16
             };
             builder.emit(Opcode::StoreLocal(slot));
             builder.patch_jump(skip_default);
@@ -205,30 +310,48 @@ fn compile_function(
     builder.emit(Opcode::Return);
 
     // 分段函数：段结构写入 FunctionChunk.mixfix（signature 留空，与调用侧/老调用臂一致）。
-    let mixfix = func.mixfix.as_ref().map(|m| MixfixChunk {
-        root: m.root.clone(),
-        segments: m.segments.clone(),
-        connectors: m.connectors.clone(),
-        group_sizes: m.group_sizes.clone(),
-        signature: String::new(),
-    });
-
-    // FunctionChunk.name 对齐 AST 直降：分段函数取各段名拼接（不含连接词），普通用声明名。
-    // 注意：模块入口的槽位绑定仍用源码声明名 func.name（含连接词），与此处函数表名不同。
-    let chunk_name = match &func.mixfix {
-        Some(m) => m.segments.join(""),
-        None => func.name.clone(),
+    let mixfix = if method.is_some() {
+        None
+    } else {
+        func.mixfix.as_ref().map(|m| MixfixChunk {
+            root: m.root.clone(),
+            segments: m.segments.clone(),
+            connectors: m.connectors.clone(),
+            group_sizes: m.group_sizes.clone(),
+            signature: String::new(),
+        })
     };
+
+    // 普通函数名对齐 AST 直降：分段函数取各段名拼接；方法使用 `类名#方法名`。
+    let chunk_name = if let Some(method) = method {
+        format!("{}#{}", method.class_name, func.name)
+    } else {
+        match &func.mixfix {
+            Some(m) => m.segments.join(""),
+            None => func.name.clone(),
+        }
+    };
+
+    let fixed_count = offset + body_params.iter().filter(|p| !p.variadic).count();
+    let mut params = Vec::with_capacity(body_params.len() + offset);
+    let mut param_types = Vec::with_capacity(body_params.len() + offset);
+    if let Some(receiver_name) = receiver_name {
+        params.push(receiver_name.to_string());
+        // 接收者未标注类型（any），接口签名比对时不计入显式参数。
+        param_types.push(String::new());
+    }
+    params.extend(body_params.iter().map(|p| p.name.clone()));
+    param_types.extend(body_params.iter().map(|p| p.type_name.clone()));
 
     Ok(FunctionChunk {
         name: chunk_name,
         arity: Arity {
             fixed: fixed_count,
-            variadic: func.params.iter().any(|p| p.variadic),
-            optional: func.params.iter().filter(|p| p.default.is_some()).count(),
+            variadic: body_params.iter().any(|p| p.variadic),
+            optional: body_params.iter().filter(|p| p.default.is_some()).count(),
         },
-        params: func.params.iter().map(|p| p.name.clone()).collect(),
-        param_types: func.params.iter().map(|p| p.type_name.clone()).collect(),
+        params,
+        param_types,
         return_types: func.return_types.clone(),
         body: builder.build(),
         upvalues: Vec::new(),
@@ -1285,8 +1408,9 @@ mod tests {
             );
         }
 
-        // 模型元数据完整比较：字段顺序、嵌入、native 名和字段 alias 均不可丢失。
+        // 模型与方法元数据完整比较；methods 中的 function_index 同时锁定混合函数表顺序。
         assert_eq!(ast_chunk.classes, hir_chunk.classes, "classes 元数据不一致");
+        assert_eq!(ast_chunk.methods, hir_chunk.methods, "methods 元数据不一致");
 
         // 顶层槽位与导出一致。
         assert_eq!(ast_chunk.top_slots, hir_chunk.top_slots, "top_slots 不一致");
@@ -2846,6 +2970,174 @@ mod tests {
     }
 
     #[test]
+    fn 方法接收者字段写入与函数表交错对拍() {
+        let source = "\
+定义 函数 甲()
+    返回 空
+结束
+定义 原生(\"print\") 函数 记录(任意 值)
+    返回 空
+结束
+模型 计数器
+    公开 属性 整数 次数
+结束
+定义 计数器 的 方法 累加(整数 增量) -> 整数
+    自己.次数 = 自己.次数 加 增量
+    返回 自己.次数
+结束
+定义 函数 乙()
+    返回 空
+结束
+变量 c = 计数器{次数: 1}
+c.累加(2)
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(chunk.functions.len(), 3, "native 不占函数表");
+        assert_eq!(chunk.functions[0].name, "甲");
+        assert_eq!(chunk.functions[1].name, "计数器#累加");
+        assert_eq!(chunk.functions[2].name, "乙");
+        assert_eq!(chunk.methods.len(), 1);
+        assert_eq!(chunk.methods[0].class_name, "计数器");
+        assert_eq!(chunk.methods[0].method_name, "累加");
+        assert_eq!(chunk.methods[0].function_index, 1);
+        assert!(!chunk.methods[0].primitive);
+
+        let method = &chunk.functions[1];
+        assert_eq!(method.params, vec!["自己", "增量"]);
+        assert_eq!(method.param_types, vec!["", "整数"]);
+        assert_eq!(method.return_types, vec!["整数"]);
+        assert_eq!(method.arity.fixed, 2);
+        assert_eq!(method.mixfix, None);
+
+        // 方法声明入口是 MakeClosure + Pop，不以方法名占模块根槽。
+        let entry_ops = op_texts(&chunk.entry);
+        assert!(
+            entry_ops
+                .windows(2)
+                .any(|pair| pair[0] == "MAKE_CLOSURE fn[1]" && pair[1] == "Pop"),
+            "入口缺少方法闭包登记序列：{entry_ops:?}"
+        );
+        assert!(
+            !chunk.top_slots.iter().any(|(name, _)| name == "累加"),
+            "方法名不应占 root slot：{:?}",
+            chunk.top_slots
+        );
+        for name in ["甲", "记录", "乙", "计数器"] {
+            assert!(
+                chunk
+                    .top_slots
+                    .iter()
+                    .any(|(slot_name, _)| slot_name == name),
+                "top_slots 缺少 {name}：{:?}",
+                chunk.top_slots
+            );
+        }
+    }
+
+    #[test]
+    fn 方法默认值可变参数与公开导出对拍() {
+        let source = "\
+模型 点
+    属性 整数 横
+结束
+定义 点 的 方法 默认偏移(任意 自己, 整数 增量 = 2) -> 整数
+    返回 自己.横 加 增量
+结束
+定义 点 的 方法 收集(整数... 项)
+    返回 项
+结束
+定义 点 的 公开 方法 内公开()
+    返回 空
+结束
+公开 定义 点 的 方法 外公开()
+    返回 空
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(chunk.methods.len(), 4);
+        assert_eq!(chunk.exports, vec!["外公开".to_string()]);
+
+        let default_method = &chunk.functions[0];
+        assert_eq!(default_method.name, "点#默认偏移");
+        assert_eq!(default_method.params, vec!["自己", "增量"]);
+        assert_eq!(default_method.param_types, vec!["", "整数"]);
+        assert_eq!(default_method.return_types, vec!["整数"]);
+        assert_eq!(
+            default_method.arity,
+            crate::chunk::Arity {
+                fixed: 2,
+                variadic: false,
+                optional: 1,
+            }
+        );
+
+        let variadic_method = &chunk.functions[1];
+        assert_eq!(variadic_method.name, "点#收集");
+        assert_eq!(variadic_method.params, vec!["自己", "项"]);
+        assert_eq!(variadic_method.param_types, vec!["", "整数"]);
+        assert_eq!(
+            variadic_method.arity,
+            crate::chunk::Arity {
+                fixed: 1,
+                variadic: true,
+                optional: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn 非法方法顶层引用明确报错() {
+        let source = "\
+模型 点
+结束
+定义 点 的 方法 计算()
+    返回 1
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+
+        let mut duplicate = hir.clone();
+        let method_item = duplicate
+            .top_order
+            .iter()
+            .find(|item| matches!(item, fan_hir::HirTopItem::Method { .. }))
+            .cloned()
+            .expect("top_order 应含方法");
+        duplicate.top_order.push(method_item);
+        let err = lower_hir(&duplicate).expect_err("重复方法引用应失败");
+        assert!(err.contains("重复引用方法下标"), "实际错误：{err}");
+
+        let mut out_of_range = hir.clone();
+        out_of_range
+            .top_order
+            .push(fan_hir::HirTopItem::Method { method_index: 99 });
+        let err = lower_hir(&out_of_range).expect_err("越界方法引用应失败");
+        assert!(err.contains("超出 methods 范围"), "实际错误：{err}");
+
+        let mut missing = hir;
+        let position = missing
+            .top_order
+            .iter()
+            .position(|item| matches!(item, fan_hir::HirTopItem::Method { .. }))
+            .expect("top_order 应含方法");
+        missing.top_order.remove(position);
+        let err = lower_hir(&missing).expect_err("遗漏方法登记应失败");
+        assert!(err.contains("未在 top_order 中登记"), "实际错误：{err}");
+    }
+
+    #[test]
     #[should_panic(expected = "classes 元数据不一致")]
     fn classes字段顺序差异不会被指令对拍漏掉() {
         let source = "\
@@ -2860,6 +3152,25 @@ mod tests {
         let hir = lower_program(&program).expect("AST→HIR 应成功");
         let mut hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
         hir_chunk.classes[0].fields.reverse();
+        assert_chunks_parity(ast_chunk, hir_chunk);
+    }
+
+    #[test]
+    #[should_panic(expected = "methods 元数据不一致")]
+    fn methods函数索引差异不会被指令对拍漏掉() {
+        let source = "\
+模型 点
+结束
+定义 点 的 方法 计算()
+    返回 1
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let mut hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        hir_chunk.methods[0].function_index += 1;
         assert_chunks_parity(ast_chunk, hir_chunk);
     }
 }

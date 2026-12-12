@@ -31,7 +31,7 @@ pub mod version;
 pub use error::LowerError;
 pub use lower::{lower_program, LowerResult};
 pub use node::{
-    HirBranch, HirClass, HirCompositeField, HirExpr, HirField, HirFunction, HirMixfix,
+    HirBranch, HirClass, HirCompositeField, HirExpr, HirField, HirFunction, HirMethod, HirMixfix,
     HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind, HirTopItem,
     HirVisibility,
 };
@@ -51,9 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn 初始版本为零点十四() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 14));
-        assert_eq!(HIR_VERSION.to_string(), "0.14");
+    fn 初始版本为零点十五() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 15));
+        assert_eq!(HIR_VERSION.to_string(), "0.15");
     }
 
     #[test]
@@ -1448,5 +1448,153 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn 普通方法保留接收者原形参默认值与返回类型() {
+        let source = "\
+模型 点
+    属性 整数 横
+结束
+定义 点 的 方法 平移(任意 自己, 整数 增量 = 2) -> 整数
+    自己.横 = 自己.横 加 增量
+    返回 自己.横
+结束
+定义 点 的 方法 求和(整数... 项) -> 整数
+    返回 0
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.methods.len(), 2);
+        let method = &hir.methods[0];
+        assert_eq!(method.class_name, "点");
+        assert_eq!(method.receiver_name, "自己");
+        assert_eq!(method.pos.line, 4);
+        assert_eq!(method.function.name, "平移");
+        assert_eq!(method.function.visibility, HirVisibility::File);
+        assert_eq!(method.function.return_types, vec!["整数".to_string()]);
+        assert_eq!(method.function.params.len(), 2);
+        assert_eq!(method.function.params[0].name, "自己");
+        // `任意` 与未标注类型在 AST DeclType 中均为空串。
+        assert_eq!(method.function.params[0].type_name, "");
+        assert!(method.function.params[0].default.is_none());
+        assert_eq!(method.function.params[1].name, "增量");
+        assert_eq!(method.function.params[1].type_name, "整数");
+        assert!(method.function.params[1].default.is_some());
+        assert_eq!(method.function.body.len(), 2);
+
+        let variadic = &hir.methods[1].function.params[0];
+        assert_eq!(variadic.name, "项");
+        assert!(variadic.variadic);
+    }
+
+    #[test]
+    fn 方法顶层顺序与公开导出按包裹形态区分() {
+        let source = "\
+定义 函数 甲()
+    返回 空
+结束
+模型 点
+结束
+定义 点 的 公开 方法 面积() -> 整数
+    返回 1
+结束
+公开 定义 点 的 方法 描述() -> 字符串
+    返回 \"点\"
+结束
+变量 x = 1
+定义 函数 乙()
+    返回 空
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.methods.len(), 2);
+        assert_eq!(hir.exports, vec!["描述".to_string()]);
+        assert_eq!(hir.methods[0].function.visibility, HirVisibility::Public);
+        assert_eq!(hir.methods[1].function.visibility, HirVisibility::Public);
+        assert_eq!(
+            hir.top_order,
+            vec![
+                HirTopItem::Function {
+                    name: "甲".to_string(),
+                    func_index: 0,
+                },
+                HirTopItem::Class { class_index: 0 },
+                HirTopItem::Method { method_index: 0 },
+                HirTopItem::Method { method_index: 1 },
+                HirTopItem::Entry(0),
+                HirTopItem::Function {
+                    name: "乙".to_string(),
+                    func_index: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn 方法切片外形态显式报错() {
+        use fan_ast::stmt::{MethodDef, Stmt, VarDecl};
+
+        fn parse_method(source: &str) -> fan_ast::Program {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "源码应无解析错误：{errors:?}");
+            program
+        }
+
+        fn assert_method_error(program: &fan_ast::Program, expected_what: &str) {
+            let err = lower_program(program).expect_err("切片外方法必须报错");
+            let LowerError::UnsupportedConstruct { what, reason, .. } = err;
+            assert_eq!(what, expected_what);
+            assert!(!reason.is_empty());
+        }
+
+        let primitive = parse_method("定义 字符串 的 方法 感叹()\n    返回 自己\n结束\n");
+        assert_method_error(&primitive, "MethodDef.primitive");
+
+        let mut tagged = parse_method("定义 点 的 方法 计算()\n    返回 1\n结束\n");
+        let Stmt::MethodDef(method) = &mut tagged.statements[0] else {
+            panic!("应为方法");
+        };
+        method.function.tags.push(fan_ast::expr::TagExpr {
+            pos: method.pos,
+            type_name: "标记".to_string(),
+            positional: Vec::new(),
+            named: Vec::new(),
+        });
+        assert_method_error(&tagged, "MethodDef.function.tags");
+
+        let mut native = parse_method("定义 点 的 方法 计算()\n    返回 1\n结束\n");
+        let Stmt::MethodDef(method) = &mut native.statements[0] else {
+            panic!("应为方法");
+        };
+        method.function.native = Some(Box::new(fan_ast::expr::NativeDecl::parse(
+            "codec.echo",
+            method.pos,
+        )));
+        assert_method_error(&native, "MethodDef.function.native");
+
+        let mut segmented = parse_method("定义 点 的 方法 计算()\n    返回 1\n结束\n");
+        let Stmt::MethodDef(method) = &mut segmented.statements[0] else {
+            panic!("应为方法");
+        };
+        method.function.name_segments = vec!["计算".to_string(), "为".to_string()];
+        assert_method_error(&segmented, "MethodDef.function.name_segments");
+
+        // 手工把顶层方法移入函数体，绕过 parser 的顶层限制，验证 lower_stmt 边界。
+        let mut inner = parse_method("定义 点 的 方法 计算()\n    返回 1\n结束\n");
+        let method: MethodDef = match inner.statements.remove(0) {
+            Stmt::MethodDef(method) => method,
+            other => panic!("应为方法，实际 {other:?}"),
+        };
+        let mut outer = parse_method("定义 函数 外层()\n    返回 空\n结束\n");
+        let Stmt::VarDecl(VarDecl {
+            value: Some(fan_ast::Expr::Function(function)),
+            ..
+        }) = &mut outer.statements[0]
+        else {
+            panic!("应为普通函数声明");
+        };
+        function.body.statements.push(Stmt::MethodDef(method));
+        assert_method_error(&outer, "Stmt::MethodDef");
     }
 }

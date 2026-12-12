@@ -1958,4 +1958,110 @@ p.横向
 ";
         assert_eq!(run_hir_execution_parity(source).unwrap(), Object::Nil);
     }
+
+    #[test]
+    fn hir方法读写字段与链式调用执行对拍() {
+        let source = "\
+模型 计数器
+    公开 属性 整数 次数
+结束
+定义 计数器 的 方法 累加(整数 增量)
+    自己.次数 = 自己.次数 加 增量
+    返回 自己
+结束
+定义 计数器 的 方法 读取() -> 整数
+    返回 自己.次数
+结束
+变量 c = 计数器{次数: 0}
+c.累加(5).累加(7).读取()
+";
+        assert_eq!(run_hir_execution_parity(source).unwrap(), Object::Int(12));
+    }
+
+    #[test]
+    fn hir带参构造经初始化写值执行对拍() {
+        let source = "\
+模型 点
+    属性 整数 横
+    属性 整数 纵
+结束
+定义 点 的 方法 初始化(任意 自己, 整数 横, 整数 纵)
+    自己.横 = 横
+    自己.纵 = 纵
+结束
+变量 p = 点(3, 4)
+p.横 加 p.纵
+";
+        assert_eq!(run_hir_execution_parity(source).unwrap(), Object::Int(7));
+    }
+
+    #[test]
+    fn hir无初始化构造传参错误双路径一致() {
+        let source = "\
+模型 空盒
+结束
+空盒(1)
+";
+        let err = run_hir_execution_parity(source).expect_err("无初始化却传参应报错");
+        assert!(
+            err.message.contains("没有 初始化 方法，不应传参"),
+            "实际错误：{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn hir_composite即使存在初始化也不调用它() {
+        let source = "\
+模型 点
+    属性 整数 横
+    属性 整数 纵
+结束
+定义 点 的 方法 初始化(整数 横, 整数 纵)
+    自己.横 = 横
+    自己.纵 = 纵
+结束
+变量 p = 点{横: 3}
+[p.横, p.纵]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![Object::Int(3), Object::Nil])
+        );
+    }
+
+    #[test]
+    fn hir方法默认参数执行对拍() {
+        let source = "\
+模型 点
+    属性 整数 横
+结束
+定义 点 的 方法 偏移(整数 增量 = 2) -> 整数
+    返回 自己.横 加 增量
+结束
+变量 p = 点{横: 5}
+[p.偏移(), p.偏移(4)]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![Object::Int(7), Object::Int(9)])
+        );
+    }
+
+    #[test]
+    fn hir方法可变参数执行对拍() {
+        let source = "\
+模型 收集器
+结束
+定义 收集器 的 方法 收集(整数... 项)
+    返回 项
+结束
+变量 c = 收集器()
+c.收集(1, 2, 3)
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![Object::Int(1), Object::Int(2), Object::Int(3)])
+        );
+    }
 }

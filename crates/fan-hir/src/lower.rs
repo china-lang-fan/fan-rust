@@ -7,13 +7,15 @@
 //! （Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、基础
 //! 字面量（字符串/布尔/空值/小数/字符）、一元运算与标识符自增自减，成员/下标访问、
 //! 方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片字面量、展开与
-//! 多目标声明/赋值、普通模型声明与 Composite；顶层公开（`公开`）绑定与公开原生别名被
-//! 收集进 HirProgram 的 exports/native_exports，顶层导入被承接为 HirStmt::Import 并收集
-//! 静态路径到 imports，模型经 classes/top_order 保留声明顺序。
-//! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类声明、
-//! 模型方法/嵌入/native 契约/标签、非标识符模型 Composite、插值字符串、类型转换、
-//! 隐式接收者调用、非 VarDecl/Class 的 Public 或非 Public 顶层可见性包裹等）
-//! 时返回 [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
+//! 多目标声明/赋值、普通模型声明与 Composite、普通模型方法；顶层公开（`公开`）绑定与
+//! 公开原生别名被收集进 HirProgram 的 exports/native_exports，顶层导入被承接为
+//! HirStmt::Import 并收集静态路径到 imports，模型与方法经 classes/methods/top_order
+//! 保留声明顺序。
+//! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法声明、
+//! 扩展方法、方法标签/native/分段形态、模型嵌入/native 契约/标签、非标识符模型
+//! Composite、插值字符串、类型转换、隐式接收者调用、非 VarDecl/Class/MethodDef 的
+//! Public 或非 Public 顶层可见性包裹等）时返回 [`LowerError::UnsupportedConstruct`]，
+//! fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
 use fan_ast::stmt::{Stmt, Visibility};
@@ -21,9 +23,9 @@ use fan_ast::Program;
 
 use crate::error::LowerError;
 use crate::node::{
-    HirBranch, HirClass, HirCompositeField, HirDictPair, HirExpr, HirField, HirFunction, HirMixfix,
-    HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind, HirTopItem,
-    HirVisibility,
+    HirBranch, HirClass, HirCompositeField, HirDictPair, HirExpr, HirField, HirFunction, HirMethod,
+    HirMixfix, HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind,
+    HirTopItem, HirVisibility,
 };
 
 /// 降级结果别名。
@@ -74,10 +76,19 @@ fn lower_top_level(stmt: &Stmt, hir: &mut HirProgram) -> LowerResult<()> {
                     &mut hir.exports,
                     &mut hir.top_order,
                 ),
+                Stmt::MethodDef(method) => {
+                    lower_top_method(method, hir)?;
+                    // AST 直降在 Visibility 包裹层另行导出 declared_name；方法自身的
+                    // visibility 不会在 compile_method_def 内自动登记 exports。
+                    if !hir.exports.contains(&v.name) {
+                        hir.exports.push(v.name.clone());
+                    }
+                    Ok(())
+                }
                 other => Err(LowerError::unsupported(
                     other.pos(),
                     stmt_name(other),
-                    "可见性包裹内层仅支持 VarDecl（函数/变量声明）或 Class（普通模型）",
+                    "可见性包裹内层仅支持 VarDecl（函数/变量声明）、Class（普通模型）或 MethodDef（模型方法）",
                 )),
             }
         }
@@ -87,6 +98,7 @@ fn lower_top_level(stmt: &Stmt, hir: &mut HirProgram) -> LowerResult<()> {
             &mut hir.exports,
             &mut hir.top_order,
         ),
+        Stmt::MethodDef(method) => lower_top_method(method, hir),
         // 顶层导入：语句进 entry 保序，路径首次出现时进 imports 元数据（去重）。
         Stmt::Import(import) => {
             if !hir.imports.contains(&import.path) {
@@ -174,6 +186,50 @@ fn lower_top_class(
         pos: class.pos,
     });
     top_order.push(HirTopItem::Class { class_index });
+    Ok(())
+}
+
+/// 降级一个顶层普通模型方法。方法名/可见性存入 `HirFunction`，原形参保持不变；
+/// 外层 Visibility 的导出由调用方按 AST 直降规则另行处理。
+fn lower_top_method(method: &fan_ast::stmt::MethodDef, hir: &mut HirProgram) -> LowerResult<()> {
+    if method.primitive {
+        return Err(LowerError::unsupported(
+            method.pos,
+            "MethodDef.primitive",
+            "基本类型/命名类型扩展方法暂未纳入 HIR 普通模型方法档",
+        ));
+    }
+    if !method.function.tags.is_empty() {
+        return Err(LowerError::unsupported(
+            method.pos,
+            "MethodDef.function.tags",
+            "方法标签属演进中的标签分派面，本档暂不支持",
+        ));
+    }
+    if method.function.native.is_some() {
+        return Err(LowerError::unsupported(
+            method.pos,
+            "MethodDef.function.native",
+            "native 只能用于顶层普通函数，不能用于类型方法",
+        ));
+    }
+    if method.function.is_segmented() {
+        return Err(LowerError::unsupported(
+            method.pos,
+            "MethodDef.function.name_segments",
+            "方法不支持分段（mixfix）形态",
+        ));
+    }
+
+    let function = lower_function(&method.method_name, &method.function, method.visibility)?;
+    let method_index = hir.methods.len();
+    hir.methods.push(HirMethod {
+        class_name: method.class_name.clone(),
+        receiver_name: method.receiver_name.clone(),
+        pos: method.pos,
+        function,
+    });
+    hir.top_order.push(HirTopItem::Method { method_index });
     Ok(())
 }
 
@@ -480,6 +536,11 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             class.pos,
             "Stmt::Class",
             "模型声明仅支持模块顶层，函数或块内模型声明暂不支持",
+        )),
+        Stmt::MethodDef(method) => Err(LowerError::unsupported(
+            method.pos,
+            "Stmt::MethodDef",
+            "模型方法仅支持模块顶层，函数或块内方法声明暂不支持",
         )),
         other => Err(LowerError::unsupported(
             other.pos(),
