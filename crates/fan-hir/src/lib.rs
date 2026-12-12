@@ -16,8 +16,9 @@
 //!
 //! ## H1 切片范围
 //!
-//! 当前切片已覆盖顶层函数、普通/成员/间接调用、控制流、模型/方法与 Spawn 等构造。
-//! 仍未承接的 EVOLVING 特性（lambda、Defer、Interface、模型 native 契约等）由降级器显式返回
+//! 当前切片已覆盖顶层函数、普通/成员/间接调用、普通 lambda/嵌套函数、控制流、
+//! 模型/方法与 Spawn 等构造。仍未承接的 EVOLVING 特性（Defer、Interface、
+//! 模型 native 契约等）由降级器显式返回
 //! [`LowerError::UnsupportedConstruct`]，不静默分歧。
 //!
 //! 三套版本号职责平行：语言契约版本管接口稳定性、[`HirVersion`] 管 HIR 结构、
@@ -51,9 +52,9 @@ mod tests {
     }
 
     #[test]
-    fn 当前版本为零点二十四() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 24));
-        assert_eq!(HIR_VERSION.to_string(), "0.24");
+    fn 当前版本为零点二十五() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 25));
+        assert_eq!(HIR_VERSION.to_string(), "0.25");
     }
 
     #[test]
@@ -219,7 +220,7 @@ mod tests {
 
     #[test]
     fn 启动的非法内部调用与未支持实参仍明确报错() {
-        for source in ["启动 名单[0](1)\n", "启动 工人(() => 1)\n"] {
+        for source in ["启动 名单[0](1)\n", "启动 工人(甲 ? 1 : 2)\n"] {
             let (program, errors) = parse_program(source);
             assert!(errors.is_empty(), "{errors:?}");
             let err = lower_program(&program).expect_err("Spawn 非法 callee 或实参应被拒绝");
@@ -759,14 +760,14 @@ mod tests {
     fn 插值表达式内未支持构造仍明确报错() {
         let source = "\
 定义 函数 插值() -> 字符串
-    返回 \"${(x) => x}\"
+    返回 \"${甲 ? 1 : 2}\"
 结束
 ";
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "{errors:?}");
-        let err = lower_program(&program).expect_err("插值中的 lambda 应被拒绝");
+        let err = lower_program(&program).expect_err("插值中的三元表达式应被拒绝");
         let LowerError::UnsupportedConstruct { what, pos, .. } = err;
-        assert_eq!(what, "Expr::Function");
+        assert_eq!(what, "Expr::Ternary");
         assert!(pos.line > 0);
     }
 
@@ -1229,9 +1230,9 @@ mod tests {
     }
 
     #[test]
-    fn 隐式赋值降级为赋值语句() {
-        // 先显式声明 乙，再对同名做无关键字赋值，parser 仍产 VarDecl，
-        // lowerer 据「名字已在本函数声明」语义在 HIR 层标注为 Assign。
+    fn 隐式赋值使用独立节点供后端解析绑定层级() {
+        // 无关键字赋值在 parser 中仍是 VarDecl；HIR 用 ImplicitAssign 保留该形态，
+        // 由后端按「已有 local → upvalue → 新槽」复刻 AST 直降语义。
         let source = "\
 定义 函数 计算()
     变量 乙 = 1
@@ -1242,8 +1243,10 @@ mod tests {
         let hir = lower_src(source);
         let func = &hir.functions[0];
         assert!(matches!(&func.body[0], HirStmt::Let { .. }));
-        // 当前降级器不做符号解析，隐式赋值统一以 Let 呈现（绑定层级留给后端）。
-        assert!(matches!(&func.body[1], HirStmt::Let { name, .. } if name == "乙"));
+        assert!(matches!(
+            &func.body[1],
+            HirStmt::ImplicitAssign { name, .. } if name == "乙"
+        ));
     }
 
     #[test]
@@ -1310,7 +1313,7 @@ mod tests {
             HirExpr::Tuple { elements, .. } if elements.is_empty()
         ));
         assert!(
-            matches!(&body[5], HirStmt::Let { name, value, .. } if name == "a" && matches!(value, HirExpr::Int(1, _)))
+            matches!(&body[5], HirStmt::ImplicitAssign { name, value, .. } if name == "a" && matches!(value, HirExpr::Int(1, _)))
         );
 
         let HirStmt::If { branches, .. } = &body[6] else {
@@ -1410,11 +1413,11 @@ mod tests {
 
     #[test]
     fn through内部未支持构造仍明确报错() {
-        let source = "变量 坏 = 通过 工具 加倍(() => 1)\n";
+        let source = "变量 坏 = 通过 工具 加倍(甲 ? 1 : 2)\n";
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "{errors:?}");
         let err = lower_program(&program).expect_err("Through 内的未支持实参不应被跳过");
-        assert!(format!("{err}").contains("Expr::Function"), "实际：{err}");
+        assert!(format!("{err}").contains("Expr::Ternary"), "实际：{err}");
     }
 
     #[test]
@@ -1504,15 +1507,15 @@ mod tests {
 
     #[test]
     fn 隐式接收者的未支持子表达式仍明确报错() {
-        for source in ["包 算(() => 1)\n", "(() => 1) 算(2)\n"] {
+        for source in ["包 算(甲 ? 1 : 2)\n", "(甲 ? 1 : 2) 算(2)\n"] {
             let (program, errors) = parse_program(source);
             assert!(errors.is_empty(), "测试源码应无解析错误：{errors:?}");
-            let err = lower_program(&program).expect_err("未支持的函数字面量不应被递归跳过");
+            let err = lower_program(&program).expect_err("未支持的三元表达式不应被递归跳过");
             assert!(
                 matches!(err, LowerError::UnsupportedConstruct { .. }),
                 "实际：{err:?}"
             );
-            assert!(format!("{err}").contains("Expr::Function"), "实际：{err}");
+            assert!(format!("{err}").contains("Expr::Ternary"), "实际：{err}");
         }
     }
 
@@ -2353,5 +2356,174 @@ mod tests {
         };
         function.body.statements.push(Stmt::MethodDef(method));
         assert_method_error(&outer, "Stmt::MethodDef");
+    }
+
+    #[test]
+    fn 函数表达式递归保留签名默认值与位置且不进入顶层表() {
+        let source = "\
+定义 函数 外层(整数 基数)
+    变量 翻倍 = (整数 x) => x 乘 基数
+    变量 取默认 = 函数(整数 x = 3)
+        返回 x 加 基数
+    结束
+    返回 翻倍(21)
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.functions.len(), 1, "只有外层函数进入顶层函数表");
+        assert_eq!(hir.top_order.len(), 1);
+        let outer = &hir.functions[0];
+        assert_eq!(outer.body.len(), 3);
+
+        let HirStmt::Let { name, value, .. } = &outer.body[0] else {
+            panic!("首条应为翻倍局部声明");
+        };
+        assert_eq!(name, "翻倍");
+        let HirExpr::Function { function, pos } = value else {
+            panic!("初值应为函数表达式");
+        };
+        assert_eq!(function.name, "");
+        assert_eq!(function.params.len(), 1);
+        assert_eq!(function.params[0].name, "x");
+        assert_eq!(function.params[0].type_name, "整数");
+        assert_eq!(function.params[0].default, None);
+        assert_eq!(function.body.len(), 1, "箭头表达式体应降级为 Return");
+        assert_eq!(function.pos, *pos);
+        assert!(pos.line > 0 && pos.column > 0);
+
+        let HirStmt::Let {
+            value: default_value,
+            ..
+        } = &outer.body[1]
+        else {
+            panic!("第二条应为默认参数函数声明");
+        };
+        let HirExpr::Function {
+            function: default_func,
+            ..
+        } = default_value
+        else {
+            panic!("初值应为匿名函数");
+        };
+        let default = default_func.params[0]
+            .default
+            .as_ref()
+            .expect("应保留默认值");
+        assert!(matches!(default.as_ref(), HirExpr::Int(3, _)));
+        assert_eq!(default_func.return_types, Vec::<String>::new());
+        assert_eq!(default_func.body.len(), 1);
+
+        let debug = format!("{hir:?}");
+        assert!(!debug.contains("MakeClosure"));
+        assert!(!debug.contains("UpvalueDesc"));
+        assert!(!debug.contains("LoadLocal"));
+    }
+
+    #[test]
+    fn 局部具名函数保留名字和局部声明位置() {
+        let source = "\
+定义 函数 外层()
+    函数 增加()
+        返回 1
+    结束
+    返回 增加()
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.functions.len(), 1);
+        let HirStmt::ImplicitAssign { name, value, pos } = &hir.functions[0].body[0] else {
+            panic!("无关键字的局部具名函数应表示为 ImplicitAssign + Function");
+        };
+        assert_eq!(name, "增加");
+        assert!(pos.line > 0);
+        let HirExpr::Function { function, .. } = value else {
+            panic!("局部声明初值应为函数表达式");
+        };
+        assert_eq!(function.name, "增加");
+        assert!(function.mixfix.is_none());
+        assert_eq!(function.body.len(), 1);
+        assert!(matches!(&hir.functions[0].body[1], HirStmt::Return(_, _)));
+    }
+
+    #[test]
+    fn 函数表达式的标签native分段及函数体defer明确报错() {
+        use fan_ast::stmt::{Stmt, VarDecl};
+
+        fn parse_outer() -> fan_ast::Program {
+            let source = "\
+定义 函数 外层()
+    函数 内层()
+        返回 1
+    结束
+    返回 内层()
+结束
+";
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "{errors:?}");
+            program
+        }
+
+        fn inner_function(program: &mut fan_ast::Program) -> &mut fan_ast::expr::FunctionLit {
+            let Stmt::VarDecl(VarDecl {
+                value: Some(fan_ast::Expr::Function(outer)),
+                ..
+            }) = &mut program.statements[0]
+            else {
+                panic!("应为外层函数");
+            };
+            let Stmt::VarDecl(VarDecl {
+                value: Some(fan_ast::Expr::Function(inner)),
+                ..
+            }) = &mut outer.body.statements[0]
+            else {
+                panic!("应为内层函数");
+            };
+            inner
+        }
+
+        for case in ["tags", "native", "segmented"] {
+            let mut program = parse_outer();
+            let pos = {
+                let function = inner_function(&mut program);
+                match case {
+                    "tags" => function.tags.push(fan_ast::expr::TagExpr {
+                        pos: function.pos,
+                        type_name: "标记".to_string(),
+                        positional: Vec::new(),
+                        named: Vec::new(),
+                    }),
+                    "native" => {
+                        function.native = Some(Box::new(fan_ast::expr::NativeDecl::parse(
+                            "codec.echo",
+                            function.pos,
+                        )));
+                    }
+                    "segmented" => {
+                        function.name_segments = vec!["内层".to_string(), "为".to_string()]
+                    }
+                    _ => unreachable!(),
+                }
+                function.pos
+            };
+            let err = lower_program(&program).expect_err("不支持的函数表达式形态应失败");
+            let LowerError::UnsupportedConstruct {
+                what, pos: err_pos, ..
+            } = err;
+            assert_eq!(what, "Expr::Function");
+            assert_eq!(err_pos, pos);
+        }
+
+        let defer_source = "\
+定义 函数 外层()
+    变量 f = 函数()
+        稍后 清理()
+    结束
+    返回 f
+结束
+";
+        let (program, errors) = parse_program(defer_source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let err = lower_program(&program).expect_err("嵌套函数体中的 Defer 应继续拒绝");
+        assert!(format!("{err}").contains("Stmt::Defer"), "实际：{err}");
     }
 }

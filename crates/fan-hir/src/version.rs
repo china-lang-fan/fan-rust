@@ -78,4 +78,7 @@ impl std::fmt::Display for HirVersion {
 ///   分别保留表达式位置和独立语句的内部调用，major 不变。
 /// - `0.24`（普通间接调用档）：minor 追加 HirExpr::IndirectCall，
 ///   递归保留非标识符/非成员 callee 与实参，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 24);
+/// - `0.25`（函数表达式与闭包档）：minor 追加 HirExpr::Function 与
+///   HirStmt::ImplicitAssign；前者递归承载嵌套函数签名与函数体，后者保留
+///   无关键字 VarDecl 的赋值语义，均不携带后端槽位或捕获信息，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 25);

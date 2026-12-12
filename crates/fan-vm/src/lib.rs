@@ -2559,4 +2559,117 @@ c.收集(1, 2, 3)
         );
         assert_eq!(run_hir_execution_parity(&source).unwrap(), Object::Int(42));
     }
+
+    #[test]
+    fn hir函数字面量回调与map_filter_reduce形态执行对拍() {
+        let source = "\
+定义 函数 映射(数组 列表, 任意 变换)
+    变量 结果 = []
+    遍历 列表 中的 项
+        结果 = 结果 加 [变换(项)]
+    结束
+    返回 结果
+结束
+定义 函数 过滤(数组 列表, 任意 谓词)
+    变量 结果 = []
+    遍历 列表 中的 项
+        如果 谓词(项) 那么
+            结果 = 结果 加 [项]
+        结束
+    结束
+    返回 结果
+结束
+定义 函数 归约(数组 列表, 任意 累积, 任意 初始值)
+    变量 结果 = 初始值
+    遍历 列表 中的 项
+        结果 = 累积(结果, 项)
+    结束
+    返回 结果
+结束
+变量 名单 = [1, 2, 3, 4]
+变量 翻倍 = (整数 x) => x 乘 2
+变量 大于二 = (整数 x) => x 大于 2
+变量 求和 = (整数 a, 整数 b) => a 加 b
+变量 映射结果 = 映射(名单, 翻倍)
+变量 过滤结果 = 过滤(名单, 大于二)
+变量 归约结果 = 归约(名单, 求和, 0)
+变量 加法器 = (整数 基) => (整数 x) => x 加 基
+[映射结果, 过滤结果, 归约结果, 加法器(10)(5)]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::array(vec![
+                    Object::Int(2),
+                    Object::Int(4),
+                    Object::Int(6),
+                    Object::Int(8)
+                ]),
+                Object::array(vec![Object::Int(3), Object::Int(4)]),
+                Object::Int(10),
+                Object::Int(15),
+            ])
+        );
+    }
+
+    #[test]
+    fn hir多个闭包共享捕获并在返回后读写执行对拍() {
+        let source = "\
+定义 函数 造计数器()
+    变量 数 = 0
+    函数 增加()
+        数 = 数 加 1
+        返回 数
+    结束
+    函数 读取()
+        返回 数
+    结束
+    返回 [增加, 读取]
+结束
+变量 闭包组 = 造计数器()
+变量 增加 = 闭包组[0]
+变量 读取 = 闭包组[1]
+变量 一 = 增加()
+变量 二 = 增加()
+变量 甲 = 读取()
+变量 三 = 增加()
+[一, 二, 三, 甲, 读取()]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::Int(1),
+                Object::Int(2),
+                Object::Int(3),
+                Object::Int(2),
+                Object::Int(3),
+            ])
+        );
+    }
+
+    #[test]
+    fn hir默认参数顶层递归与立即调用执行对拍() {
+        let source = "\
+定义 函数 阶乘(整数 n)
+    如果 n 小于等于 1 那么
+        返回 1
+    结束
+    返回 n 乘 阶乘(n 减 1)
+结束
+变量 加法 = 函数(整数 a, 整数 b = 5)
+    返回 a 加 b
+结束
+变量 立即 = ((整数 x) => x 乘 3)(7)
+[阶乘(5), 加法(2), 加法(2, 3), 立即]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::Int(120),
+                Object::Int(7),
+                Object::Int(5),
+                Object::Int(21),
+            ])
+        );
+    }
 }

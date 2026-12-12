@@ -17,9 +17,10 @@
 //!   （`HirMixfix`，定义与调用两处承载）、普通模型声明（含嵌入目标名）与
 //!   Composite 字面量、普通模型方法、基本类型/命名类型扩展方法与 `自己` 接收者，
 //!   以及 `是`/`转为`、命名类型声明、`通过 模块` 作用域表达式、隐式接收者调用、
-//!   非标识符/非成员 callee 的普通间接调用与 Spawn 派生表达式/语句。
-//!   字段/下标目标的读改写、匿名函数、Defer、模型 native 契约/方法标签、
-//!   Interface 及其余构造仍由降级器 fail-fast 拒绝。
+//!   非标识符/非成员 callee 的普通间接调用、Spawn 派生表达式/语句，以及普通
+//!   匿名/箭头/局部具名函数表达式（嵌套函数与捕获由后端解析）。
+//!   字段/下标目标的读改写、函数表达式 native/mixfix/标签、Defer、模型 native
+//!   契约/方法标签、Interface 及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -437,6 +438,18 @@ pub enum HirStmt {
         /// 导入位置。
         pos: Position,
     },
+    /// 无 `变量`/`常量`/类型关键字的单变量赋值 `名 = 值`。
+    ///
+    /// parser 仍以 VarDecl 承载该形态；独立节点保留 `is_explicit=false` 语义，
+    /// 后端必须先解析已有局部/upvalue，都未命中时才声明新槽。HIR 本身不预判层级。
+    ImplicitAssign {
+        /// 被赋值或隐式声明的名字。
+        name: String,
+        /// 右值表达式。
+        value: HirExpr,
+        /// 赋值位置。
+        pos: Position,
+    },
 }
 
 /// `判断` 语句的一个分支：分支种类 + 块体语句序列。
@@ -507,6 +520,16 @@ pub enum HirExpr {
         /// 显式实参表达式。
         args: Vec<HirExpr>,
         /// 调用起始位置。
+        pos: Position,
+    },
+    /// 普通函数字面量、箭头 lambda 或局部具名函数。
+    ///
+    /// 函数签名与函数体递归保存在 [`HirFunction`] 中；它是表达式树中的函数值，
+    /// 不进入 [`HirProgram::functions`]。函数表索引、upvalue 与指令均由后端决定。
+    Function {
+        /// 嵌套函数的源码语义。
+        function: Box<HirFunction>,
+        /// 函数表达式位置。
         pos: Position,
     },
     /// `启动 调用(...)` 表达式，求值为任务句柄。
@@ -719,6 +742,7 @@ impl HirExpr {
             HirExpr::Ident { pos, .. } => *pos,
             HirExpr::Call { pos, .. }
             | HirExpr::IndirectCall { pos, .. }
+            | HirExpr::Function { pos, .. }
             | HirExpr::Spawn { pos, .. } => *pos,
             HirExpr::Binary { pos, .. } => *pos,
             HirExpr::Str(_, pos) => *pos,

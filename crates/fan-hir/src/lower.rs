@@ -15,10 +15,10 @@
 //! extension_methods/named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式，
 //! `通过 模块` 保留为带模块别名的递归作用域表达式，隐式接收者调用保留 receiver、
 //! 成员名、实参与 spaced 标记，普通间接调用保留任意已纳管 callee，Spawn 保留内部
-//! 调用并区分表达式与独立语句。
+//! 调用并区分表达式与独立语句，普通函数表达式递归复用函数/参数/函数体降级。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
-//! 类型声明、方法标签/native/分段形态、模型 native 契约/标签、字段 native alias、
-//! 非标识符模型 Composite、匿名函数、Defer、Interface、非
+//! 类型声明、方法标签/native/分段形态、函数表达式 native/分段/标签、模型 native
+//! 契约/标签、字段 native alias、非标识符模型 Composite、Defer、Interface、非
 //! VarDecl/Class/MethodDef/TypeDef 的 Public 或非 Public 顶层可见性包裹等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
@@ -351,10 +351,15 @@ fn lower_var_decl_top(
     }
 }
 
-/// 把一个非函数的 `变量/定义` 声明降级为 `Let` 或 `NoInitDecl`。
+/// 把一个非函数的单变量声明降级为 `Let`、`ImplicitAssign` 或 `NoInitDecl`。
 fn lower_var_decl(decl: &fan_ast::stmt::VarDecl) -> LowerResult<HirStmt> {
     match &decl.value {
-        Some(value) => Ok(HirStmt::Let {
+        Some(value) if decl.is_explicit => Ok(HirStmt::Let {
+            name: decl.name.clone(),
+            value: lower_expr(value)?,
+            pos: decl.pos,
+        }),
+        Some(value) => Ok(HirStmt::ImplicitAssign {
             name: decl.name.clone(),
             value: lower_expr(value)?,
             pos: decl.pos,
@@ -431,6 +436,39 @@ fn lower_function(
         native,
         mixfix,
         visibility: map_visibility(visibility),
+        pos: func.pos,
+    })
+}
+
+/// 降级表达式位置的普通函数字面量。
+///
+/// 与顶层函数不同，这里不能把标签、native 或分段元数据悄悄丢掉；这些形态在
+/// 嵌套表达式中暂无对应 HIR/后端语义，必须显式 fail-fast。
+fn lower_function_expression(func: &FunctionLit) -> LowerResult<HirExpr> {
+    if func.native.is_some() {
+        return Err(LowerError::unsupported(
+            func.pos,
+            "Expr::Function",
+            "表达式位置的 native 函数暂不支持",
+        ));
+    }
+    if func.is_segmented() {
+        return Err(LowerError::unsupported(
+            func.pos,
+            "Expr::Function",
+            "表达式位置的分段/mixfix 函数暂不支持",
+        ));
+    }
+    if !func.tags.is_empty() {
+        return Err(LowerError::unsupported(
+            func.pos,
+            "Expr::Function",
+            "表达式位置的函数标签暂不支持",
+        ));
+    }
+    let function = lower_function(&func.name, func, Visibility::File)?;
+    Ok(HirExpr::Function {
+        function: Box::new(function),
         pos: func.pos,
     })
 }
@@ -889,6 +927,8 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             expr: Box::new(lower_expr(&through.expr)?),
             pos: through.pos,
         }),
+        // 普通函数字面量递归降级；native/分段/标签形态不能复用顶层声明路径后静默丢弃。
+        Expr::Function(func) => lower_function_expression(func),
         // Spawn 保留外层表达式位置；内部 Call/MethodCall 由既有调用规则降级。
         Expr::Spawn(inner) => Ok(HirExpr::Spawn {
             pos: inner.pos(),
