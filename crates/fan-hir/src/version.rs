@@ -66,4 +66,6 @@ impl std::fmt::Display for HirVersion {
 ///   HirProgram.extension_methods 与 HirTopItem::ExtensionMethod，major 不变。
 /// - `0.18`（模型嵌入档）：minor 为 HirClass 追加 embeds 目标名列表，
 ///   不解析或展平目标模型，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 18);
+/// - `0.19`（字符串插值档）：minor 追加 HirExpr::InterpStr，
+///   保留文本片段与递归表达式，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 19);

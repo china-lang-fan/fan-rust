@@ -2279,4 +2279,40 @@ c.收集(1, 2, 3)
             ])
         );
     }
+
+    #[test]
+    fn hir字符串插值典型场景执行对拍() {
+        let source = "\
+定义 函数 格式数量(整数 数量) -> 字符串
+    返回 \"共 ${数量 乘 2} 个\"
+结束
+变量 名称 = \"凡语言\"
+变量 数量 = 3
+变量 a = 1
+变量 b = 2
+变量 x = 1
+变量 空值 = 空
+[
+    \"你好，$名称\",
+    格式数量(数量),
+    \"$a$b\",
+    \"值：$空值\",
+    \"\\$x 不是 $x\",
+    \"价格 $100\",
+    \"和为 ${a 加 b}\"
+]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::string("你好，凡语言".to_string()),
+                Object::string("共 6 个".to_string()),
+                Object::string("12".to_string()),
+                Object::string("值：空".to_string()),
+                Object::string("$x 不是 1".to_string()),
+                Object::string("价格 $100".to_string()),
+                Object::string("和为 3".to_string()),
+            ])
+        );
+    }
 }

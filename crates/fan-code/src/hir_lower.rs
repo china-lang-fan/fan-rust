@@ -1188,6 +1188,41 @@ impl LowerCtx {
                 builder.emit(Opcode::Const(idx));
                 Ok(())
             }
+            HirExpr::InterpStr { parts, exprs, .. } => {
+                if parts.len() != exprs.len() + 1 {
+                    return Err(format!(
+                        "插值字符串 parts 数量 {} 必须为 exprs 数量 {} 加 1",
+                        parts.len(),
+                        exprs.len()
+                    ));
+                }
+                // 与 AST 直降一致：即使最终未使用 BinOp，也先登记“加”常量。
+                let add_op = builder.add_constant(ConstValue::Str("加".to_string()));
+                let mut emitted = false;
+                for (i, part) in parts.iter().enumerate() {
+                    if !part.is_empty() {
+                        let idx = builder.add_constant(ConstValue::Str(part.clone()));
+                        builder.emit(Opcode::Const(idx));
+                        if emitted {
+                            builder.emit(Opcode::BinOp(add_op));
+                        }
+                        emitted = true;
+                    }
+                    if let Some(expr) = exprs.get(i) {
+                        self.lower_expr(expr, builder, scope)?;
+                        builder.emit(Opcode::ToStr);
+                        if emitted {
+                            builder.emit(Opcode::BinOp(add_op));
+                        }
+                        emitted = true;
+                    }
+                }
+                if !emitted {
+                    let empty = builder.add_constant(ConstValue::Str(String::new()));
+                    builder.emit(Opcode::Const(empty));
+                }
+                Ok(())
+            }
             HirExpr::Bool(b, _pos) => {
                 let idx = builder.add_constant(ConstValue::Bool(*b));
                 builder.emit(Opcode::Const(idx));
@@ -3842,6 +3877,128 @@ c.累加(2)
                 .filter(|m| *m == "TYPE_CAST")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn 插值字符串完整结构与多种上下文对拍() {
+        let source = "\
+定义 函数 回显(任意 值) -> 任意
+    返回 值
+结束
+定义 函数 插值(整数 x, 整数 y, 任意 空值) -> 字符串
+    变量 局部 = \"局部=$x\"
+    变量 算术 = \"共 ${x 乘 y} 个\"
+    变量 相邻 = \"$x$y\"
+    变量 开头 = \"$x 后缀\"
+    变量 结尾 = \"前缀 $x\"
+    变量 重复一 = \"重复文本\"
+    变量 重复二 = \"重复文本\"
+    变量 空文本 = \"空值=$空值\"
+    变量 美元 = \"\\$x 不是 $x\"
+    变量 普通 = \"价格 $100\"
+    返回 \"返回=${x 乘 y}\"
+结束
+变量 顶层列表 = [\"数组=${1 加 2}\", 3]
+回显(\"参数=${4}\")
+变量 入口文本 = \"入口 ${1 加 2}\"
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let function = chunk
+            .functions
+            .iter()
+            .find(|f| f.name == "插值")
+            .expect("应有插值函数");
+        let texts = op_texts(&function.body);
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.starts_with("TO_STR"))
+                .count(),
+            9,
+            "每个插值表达式都应先 ToStr：{texts:?}"
+        );
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.starts_with("BIN_OP") && text.contains("Str(\"加\")"))
+                .count(),
+            9,
+            "每次已有输出后的文本追加都应发 BinOp(加)：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn 全空插值补空字符串且不发拼接指令() {
+        let source = "变量 文本 = \"$x\"\n";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let mut empty = hir;
+        let HirStmt::Let { value, .. } = &mut empty.entry[0] else {
+            panic!("首条入口语句应为 Let");
+        };
+        let HirExpr::InterpStr { parts, exprs, .. } = value else {
+            panic!("Let 值应为 InterpStr");
+        };
+        *parts = vec![String::new()];
+        exprs.clear();
+
+        let chunk = lower_hir(&empty).expect("合法全空插值应降级成功");
+        let texts = op_texts(&chunk.entry);
+        let ops = mnemonics(&chunk.entry);
+        assert_eq!(ops[0], "CONST", "全空插值应先压入一个空字符串：{texts:?}");
+        assert!(
+            texts[0].contains("Str(\"\")"),
+            "首个常量应为空字符串：{:?}",
+            texts[0]
+        );
+        assert!(!ops.iter().any(|op| op == "TO_STR"));
+        assert!(!ops.iter().any(|op| op == "BIN_OP"));
+        assert!(chunk
+            .entry
+            .constants
+            .contains(&ConstValue::Str("加".to_string())));
+    }
+
+    #[test]
+    fn 非法插值parts与exprs数量在后端明确报错() {
+        let source = "变量 文本 = \"$x\"\n";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+
+        let mut too_many_parts = hir.clone();
+        let HirStmt::Let { value, .. } = &mut too_many_parts.entry[0] else {
+            panic!("首条入口语句应为 Let");
+        };
+        let HirExpr::InterpStr { parts, .. } = value else {
+            panic!("Let 值应为 InterpStr");
+        };
+        *parts = vec![String::new(); 3];
+        let err = lower_hir(&too_many_parts).expect_err("parts 过多应失败");
+        assert!(
+            err.contains("parts 数量 3 必须为 exprs 数量 1 加 1"),
+            "实际错误：{err}"
+        );
+
+        let mut too_many_exprs = hir;
+        let HirStmt::Let { value, .. } = &mut too_many_exprs.entry[0] else {
+            panic!("首条入口语句应为 Let");
+        };
+        let HirExpr::InterpStr { exprs, .. } = value else {
+            panic!("Let 值应为 InterpStr");
+        };
+        exprs.push(HirExpr::Int(1, fan_ast::Position::new(1, 1)));
+        let err = lower_hir(&too_many_exprs).expect_err("exprs 过多应失败");
+        assert!(
+            err.contains("parts 数量 2 必须为 exprs 数量 2 加 1"),
+            "实际错误：{err}"
         );
     }
 }

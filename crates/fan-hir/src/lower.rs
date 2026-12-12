@@ -5,7 +5,7 @@
 //! 模块入口语句、局部声明/赋值与标识符复合赋值、标识符引用、返回语句、表达式语句、
 //! 整数字面量、普通函数调用与分段（mixfix）调用、二元运算（含短路逻辑）、控制流
 //! （Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、基础
-//! 字面量（字符串/布尔/空值/小数/字符）、一元运算与标识符自增自减，成员/下标访问、
+//! 字面量（字符串/布尔/空值/小数/字符）、字符串插值、一元运算与标识符自增自减，成员/下标访问、
 //! 方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片字面量、展开与
 //! 多目标声明/赋值、普通模型声明（含嵌入目标名）与 Composite、普通模型方法及
 //! 基本类型/命名类型扩展方法；顶层公开（`公开`）绑定与公开原生别名被收集进
@@ -14,7 +14,7 @@
 //! extension_methods/named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
 //! 类型声明、方法标签/native/分段形态、模型 native 契约/标签、字段 native alias、
-//! 非标识符模型 Composite、插值字符串、隐式接收者调用、Interface、非
+//! 非标识符模型 Composite、匿名函数、Spawn、Through、隐式接收者调用、Interface、非
 //! VarDecl/Class/MethodDef/TypeDef 的 Public 或非 Public 顶层可见性包裹等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
@@ -688,6 +688,18 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
         }),
         // 基础字面量：值透传，常量入池留后端，HIR 不记录常量池索引。
         Expr::Str(s) => Ok(HirExpr::Str(s.value.clone(), s.pos)),
+        Expr::InterpStr(interp) => {
+            let exprs = interp
+                .exprs
+                .iter()
+                .map(lower_expr)
+                .collect::<LowerResult<Vec<_>>>()?;
+            Ok(HirExpr::InterpStr {
+                parts: interp.parts.clone(),
+                exprs,
+                pos: interp.pos,
+            })
+        }
         Expr::Bool(b) => Ok(HirExpr::Bool(b.value, b.pos)),
         Expr::Nil(n) => Ok(HirExpr::Nil(n.pos)),
         Expr::Float(f) => Ok(HirExpr::Float(f.value, f.pos)),

@@ -51,9 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn 当前版本为零点十八() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 18));
-        assert_eq!(HIR_VERSION.to_string(), "0.18");
+    fn 当前版本为零点十九() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 19));
+        assert_eq!(HIR_VERSION.to_string(), "0.19");
     }
 
     #[test]
@@ -531,16 +531,138 @@ mod tests {
     }
 
     #[test]
-    fn 插值字符串仍显式报错() {
+    fn 插值字符串保留片段顺序与递归表达式() {
         let source = "\
-定义 函数 插值(整数 甲) -> 字符串
-    返回 \"值=$甲\"
+定义 函数 插值(整数 x, 整数 y) -> 字符串
+    返回 \"a$x${y 加 1}b\"
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        let HirStmt::Return(values, _) = &func.body[0] else {
+            panic!("首条语句应为 Return");
+        };
+        let HirExpr::InterpStr { parts, exprs, pos } = &values[0] else {
+            panic!("返回值应为 InterpStr");
+        };
+        assert_eq!(
+            parts,
+            &vec!["a".to_string(), String::new(), "b".to_string()]
+        );
+        assert_eq!(exprs.len(), 2);
+        assert!(matches!(&exprs[0], HirExpr::Ident { name, .. } if name == "x"));
+        assert!(matches!(
+            &exprs[1],
+            HirExpr::Binary { op, .. } if op == "加"
+        ));
+        assert_eq!(pos.line, 2);
+        let debug = format!("{values:?}");
+        assert!(!debug.contains("ToStr"));
+        assert!(!debug.contains("Const("));
+    }
+
+    #[test]
+    fn 插值字符串保留首尾相邻空片段与美元文本() {
+        let source = "\
+定义 函数 片段(整数 x) -> 字符串
+    变量 相邻 = \"$x$x\"
+    变量 开头 = \"$x 后缀\"
+    变量 结尾 = \"前缀$x\"
+    变量 转义 = \"\\$x 不是 $x\"
+    变量 普通 = \"价格 $100\"
+    返回 相邻
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        let value = |index: usize| match &func.body[index] {
+            HirStmt::Let { value, .. } => value,
+            other => panic!("第 {index} 条应为 Let，实际 {other:?}"),
+        };
+        let HirExpr::InterpStr { parts, exprs, .. } = value(0) else {
+            panic!("相邻插值应为 InterpStr");
+        };
+        assert_eq!(parts, &vec![String::new(); 3]);
+        assert_eq!(exprs.len(), 2);
+
+        let HirExpr::InterpStr { parts, exprs, .. } = value(1) else {
+            panic!("开头插值应为 InterpStr");
+        };
+        assert_eq!(parts, &vec![String::new(), " 后缀".to_string()]);
+        assert_eq!(exprs.len(), 1);
+
+        let HirExpr::InterpStr { parts, exprs, .. } = value(2) else {
+            panic!("结尾插值应为 InterpStr");
+        };
+        assert_eq!(parts, &vec!["前缀".to_string(), String::new()]);
+        assert_eq!(exprs.len(), 1);
+
+        let HirExpr::InterpStr { parts, exprs, .. } = value(3) else {
+            panic!("转义美元加插值应为 InterpStr");
+        };
+        assert_eq!(parts, &vec!["$x 不是 ".to_string(), String::new()]);
+        assert_eq!(exprs.len(), 1);
+        assert!(matches!(value(4), HirExpr::Str(s, _) if s == "价格 $100"));
+    }
+
+    #[test]
+    fn 插值字符串可用于返回调用实参和数组上下文() {
+        let source = "\
+定义 函数 取文本(字符串 值) -> 字符串
+    返回 值
+结束
+定义 函数 上下文(整数 x, 字符串 值) -> 字符串
+    变量 局部 = \"局部=$x\"
+    变量 列表 = [\"数组=${取文本(值)}\", 2]
+    取文本(\"参数=$x\")
+    返回 \"返回=$x\"
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[1];
+        let HirStmt::Let { value: local, .. } = &func.body[0] else {
+            panic!("首条应为 Let");
+        };
+        assert!(matches!(local, HirExpr::InterpStr { .. }));
+
+        let HirStmt::Let { value: array, .. } = &func.body[1] else {
+            panic!("第二条应为 Let");
+        };
+        let HirExpr::Array { elements, .. } = array else {
+            panic!("数组值应为 Array");
+        };
+        let HirExpr::InterpStr { exprs, .. } = &elements[0] else {
+            panic!("数组首元素应为 InterpStr");
+        };
+        assert!(matches!(&exprs[0], HirExpr::Call { name, .. } if name == "取文本"));
+
+        let HirStmt::Expr(call) = &func.body[2] else {
+            panic!("第三条应为表达式语句");
+        };
+        let HirExpr::Call { args, .. } = call else {
+            panic!("第三条应为 Call");
+        };
+        assert!(matches!(&args[0], HirExpr::InterpStr { .. }));
+
+        let HirStmt::Return(values, _) = &func.body[3] else {
+            panic!("第四条应为 Return");
+        };
+        assert!(matches!(&values[0], HirExpr::InterpStr { .. }));
+    }
+
+    #[test]
+    fn 插值表达式内未支持构造仍明确报错() {
+        let source = "\
+定义 函数 插值() -> 字符串
+    返回 \"${(x) => x}\"
 结束
 ";
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "{errors:?}");
-        let err = lower_program(&program).expect_err("插值字符串应被拒绝");
-        assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+        let err = lower_program(&program).expect_err("插值中的 lambda 应被拒绝");
+        let LowerError::UnsupportedConstruct { what, pos, .. } = err;
+        assert_eq!(what, "Expr::Function");
+        assert!(pos.line > 0);
     }
 
     #[test]

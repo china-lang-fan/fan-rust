@@ -9,8 +9,8 @@
 //! - **携带源码位置**：所有节点保留 [`fan_ast::Position`]，为诊断与 LSP 留痕。
 //! - 当前覆盖切片：顶层函数、整数字面量、普通调用、返回/表达式语句、局部声明/赋值、
 //!   控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、Switch 多分支判断、
-//!   二元运算（含短路逻辑）、基础字面量（字符串/布尔/空值/小数/字符）、一元运算，
-//!   成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片
+//!   二元运算（含短路逻辑）、基础字面量（字符串/布尔/空值/小数/字符）、字符串插值、
+//!   一元运算，成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，以及数组/字典/元组/切片
 //!   字面量、展开与多目标声明/赋值、标识符目标的复合赋值与自增自减；另承载原生绑定
 //!   （`定义 原生("...") 函数`）、顶层可见性/公开导出（`公开`）、模块导入
 //!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
@@ -498,6 +498,15 @@ pub enum HirExpr {
     },
     /// 字符串字面量（parser 已解析转义后的 Rust 值）。
     Str(String, Position),
+    /// 插值字符串；parts 保留全部文本片段（含空串），exprs 按出现顺序保存插值表达式。
+    InterpStr {
+        /// 文本片段；合法结构长度为 `exprs.len() + 1`。
+        parts: Vec<String>,
+        /// 插值表达式，与 parts 交错。
+        exprs: Vec<HirExpr>,
+        /// 插值字符串起始位置。
+        pos: Position,
+    },
     /// 布尔字面量（`真`/`假`）。
     Bool(bool, Position),
     /// 空值字面量（`空`）。
@@ -651,6 +660,7 @@ impl HirExpr {
             HirExpr::Call { pos, .. } => *pos,
             HirExpr::Binary { pos, .. } => *pos,
             HirExpr::Str(_, pos) => *pos,
+            HirExpr::InterpStr { pos, .. } => *pos,
             HirExpr::Bool(_, pos) => *pos,
             HirExpr::Nil(pos) => *pos,
             HirExpr::Float(_, pos) => *pos,
