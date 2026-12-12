@@ -16,8 +16,8 @@
 //!
 //! ## H1 切片范围
 //!
-//! 当前切片已覆盖顶层函数、调用、控制流、模型/方法与 Spawn 等构造。仍未承接的
-//! EVOLVING 特性（lambda、Defer、Interface、模型 native 契约等）由降级器显式返回
+//! 当前切片已覆盖顶层函数、普通/成员/间接调用、控制流、模型/方法与 Spawn 等构造。
+//! 仍未承接的 EVOLVING 特性（lambda、Defer、Interface、模型 native 契约等）由降级器显式返回
 //! [`LowerError::UnsupportedConstruct`]，不静默分歧。
 //!
 //! 三套版本号职责平行：语言契约版本管接口稳定性、[`HirVersion`] 管 HIR 结构、
@@ -51,9 +51,9 @@ mod tests {
     }
 
     #[test]
-    fn 当前版本为零点二十三() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 23));
-        assert_eq!(HIR_VERSION.to_string(), "0.23");
+    fn 当前版本为零点二十四() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 24));
+        assert_eq!(HIR_VERSION.to_string(), "0.24");
     }
 
     #[test]
@@ -219,15 +219,17 @@ mod tests {
 
     #[test]
     fn 启动的非法内部调用与未支持实参仍明确报错() {
-        for source in ["启动 名单[0](1)\n", "启动 工人(名单[0](1))\n"] {
+        for source in ["启动 名单[0](1)\n", "启动 工人(() => 1)\n"] {
             let (program, errors) = parse_program(source);
             assert!(errors.is_empty(), "{errors:?}");
-            let err = lower_program(&program).expect_err("非法 callee 应被拒绝");
+            let err = lower_program(&program).expect_err("Spawn 非法 callee 或实参应被拒绝");
             assert!(
                 matches!(err, LowerError::UnsupportedConstruct { .. }),
                 "实际：{err:?}"
             );
-            assert!(format!("{err}").contains("CallExpr.callee"), "实际：{err}");
+            if source.contains("名单[0]") {
+                assert!(format!("{err}").contains("CallExpr.callee"), "实际：{err}");
+            }
         }
 
         let source = "启动 工人()\n";
@@ -853,18 +855,75 @@ mod tests {
     }
 
     #[test]
-    fn 下标callee调用仍被拒() {
-        // Index 作 callee 的调用不在本档承接（fan-sdk 仅 2 例），应 fail-fast。
+    fn 间接调用保留callee实参位置与展开形态() {
         let source = "\
-定义 函数 下标调用(数组 名单) -> 整数
-    变量 果 = 名单[0](1)
-    返回 果
+定义 函数 调用面(字典 表, 数组 更多) -> 整数
+    变量 甲 = 表[\"cb\"](1, 2 加 3)
+    变量 乙 = 取回调()(4, ...更多)
+    返回 甲
 结束
 ";
-        let (program, errors) = parse_program(source);
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+
+        let HirStmt::Let { value, .. } = &func.body[0] else {
+            panic!("首条应为 Let，实际 {:?}", func.body[0]);
+        };
+        let HirExpr::IndirectCall { callee, args, pos } = value else {
+            panic!("Index callee 应生成 IndirectCall，实际 {value:?}");
+        };
+        let HirExpr::Index { target, index, .. } = callee.as_ref() else {
+            panic!("callee 应保留 Index，实际 {callee:?}");
+        };
+        assert!(matches!(target.as_ref(), HirExpr::Ident { name, .. } if name == "表"));
+        assert!(matches!(index.as_ref(), HirExpr::Str(value, _) if value == "cb"));
+        assert_eq!(args.len(), 2);
+        assert!(matches!(args[0], HirExpr::Int(1, _)));
+        assert!(matches!(args[1], HirExpr::Binary { .. }));
+        assert_eq!(*pos, Position::new(2, 19));
+        assert!(!format!("{hir:?}").contains("GetIndex"));
+
+        let HirStmt::Let { value, .. } = &func.body[1] else {
+            panic!("第二条应为 Let，实际 {:?}", func.body[1]);
+        };
+        let HirExpr::IndirectCall { callee, args, .. } = value else {
+            panic!("嵌套 Call callee 应生成 IndirectCall，实际 {value:?}");
+        };
+        assert!(matches!(
+            callee.as_ref(),
+            HirExpr::Call { name, args, .. } if name == "取回调" && args.is_empty()
+        ));
+        assert_eq!(args.len(), 2);
+        let HirExpr::Spread { value, .. } = &args[1] else {
+            panic!("第二个实参应保留 Spread，实际 {:?}", args[1]);
+        };
+        assert!(matches!(value.as_ref(), HirExpr::Ident { name, .. } if name == "更多"));
+    }
+
+    #[test]
+    fn 间接调用不得丢弃手工ast的mixfix元数据() {
+        let source = "工作(1)\n";
+        let (mut program, errors) = parse_program(source);
         assert!(errors.is_empty(), "{errors:?}");
-        let err = lower_program(&program).expect_err("Index-callee 调用应被拒绝");
-        assert!(matches!(err, LowerError::UnsupportedConstruct { .. }));
+        let Some(fan_ast::stmt::Stmt::Expr(stmt)) = program.statements.first_mut() else {
+            panic!("首条应为表达式语句");
+        };
+        let fan_ast::expr::Expr::Call(call) = &mut stmt.expr else {
+            panic!("首条应为 Call");
+        };
+        *call.callee = fan_ast::expr::Expr::Integer(fan_ast::expr::IntegerLit {
+            pos: call.pos,
+            value: 1,
+        });
+        call.mixfix = Some(fan_ast::expr::MixfixCallInfo {
+            root: "工作".to_string(),
+            segments: vec!["工作".to_string()],
+            connectors: vec![String::new()],
+            group_sizes: vec![1],
+        });
+
+        let err = lower_program(&program).expect_err("非 Ident/Member callee 的 mixfix 应被拒绝");
+        assert!(format!("{err}").contains("CallExpr.mixfix"), "实际：{err}");
     }
 
     #[test]
@@ -1351,11 +1410,11 @@ mod tests {
 
     #[test]
     fn through内部未支持构造仍明确报错() {
-        let source = "变量 坏 = 通过 工具 加倍(名单[0](1))\n";
+        let source = "变量 坏 = 通过 工具 加倍(() => 1)\n";
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "{errors:?}");
-        let err = lower_program(&program).expect_err("Through 内的非法 callee 不应被跳过");
-        assert!(format!("{err}").contains("CallExpr.callee"), "实际：{err}");
+        let err = lower_program(&program).expect_err("Through 内的未支持实参不应被跳过");
+        assert!(format!("{err}").contains("Expr::Function"), "实际：{err}");
     }
 
     #[test]
@@ -1445,15 +1504,15 @@ mod tests {
 
     #[test]
     fn 隐式接收者的未支持子表达式仍明确报错() {
-        for source in ["包 算(名单[0](1))\n", "(名单[0](1)) 算(2)\n"] {
+        for source in ["包 算(() => 1)\n", "(() => 1) 算(2)\n"] {
             let (program, errors) = parse_program(source);
             assert!(errors.is_empty(), "测试源码应无解析错误：{errors:?}");
-            let err = lower_program(&program).expect_err("未支持的 Index-callee 不应被递归跳过");
+            let err = lower_program(&program).expect_err("未支持的函数字面量不应被递归跳过");
             assert!(
                 matches!(err, LowerError::UnsupportedConstruct { .. }),
                 "实际：{err:?}"
             );
-            assert!(format!("{err}").contains("CallExpr.callee"), "实际：{err}");
+            assert!(format!("{err}").contains("Expr::Function"), "实际：{err}");
         }
     }
 

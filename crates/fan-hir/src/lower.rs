@@ -14,7 +14,8 @@
 //! 静态路径到 imports，模型、普通/扩展方法与命名类型经 classes/methods/
 //! extension_methods/named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式，
 //! `通过 模块` 保留为带模块别名的递归作用域表达式，隐式接收者调用保留 receiver、
-//! 成员名、实参与 spaced 标记，Spawn 保留内部调用并区分表达式与独立语句。
+//! 成员名、实参与 spaced 标记，普通间接调用保留任意已纳管 callee，Spawn 保留内部
+//! 调用并区分表达式与独立语句。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
 //! 类型声明、方法标签/native/分段形态、模型 native 契约/标签、字段 native alias、
 //! 非标识符模型 Composite、匿名函数、Defer、Interface、非
@@ -632,7 +633,7 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
         }),
         Expr::Call(call) => {
             // 方法调用：callee 为成员访问时转 MethodCall（后端按 实参→接收者→
-            // GetMember→Call 降级）；下标/其他 callee 仍 fail-fast。
+            // GetMember→Call 降级）；其他非 Ident callee 走 IndirectCall。
             if let Expr::Member(m) = &*call.callee {
                 let args = call
                     .args
@@ -646,17 +647,29 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
                     pos: call.pos,
                 });
             }
-            // 按名普通调用：仅接受标识符 callee；下标/复合 callee 暂不支持。
-            let name = match &*call.callee {
-                Expr::Ident(id) => id.name.clone(),
-                other => {
+            // 间接调用：Index、嵌套 Call 等 callee 作为独立表达式递归承载。
+            // parser 只会为 Ident/Member 首段生成 mixfix；手工 AST 不得丢弃该元数据。
+            let Expr::Ident(id) = &*call.callee else {
+                if call.mixfix.is_some() {
                     return Err(LowerError::unsupported(
-                        other.pos(),
-                        "CallExpr.callee",
-                        "仅支持按名调用或成员方法调用，下标/复合 callee 暂不支持",
+                        call.pos,
+                        "CallExpr.mixfix",
+                        "非标识符/非成员 callee 的分段调用暂不支持",
                     ));
                 }
+                let args = call
+                    .args
+                    .iter()
+                    .map(lower_expr)
+                    .collect::<LowerResult<Vec<_>>>()?;
+                let callee = lower_expr(&call.callee)?;
+                return Ok(HirExpr::IndirectCall {
+                    callee: Box::new(callee),
+                    args,
+                    pos: call.pos,
+                });
             };
+            let name = id.name.clone();
             let args = call
                 .args
                 .iter()
@@ -891,11 +904,20 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
 
 /// 降级 Spawn 内的调用；parser 只允许 `启动 调用(...)`，手工 AST 也不得绕过该校验。
 fn lower_spawn_call(call: &Expr, node: &'static str) -> LowerResult<Box<HirExpr>> {
-    if !matches!(call, Expr::Call(_)) {
+    let Expr::Call(call_expr) = call else {
         return Err(LowerError::unsupported(
             call.pos(),
             node,
             "启动 后必须是函数调用",
+        ));
+    };
+    // 通用普通调用已接纳 Index/复合 callee，但 Spawn 仍限定按名与成员调用，
+    // 避免本档意外扩大并发调度面。
+    if !matches!(&*call_expr.callee, Expr::Ident(_) | Expr::Member(_)) {
+        return Err(LowerError::unsupported(
+            call_expr.callee.pos(),
+            "CallExpr.callee",
+            "启动 仅支持按名或成员方法调用，Index/复合 callee 暂不支持",
         ));
     }
     Ok(Box::new(lower_expr(call)?))

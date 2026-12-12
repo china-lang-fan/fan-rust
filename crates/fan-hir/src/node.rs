@@ -16,8 +16,8 @@
 //!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
 //!   （`HirMixfix`，定义与调用两处承载）、普通模型声明（含嵌入目标名）与
 //!   Composite 字面量、普通模型方法、基本类型/命名类型扩展方法与 `自己` 接收者，
-//!   以及 `是`/`转为`、命名类型声明、`通过 模块` 作用域表达式、隐式接收者调用与
-//!   Spawn 派生表达式/语句。
+//!   以及 `是`/`转为`、命名类型声明、`通过 模块` 作用域表达式、隐式接收者调用、
+//!   非标识符/非成员 callee 的普通间接调用与 Spawn 派生表达式/语句。
 //!   字段/下标目标的读改写、匿名函数、Defer、模型 native 契约/方法标签、
 //!   Interface 及其余构造仍由降级器 fail-fast 拒绝。
 
@@ -498,6 +498,17 @@ pub enum HirExpr {
         /// 调用起始位置。
         pos: Position,
     },
+    /// 普通间接调用 `callee(args...)`，callee 不是可静态命名的 Ident/Member。
+    ///
+    /// 例如 `回调表[0](41)` 或 `取回调()(41)`；callee 与实参均为后端中立表达式。
+    IndirectCall {
+        /// 待求值为函数值的 callee 表达式。
+        callee: Box<HirExpr>,
+        /// 显式实参表达式。
+        args: Vec<HirExpr>,
+        /// 调用起始位置。
+        pos: Position,
+    },
     /// `启动 调用(...)` 表达式，求值为任务句柄。
     ///
     /// 内部调用保留 Call/MethodCall 结构；Spawn 指令、argc 与栈布局属后端细节。
@@ -706,7 +717,9 @@ impl HirExpr {
         match self {
             HirExpr::Int(_, pos) => *pos,
             HirExpr::Ident { pos, .. } => *pos,
-            HirExpr::Call { pos, .. } | HirExpr::Spawn { pos, .. } => *pos,
+            HirExpr::Call { pos, .. }
+            | HirExpr::IndirectCall { pos, .. }
+            | HirExpr::Spawn { pos, .. } => *pos,
             HirExpr::Binary { pos, .. } => *pos,
             HirExpr::Str(_, pos) => *pos,
             HirExpr::InterpStr { pos, .. } => *pos,

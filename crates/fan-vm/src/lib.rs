@@ -2484,6 +2484,43 @@ c.收集(1, 2, 3)
     }
 
     #[test]
+    fn hir间接调用字典与数组回调执行对拍() {
+        let dict = "\
+定义 函数 翻倍(整数 值)
+    返回 值 乘 2
+结束
+变量 包 = {\"cb\": 翻倍}
+包[\"cb\"](21)
+";
+        assert_eq!(run_hir_execution_parity(dict).unwrap(), Object::Int(42));
+
+        let array = "\
+定义 函数 加一(整数 值)
+    返回 值 加 1
+结束
+变量 回调 = [加一]
+回调[0](41)
+";
+        assert_eq!(run_hir_execution_parity(array).unwrap(), Object::Int(42));
+    }
+
+    #[test]
+    fn hir间接调用展开实参执行对拍() {
+        let source = "\
+定义 函数 收集(任意... 值)
+    返回 值
+结束
+变量 包 = {\"收集\": 收集}
+变量 更多 = [2, 3]
+包[\"收集\"](1, ...更多)
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![Object::Int(1), Object::Int(2), Object::Int(3)])
+        );
+    }
+
+    #[test]
     fn hir_spawn按名任务执行对拍() {
         let no_args = format!(
             "{并发原语前缀}\n\

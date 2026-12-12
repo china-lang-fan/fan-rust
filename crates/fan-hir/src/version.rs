@@ -76,4 +76,6 @@ impl std::fmt::Display for HirVersion {
 ///   保留接收者、成员名、实参与源码间隔标记，major 不变。
 /// - `0.23`（Spawn 派生档）：minor 追加 HirExpr::Spawn 与 HirStmt::Spawn，
 ///   分别保留表达式位置和独立语句的内部调用，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 23);
+/// - `0.24`（普通间接调用档）：minor 追加 HirExpr::IndirectCall，
+///   递归保留非标识符/非成员 callee 与实参，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 24);

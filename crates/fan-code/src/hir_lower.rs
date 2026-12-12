@@ -1234,6 +1234,32 @@ impl LowerCtx {
                 }
                 Ok(())
             }
+            HirExpr::IndirectCall { callee, args, .. } => {
+                // 与 AST compile_call 的普通间接 callee 路径同构：实参先入栈，
+                // 再降低任意 callee；不查询 native 别名、命名类型或 mixfix 表。
+                let has_spread = args.iter().any(|a| matches!(a, HirExpr::Spread { .. }));
+                if has_spread {
+                    builder.emit(Opcode::PushMark);
+                    for arg in args {
+                        match arg {
+                            HirExpr::Spread { value, .. } => {
+                                self.lower_expr(value, builder, scope)?;
+                                builder.emit(Opcode::Spread);
+                            }
+                            other => self.lower_expr(other, builder, scope)?,
+                        }
+                    }
+                    self.lower_expr(callee, builder, scope)?;
+                    builder.emit(Opcode::CallMarked);
+                } else {
+                    for arg in args {
+                        self.lower_expr(arg, builder, scope)?;
+                    }
+                    self.lower_expr(callee, builder, scope)?;
+                    builder.emit(Opcode::Call(args.len() as u8));
+                }
+                Ok(())
+            }
             HirExpr::Spawn { call, .. } => self.lower_spawn_call(call, builder, scope),
             HirExpr::Binary {
                 op,
@@ -2622,6 +2648,119 @@ mod tests {
     变量 果 = 打印(...[1, 2, 3], ...表)
     返回 甲
 结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 间接调用精确栈序与argc对拍() {
+        let source = "\
+定义 函数 调用面(任意 表, 任意 回调)
+    表[\"cb\"](21)
+    回调[0](1, 2)
+    表[\"zero\"]()
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let function = chunk
+            .functions
+            .iter()
+            .find(|function| function.name == "调用面")
+            .expect("缺少调用面函数");
+        let texts = op_texts(&function.body);
+        let get_indexes: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, text)| (text == "GetIndex").then_some(index))
+            .collect();
+        assert_eq!(get_indexes.len(), 3, "应有三个 Index callee：{texts:?}");
+
+        let first = get_indexes[0];
+        assert!(texts[first - 3].contains("Int(21)"), "{texts:?}");
+        assert!(texts[first - 2].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert!(texts[first - 1].contains("\"cb\""), "{texts:?}");
+        assert_eq!(texts[first + 1], "CALL argc=1", "{texts:?}");
+
+        let second = get_indexes[1];
+        assert!(texts[second - 4].contains("Int(1)"), "{texts:?}");
+        assert!(texts[second - 3].contains("Int(2)"), "{texts:?}");
+        assert!(texts[second - 2].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert!(texts[second - 1].contains("Int(0)"), "{texts:?}");
+        assert_eq!(texts[second + 1], "CALL argc=2", "{texts:?}");
+
+        let zero = get_indexes[2];
+        assert!(texts[zero - 2].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert!(texts[zero - 1].contains("\"zero\""), "{texts:?}");
+        assert_eq!(texts[zero + 1], "CALL argc=0", "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| {
+                text.starts_with("CALL_NATIVE")
+                    || text.starts_with("MIXFIX_CALL")
+                    || text.starts_with("NEW_NAMED")
+            }),
+            "间接 callee 不得走按名特例：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn 间接调用展开实参使用标记栈与标记调用() {
+        let source = "\
+定义 函数 收集面(任意 表, 任意 更多)
+    表[\"收集\"](1, ...更多)
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let function = &chunk.functions[0];
+        let texts = op_texts(&function.body);
+        let marked = texts
+            .iter()
+            .position(|text| text == "CALL_MARKED")
+            .unwrap_or_else(|| panic!("缺少 CallMarked：{texts:?}"));
+
+        assert_eq!(texts[marked - 1], "GetIndex", "{texts:?}");
+        assert!(texts[marked - 2].contains("\"收集\""), "{texts:?}");
+        assert!(texts[marked - 3].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert_eq!(texts[marked - 4], "SPREAD", "{texts:?}");
+        assert!(texts[marked - 5].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert!(texts[marked - 6].contains("Int(1)"), "{texts:?}");
+        assert_eq!(texts[marked - 7], "PUSH_MARK", "{texts:?}");
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.as_str() == "SPREAD")
+                .count(),
+            1,
+            "Spread value 只能降低并展开一次：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.starts_with("CALL argc=")),
+            "含 Spread 时不得改发 Call(argc)：{texts:?}"
+        );
+    }
+
+    #[test]
+    fn 间接调用嵌套callee与模块入口完整对拍() {
+        let source = "\
+定义 函数 调用面(任意 表, 任意 回调, 任意 更多)
+    变量 甲 = 表[\"cb\"](1, 2 加 3)
+    变量 乙 = 回调[0]()
+    变量 丙 = 回调()(甲)
+    变量 丁 = 表[\"spread\"](1, ...更多)
+    返回 甲
+结束
+
+变量 包 = {\"cb\": 空}
+包[\"cb\"]()
 ";
         assert_parity(source);
     }
