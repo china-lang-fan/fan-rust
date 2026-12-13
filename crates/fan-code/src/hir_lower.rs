@@ -16,8 +16,8 @@ use fan_ast::DeclType;
 use fan_hir::{HirExpr, HirProgram, HirStmt, HirSwitchKind};
 
 use crate::chunk::{
-    Arity, ChunkBuilder, ClassChunk, FunctionChunk, MethodChunk, MixfixChunk, ModuleChunk,
-    NamedTypeChunk, UpvalueDesc,
+    Arity, ChunkBuilder, ClassChunk, FunctionChunk, InterfaceChunk, InterfaceMethodChunk,
+    MethodChunk, MixfixChunk, ModuleChunk, NamedTypeChunk, UpvalueDesc,
 };
 use crate::compiler::scope::ScopeTracker;
 use crate::opcode::{
@@ -38,6 +38,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     )));
     let mut methods = Vec::with_capacity(program.methods.len() + program.extension_methods.len());
     let mut classes = Vec::with_capacity(program.classes.len());
+    let mut interfaces = Vec::with_capacity(program.interfaces.len());
     let named_types: Vec<NamedTypeChunk> = program
         .named_types
         .iter()
@@ -71,6 +72,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     let mut seen_methods = vec![false; program.methods.len()];
     let mut seen_extension_methods = vec![false; program.extension_methods.len()];
     let mut seen_classes = vec![false; program.classes.len()];
+    let mut seen_interfaces = vec![false; program.interfaces.len()];
     let mut seen_named_types = vec![false; program.named_types.len()];
     let mut seen_entries = vec![false; program.entry.len()];
     // AST 直降按顶层语句编译顺序追加 named_types。函数只看到其声明点之前的类型，
@@ -126,6 +128,17 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                 }
                 seen_classes[*class_index] = true;
             }
+            fan_hir::HirTopItem::Interface { interface_index } => {
+                if *interface_index >= seen_interfaces.len() {
+                    return Err(format!(
+                        "top_order 的接口下标 {interface_index} 超出 interfaces 范围"
+                    ));
+                }
+                if seen_interfaces[*interface_index] {
+                    return Err(format!("top_order 重复引用接口下标 {interface_index}"));
+                }
+                seen_interfaces[*interface_index] = true;
+            }
             fan_hir::HirTopItem::NamedType { named_type_index } => {
                 let named_type = program.named_types.get(*named_type_index).ok_or_else(|| {
                     format!("top_order 的命名类型下标 {named_type_index} 超出 named_types 范围")
@@ -166,6 +179,11 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     for (index, seen) in seen_classes.iter().enumerate() {
         if !seen {
             return Err(format!("classes[{index}] 未在 top_order 中登记"));
+        }
+    }
+    for (index, seen) in seen_interfaces.iter().enumerate() {
+        if !seen {
+            return Err(format!("interfaces[{index}] 未在 top_order 中登记"));
         }
     }
     for (index, seen) in seen_named_types.iter().enumerate() {
@@ -233,11 +251,42 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                         .map(|field| field.name.clone())
                         .collect(),
                     embeds: class.embeds.clone(),
-                    native_name: None,
-                    field_aliases: vec![None; class.fields.len()],
+                    native_name: class.native.as_ref().map(|native| native.spec.clone()),
+                    field_aliases: class
+                        .fields
+                        .iter()
+                        .map(|field| field.native_alias.clone())
+                        .collect(),
                 });
                 entry.emit(Opcode::BindClass(index));
                 let slot = scopes.declare_or_reuse_root(&class.name);
+                entry.emit(Opcode::StoreLocal(slot));
+            }
+            fan_hir::HirTopItem::Interface { interface_index } => {
+                let interface = program.interfaces.get(*interface_index).ok_or_else(|| {
+                    format!("top_order 的接口下标 {interface_index} 超出 interfaces 范围")
+                })?;
+                let methods = interface
+                    .methods
+                    .iter()
+                    .map(|method| InterfaceMethodChunk {
+                        name: method.name.clone(),
+                        param_types: method
+                            .params
+                            .iter()
+                            .map(|param| param.type_name.clone())
+                            .collect(),
+                        return_types: method.return_types.clone(),
+                    })
+                    .collect();
+                interfaces.push(InterfaceChunk {
+                    name: interface.name.clone(),
+                    embeds: interface.embeds.clone(),
+                    methods,
+                });
+                let nil = entry.add_constant(ConstValue::Nil);
+                entry.emit(Opcode::Const(nil));
+                let slot = scopes.declare_or_reuse_root(&interface.name);
                 entry.emit(Opcode::StoreLocal(slot));
             }
             fan_hir::HirTopItem::Method { method_index } => {
@@ -319,6 +368,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         functions,
         classes,
         methods,
+        interfaces,
         named_types,
         top_slots,
         exports: program.exports.clone(),
@@ -2125,6 +2175,10 @@ mod tests {
 
         // 模型与方法元数据完整比较；methods 中的 function_index 同时锁定混合函数表顺序。
         assert_eq!(ast_chunk.classes, hir_chunk.classes, "classes 元数据不一致");
+        assert_eq!(
+            ast_chunk.interfaces, hir_chunk.interfaces,
+            "interfaces 元数据不一致"
+        );
         assert_eq!(ast_chunk.methods, hir_chunk.methods, "methods 元数据不一致");
         assert_eq!(
             ast_chunk.named_types, hir_chunk.named_types,
@@ -2405,10 +2459,12 @@ mod tests {
     }
 
     #[test]
-    fn 接口声明仍在ast到hir阶段被拒绝() {
+    fn 块内接口声明仍在ast到hir阶段被拒绝() {
         let source = "\
-接口 说话者
-    方法 说话() -> 字符串
+定义 函数 内部()
+    接口 说话者
+        方法 说话() -> 字符串
+    结束
 结束
 ";
         let (program, errors) = parse_program(source);
@@ -5665,5 +5721,204 @@ c.累加(2)
             lower_hir(&mixfix).expect_err("内部 mixfix 函数表达式应失败"),
             "表达式位置的分段/mixfix 函数暂不支持"
         );
+    }
+
+    #[test]
+    fn 接口声明元数据根绑定与顶层顺序对拍() {
+        let source = "\
+公开 接口 说话者
+    方法 说话(整数 次数) -> 字符串
+结束
+接口 有名的说话者
+    嵌入 说话者
+    方法 取名(字符串 前缀 = \"名\") -> 字符串
+结束
+定义 函数 甲()
+    返回 空
+结束
+模型 鹦鹉
+    属性 字符串 名
+结束
+变量 数量 = 1
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(
+            chunk.interfaces,
+            vec![
+                InterfaceChunk {
+                    name: "说话者".to_string(),
+                    embeds: Vec::new(),
+                    methods: vec![InterfaceMethodChunk {
+                        name: "说话".to_string(),
+                        param_types: vec!["整数".to_string()],
+                        return_types: vec!["字符串".to_string()],
+                    }],
+                },
+                InterfaceChunk {
+                    name: "有名的说话者".to_string(),
+                    embeds: vec!["说话者".to_string()],
+                    methods: vec![InterfaceMethodChunk {
+                        name: "取名".to_string(),
+                        param_types: vec!["字符串".to_string()],
+                        return_types: vec!["字符串".to_string()],
+                    }],
+                },
+            ]
+        );
+        assert_eq!(chunk.exports, vec!["说话者".to_string()]);
+        let slots: Vec<_> = chunk
+            .top_slots
+            .iter()
+            .map(|(name, slot)| (name.as_str(), *slot))
+            .collect();
+        assert_eq!(
+            slots,
+            vec![
+                ("甲", 0),
+                ("说话者", 1),
+                ("有名的说话者", 2),
+                ("鹦鹉", 3),
+                ("数量", 4),
+            ]
+        );
+        let entry = op_texts(&chunk.entry);
+        assert!(
+            entry[0].starts_with("CONST") && entry[0].contains("Nil"),
+            "{entry:?}"
+        );
+        assert!(entry[1].starts_with("STORE_LOCAL"), "{entry:?}");
+        assert!(
+            entry[2].starts_with("CONST") && entry[2].contains("Nil"),
+            "{entry:?}"
+        );
+        assert!(entry[3].starts_with("STORE_LOCAL"), "{entry:?}");
+    }
+
+    #[test]
+    fn native模型契约与字段别名完整对拍() {
+        let source = "\
+定义 原生(\"codec.user\") 模型 用户
+    原生(\"name\") 属性 字符串 姓名
+    属性 整数 年龄
+结束
+模型 普通
+    属性 任意 值
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(chunk.classes.len(), 2);
+        assert_eq!(chunk.classes[0].native_name.as_deref(), Some("codec.user"));
+        assert_eq!(
+            chunk.classes[0].field_aliases,
+            vec![Some("name".to_string()), None]
+        );
+        assert_eq!(chunk.classes[1].native_name, None);
+        assert_eq!(chunk.classes[1].field_aliases, vec![None]);
+    }
+
+    #[test]
+    fn 接口与native元数据任一关键字段差异都会使完整对拍失败() {
+        let interface_source = "\
+接口 说话者
+    嵌入 父接口
+    方法 说话(整数 次数) -> 字符串
+结束
+";
+        for case in 0..5 {
+            let (program, errors) = parse_program(interface_source);
+            assert!(errors.is_empty(), "{errors:?}");
+            let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+            let hir = lower_program(&program).expect("AST→HIR 应成功");
+            let mut hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+            match case {
+                0 => hir_chunk.interfaces[0].name = "其他".to_string(),
+                1 => hir_chunk.interfaces[0].embeds[0] = "其他父接口".to_string(),
+                2 => hir_chunk.interfaces[0].methods[0].name = "其他方法".to_string(),
+                3 => hir_chunk.interfaces[0].methods[0].param_types[0] = "字符串".to_string(),
+                4 => hir_chunk.interfaces[0].methods[0].return_types[0] = "整数".to_string(),
+                _ => unreachable!(),
+            }
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_chunks_parity(ast_chunk, hir_chunk);
+            }))
+            .expect_err("接口元数据差异必须导致对拍失败");
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default();
+            assert!(message.contains("interfaces 元数据不一致"), "{message}");
+        }
+
+        let class_source = "\
+定义 原生(\"codec.user\") 模型 用户
+    原生(\"name\") 属性 字符串 姓名
+结束
+";
+        for case in 0..2 {
+            let (program, errors) = parse_program(class_source);
+            assert!(errors.is_empty(), "{errors:?}");
+            let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+            let hir = lower_program(&program).expect("AST→HIR 应成功");
+            let mut hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+            if case == 0 {
+                hir_chunk.classes[0].native_name = Some("other.user".to_string());
+            } else {
+                hir_chunk.classes[0].field_aliases[0] = Some("other_name".to_string());
+            }
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_chunks_parity(ast_chunk, hir_chunk);
+            }))
+            .expect_err("native 元数据差异必须导致对拍失败");
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default();
+            assert!(message.contains("classes 元数据不一致"), "{message}");
+        }
+    }
+
+    #[test]
+    fn 非法接口顶层引用明确报错() {
+        let source = "接口 说话者\n    方法 说话()\n结束\n";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+
+        let mut duplicate = hir.clone();
+        let item = duplicate
+            .top_order
+            .iter()
+            .find(|item| matches!(item, fan_hir::HirTopItem::Interface { .. }))
+            .cloned()
+            .unwrap();
+        duplicate.top_order.push(item);
+        let err = lower_hir(&duplicate).expect_err("重复接口引用应失败");
+        assert!(err.contains("重复引用接口下标"), "实际错误：{err}");
+
+        let mut out_of_range = hir.clone();
+        out_of_range.top_order.push(fan_hir::HirTopItem::Interface {
+            interface_index: 99,
+        });
+        let err = lower_hir(&out_of_range).expect_err("越界接口引用应失败");
+        assert!(err.contains("超出 interfaces 范围"), "实际错误：{err}");
+
+        let mut missing = hir;
+        missing
+            .top_order
+            .retain(|item| !matches!(item, fan_hir::HirTopItem::Interface { .. }));
+        let err = lower_hir(&missing).expect_err("遗漏接口登记应失败");
+        assert!(err.contains("未在 top_order 中登记"), "实际错误：{err}");
     }
 }

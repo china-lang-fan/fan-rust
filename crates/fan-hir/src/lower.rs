@@ -16,13 +16,13 @@
 //! `通过 模块` 保留为带模块别名的递归作用域表达式，隐式接收者调用保留 receiver、
 //! 成员名、实参与 spaced 标记，普通间接调用保留任意已纳管 callee，Spawn 保留内部
 //! 调用并区分表达式与独立语句，普通函数表达式递归复用函数/参数/函数体降级，Defer
-//! 保留延迟调用或函数字面量及位置（实参提升由后端负责）。
+//! 保留延迟调用或函数字面量及位置（实参提升由后端负责），顶层 Interface 保留嵌入
+//! 与方法签名，native 模型及字段保留英文契约名。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
-//! 类型声明、方法标签/native/分段形态、函数表达式 native/分段/标签、Defer 的非法
-//! 目标或直接展开实参、模型 native 契约/标签、字段 native alias、非标识符模型
-//! Composite、Interface、非 VarDecl/Class/MethodDef/TypeDef 的 Public 或非 Public
-//! 顶层可见性包裹等）时返回
-//! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
+//! 接口/类型声明、方法标签/native/分段形态、函数表达式 native/分段/标签、Defer 的
+//! 非法目标或直接展开实参、模型标签、非标识符模型 Composite、非
+//! VarDecl/Class/MethodDef/Interface/TypeDef 的 Public 或非 Public 顶层可见性包裹等）
+//! 时返回 [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
 use fan_ast::stmt::{Stmt, Visibility};
@@ -31,8 +31,9 @@ use fan_ast::Program;
 use crate::error::LowerError;
 use crate::node::{
     HirBranch, HirClass, HirCompositeField, HirDictPair, HirExpr, HirExtensionMethod, HirField,
-    HirFunction, HirMethod, HirMixfix, HirNamedType, HirNativeDecl, HirParam, HirProgram, HirStmt,
-    HirSwitchBranch, HirSwitchKind, HirTopItem, HirVisibility,
+    HirFunction, HirInterface, HirInterfaceMethod, HirMethod, HirMixfix, HirNamedType,
+    HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind, HirTopItem,
+    HirVisibility,
 };
 
 /// 降级结果别名。
@@ -102,12 +103,16 @@ fn lower_top_level(
                     &mut hir.native_exports,
                     &mut hir.top_order,
                 ),
-                Stmt::Class(class) => lower_top_class(
-                    class,
-                    &mut hir.classes,
-                    &mut hir.exports,
-                    &mut hir.top_order,
-                ),
+                Stmt::Class(class) => lower_top_class(class, hir),
+                Stmt::Interface(interface) => {
+                    lower_top_interface(interface, hir)?;
+                    // 与 Class/TypeDef 一致：AST 直降先编译内部声明，再由可见性
+                    // 包裹层按 v.name 去重导出。
+                    if !hir.exports.contains(&v.name) {
+                        hir.exports.push(v.name.clone());
+                    }
+                    Ok(())
+                }
                 Stmt::MethodDef(method) => {
                     lower_top_method(method, hir, named_type_names)?;
                     // AST 直降在 Visibility 包裹层另行导出 declared_name；方法自身的
@@ -129,16 +134,12 @@ fn lower_top_level(
                 other => Err(LowerError::unsupported(
                     other.pos(),
                     stmt_name(other),
-                    "可见性包裹内层仅支持 VarDecl（函数/变量声明）、Class（普通模型）、MethodDef（模型方法）或 TypeDef（命名类型）",
+                    "可见性包裹内层仅支持 VarDecl（函数/变量声明）、Class（模型）、Interface（接口）、MethodDef（模型方法）或 TypeDef（命名类型）",
                 )),
             }
         }
-        Stmt::Class(class) => lower_top_class(
-            class,
-            &mut hir.classes,
-            &mut hir.exports,
-            &mut hir.top_order,
-        ),
+        Stmt::Class(class) => lower_top_class(class, hir),
+        Stmt::Interface(interface) => lower_top_interface(interface, hir),
         Stmt::MethodDef(method) => lower_top_method(method, hir, named_type_names),
         Stmt::TypeDef(type_def) => lower_top_type_def(type_def, hir),
         // 顶层导入：语句进 entry 保序，路径首次出现时进 imports 元数据（去重）。
@@ -176,21 +177,9 @@ fn lower_top_level(
     }
 }
 
-/// 降级一个顶层普通模型：严格保留自身字段与嵌入目标顺序，并登记 classes、
-/// exports 与 top_order。嵌入目标只保存名字，不做存在性或展开检查。
-fn lower_top_class(
-    class: &fan_ast::stmt::ClassStmt,
-    classes: &mut Vec<HirClass>,
-    exports: &mut Vec<String>,
-    top_order: &mut Vec<HirTopItem>,
-) -> LowerResult<()> {
-    if class.native.is_some() {
-        return Err(LowerError::unsupported(
-            class.pos,
-            "Stmt::Class",
-            "native 模型契约暂未纳入 HIR 普通模型数据面档",
-        ));
-    }
+/// 降级一个顶层普通或 native 模型：严格保留自身字段、嵌入目标与原生契约顺序，
+/// 并登记 classes、exports 与 top_order。嵌入目标只保存名字，不做存在性或展开检查。
+fn lower_top_class(class: &fan_ast::stmt::ClassStmt, hir: &mut HirProgram) -> LowerResult<()> {
     if !class.tags.is_empty() {
         return Err(LowerError::unsupported(
             class.pos,
@@ -198,14 +187,6 @@ fn lower_top_class(
             "模型标签属演进中的标签分派面，本档暂不支持",
         ));
     }
-    if let Some(field) = class.fields.iter().find(|f| f.native_alias.is_some()) {
-        return Err(LowerError::unsupported(
-            field.pos,
-            "FieldDecl.native_alias",
-            "字段级 native 契约暂未纳入 HIR 普通模型数据面档",
-        ));
-    }
-
     let fields = class
         .fields
         .iter()
@@ -213,21 +194,53 @@ fn lower_top_class(
             name: field.name.clone(),
             type_name: field.type_.0.clone(),
             visibility: map_visibility(field.visibility),
+            native_alias: field.native_alias.clone(),
             pos: field.pos,
         })
         .collect();
-    if class.visibility == Visibility::Public && !exports.contains(&class.name) {
-        exports.push(class.name.clone());
+    if class.visibility == Visibility::Public && !hir.exports.contains(&class.name) {
+        hir.exports.push(class.name.clone());
     }
-    let class_index = classes.len();
-    classes.push(HirClass {
+    let class_index = hir.classes.len();
+    hir.classes.push(HirClass {
         name: class.name.clone(),
         fields,
         embeds: class.embeds.clone(),
+        native: class.native.as_ref().map(|native| lower_native(native)),
         visibility: map_visibility(class.visibility),
         pos: class.pos,
     });
-    top_order.push(HirTopItem::Class { class_index });
+    hir.top_order.push(HirTopItem::Class { class_index });
+    Ok(())
+}
+
+/// 降级一个顶层接口：原样保留嵌入和方法签名，不做嵌入展平或签名检查。
+fn lower_top_interface(
+    interface: &fan_ast::stmt::InterfaceStmt,
+    hir: &mut HirProgram,
+) -> LowerResult<()> {
+    let mut methods = Vec::with_capacity(interface.methods.len());
+    for method in &interface.methods {
+        methods.push(HirInterfaceMethod {
+            name: method.name.clone(),
+            params: lower_params(&method.params)?,
+            return_types: method.return_types.iter().map(|t| t.0.clone()).collect(),
+            pos: method.pos,
+        });
+    }
+    if interface.visibility == Visibility::Public && !hir.exports.contains(&interface.name) {
+        hir.exports.push(interface.name.clone());
+    }
+    let interface_index = hir.interfaces.len();
+    hir.interfaces.push(HirInterface {
+        name: interface.name.clone(),
+        embeds: interface.embeds.clone(),
+        methods,
+        visibility: map_visibility(interface.visibility),
+        pos: interface.pos,
+    });
+    hir.top_order
+        .push(HirTopItem::Interface { interface_index });
     Ok(())
 }
 
@@ -392,6 +405,25 @@ fn lower_native(decl: &fan_ast::expr::NativeDecl) -> HirNativeDecl {
     }
 }
 
+/// 降级函数或接口方法的形参；默认值表达式与函数体使用同一表达式边界。
+fn lower_params(params: &[fan_ast::Parameter]) -> LowerResult<Vec<HirParam>> {
+    let mut lowered = Vec::with_capacity(params.len());
+    for p in params {
+        let default = p
+            .default
+            .as_ref()
+            .map(|d| Ok(Box::new(lower_expr(d)?)))
+            .transpose()?;
+        lowered.push(HirParam {
+            name: p.name.clone(),
+            type_name: p.type_.0.clone(),
+            variadic: p.variadic,
+            default,
+        });
+    }
+    Ok(lowered)
+}
+
 /// 降级一个函数字面量为 HIR 函数。
 fn lower_function(
     name: &str,
@@ -410,21 +442,7 @@ fn lower_function(
         None
     };
 
-    let mut params = Vec::with_capacity(func.params.len());
-    for p in &func.params {
-        // 默认值表达式走与函数体相同的降级通路；未支持的表达式由 lower_expr 拦截。
-        let default = p
-            .default
-            .as_ref()
-            .map(|d| Ok(Box::new(lower_expr(d)?)))
-            .transpose()?;
-        params.push(HirParam {
-            name: p.name.clone(),
-            type_name: p.type_.0.clone(),
-            variadic: p.variadic,
-            default,
-        });
-    }
+    let params = lower_params(&func.params)?;
 
     // 原生绑定：结构化承载契约，兜底函数体仍照常降级（回退语义要求体不丢）。
     let native = func.native.as_ref().map(|d| lower_native(d));
@@ -659,6 +677,11 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             type_def.pos,
             "Stmt::TypeDef",
             "命名类型声明仅支持模块顶层，函数或块内类型声明暂不支持",
+        )),
+        Stmt::Interface(interface) => Err(LowerError::unsupported(
+            interface.pos,
+            "Stmt::Interface",
+            "接口声明仅支持模块顶层，函数或块内接口声明暂不支持",
         )),
         other => Err(LowerError::unsupported(
             other.pos(),

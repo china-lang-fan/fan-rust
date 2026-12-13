@@ -84,4 +84,7 @@ impl std::fmt::Display for HirVersion {
 /// - `0.26`（Defer 延迟语句档）：minor 追加 HirStmt::Defer，递归保留延迟调用
 ///   或函数字面量及源码位置；实参提升、合成闭包索引与 upvalue 由后端生成，
 ///   不进入 HIR，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 26);
+/// - `0.27`（Interface 与 native 模型档）：minor 追加 HirInterface、
+///   HirInterfaceMethod、HirProgram.interfaces 与 HirTopItem::Interface，
+///   并为 HirClass/HirField 追加可选 native 契约字段，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 27);

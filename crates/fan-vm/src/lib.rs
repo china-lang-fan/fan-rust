@@ -2833,4 +2833,117 @@ c.收集(1, 2, 3)
             Object::array(vec![Object::string("磁盘满"), Object::string("IO_FULL")])
         );
     }
+
+    #[test]
+    fn hir接口嵌入满足判断转换与方法调用执行对拍() {
+        let source = "\
+接口 有名的说话者
+    嵌入 说话者
+    嵌入 命名者
+结束
+接口 说话者
+    方法 说话() -> 字符串
+结束
+接口 命名者
+    方法 取名() -> 字符串
+结束
+模型 鹦鹉
+    属性 字符串 名
+结束
+定义 鹦鹉 的 方法 说话() -> 字符串
+    返回 \"你好\"
+结束
+定义 鹦鹉 的 方法 取名() -> 字符串
+    返回 自己.名
+结束
+定义 函数 检查接口(任意 鸟)
+    变量 满足 = 鸟 是 有名的说话者
+    变量 转换后、成功 = 鸟 转为 有名的说话者
+    返回 [满足, 成功, 转换后.说话(), 转换后.取名()]
+结束
+变量 鸟 = 鹦鹉{名: \"小彩\"}
+检查接口(鸟)
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::Bool(true),
+                Object::Bool(true),
+                Object::string("你好"),
+                Object::string("小彩"),
+            ])
+        );
+    }
+
+    #[test]
+    fn hir接口缺失与循环嵌入保持相同链接结果() {
+        let missing = "\
+接口 子接口
+    嵌入 不存在的父接口
+    方法 自身()
+结束
+模型 实现
+结束
+定义 实现 的 方法 自身()
+    返回 1
+结束
+变量 物 = 实现{}
+物 是 子接口
+";
+        // 现有 VM 展平失败时保留已注册的原始接口；本用例只要求两路径结果/错误一致，
+        // 不在本档改变既有链接诊断或趁机统一接口边界。
+        let _ = run_hir_execution_parity(missing);
+
+        let cycle = "\
+接口 甲
+    嵌入 乙
+结束
+接口 乙
+    嵌入 甲
+    方法 自身()
+结束
+模型 实现
+结束
+定义 实现 的 方法 自身()
+    返回 1
+结束
+变量 物 = 实现{}
+物 是 乙
+";
+        let _ = run_hir_execution_parity(cycle);
+    }
+
+    #[test]
+    fn hir原生模型经codec探针往返执行对拍() {
+        let source = "\
+定义 原生(\"codec.echoUser\") 函数 回声用户(任意 入参)
+    返回 入参
+结束
+定义 原生(\"codec.echoList\") 函数 回声组(任意 入参)
+    返回 入参
+结束
+定义 原生(\"codec.user\") 模型 用户
+    原生(\"name\") 属性 字符串 姓名
+    属性 整数 年龄
+结束
+定义 原生(\"codec.team\") 模型 团队
+    原生(\"name\") 属性 字符串 名称
+    原生(\"成员\") 属性 成员
+结束
+变量 某人 = 用户{姓名: \"凡\", 年龄: 3}
+变量 回来的 = 回声用户(某人)
+变量 组 = 团队{名称: \"甲\", 成员: [1, 2, 3]}
+变量 回来的组 = 回声组(组)
+[回来的.姓名, 回来的.年龄, 回来的组.名称, 回来的组.成员]
+";
+        assert_eq!(
+            run_hir_native_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::string("凡"),
+                Object::Int(3),
+                Object::string("甲"),
+                Object::array(vec![Object::Int(1), Object::Int(2), Object::Int(3)]),
+            ])
+        );
+    }
 }

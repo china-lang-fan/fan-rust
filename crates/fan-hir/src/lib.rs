@@ -17,8 +17,8 @@
 //! ## H1 切片范围
 //!
 //! 当前切片已覆盖顶层函数、普通/成员/间接调用、普通 lambda/嵌套函数、Defer、
-//! 控制流、模型/方法与 Spawn 等构造。仍未承接的 EVOLVING 特性（Interface、
-//! 模型 native 契约等）由降级器显式返回
+//! 控制流、模型/方法、Interface、native 模型契约与 Spawn 等构造。仍未承接的
+//! EVOLVING 特性（Ternary、Check、Tag、模型标签等）由降级器显式返回
 //! [`LowerError::UnsupportedConstruct`]，不静默分歧。
 //!
 //! 三套版本号职责平行：语言契约版本管接口稳定性、[`HirVersion`] 管 HIR 结构、
@@ -32,9 +32,9 @@ pub mod version;
 pub use error::LowerError;
 pub use lower::{lower_program, LowerResult};
 pub use node::{
-    HirBranch, HirClass, HirCompositeField, HirExpr, HirField, HirFunction, HirMethod, HirMixfix,
-    HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind, HirTopItem,
-    HirVisibility,
+    HirBranch, HirClass, HirCompositeField, HirExpr, HirField, HirFunction, HirInterface,
+    HirInterfaceMethod, HirMethod, HirMixfix, HirNativeDecl, HirParam, HirProgram, HirStmt,
+    HirSwitchBranch, HirSwitchKind, HirTopItem, HirVisibility,
 };
 pub use version::{HirVersion, HIR_VERSION};
 
@@ -52,9 +52,9 @@ mod tests {
     }
 
     #[test]
-    fn 当前版本为零点二十六() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 26));
-        assert_eq!(HIR_VERSION.to_string(), "0.26");
+    fn 当前版本为零点二十七() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 27));
+        assert_eq!(HIR_VERSION.to_string(), "0.27");
     }
 
     #[test]
@@ -1998,18 +1998,8 @@ mod tests {
     }
 
     #[test]
-    fn 模型切片外构造与非标识符composite均显式报错() {
+    fn 模型标签与非标识符composite均显式报错() {
         let cases = [
-            (
-                "定义 原生(\"codec.user\") 模型 用户\n    属性 字符串 姓名\n结束\n",
-                "Stmt::Class",
-                "native 模型契约",
-            ),
-            (
-                "模型 用户\n    原生(\"name\") 属性 字符串 姓名\n结束\n",
-                "FieldDecl.native_alias",
-                "字段级 native 契约",
-            ),
             ("@标记\n模型 带标签\n结束\n", "Stmt::Class", "模型标签"),
             (
                 "定义 函数 构造()\n    变量 p = 模块.坐标{横向: 1}\n    返回 p\n结束\n",
@@ -2036,6 +2026,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn native模型与字段契约完整降级() {
+        let source = "\
+定义 原生(\"codec.user\") 模型 用户
+    原生(\"name\") 属性 字符串 姓名
+    属性 整数 年龄
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.classes.len(), 1);
+        let class = &hir.classes[0];
+        assert_eq!(class.name, "用户");
+        let native = class.native.as_ref().expect("模型 native 应被保留");
+        assert_eq!(native.spec, "codec.user");
+        assert_eq!(native.module.as_deref(), Some("codec"));
+        assert_eq!(native.name, "user");
+        assert_eq!(class.fields.len(), 2);
+        assert_eq!(class.fields[0].name, "姓名");
+        assert_eq!(class.fields[0].native_alias.as_deref(), Some("name"));
+        assert_eq!(class.fields[1].name, "年龄");
+        assert_eq!(class.fields[1].native_alias, None);
+        assert_eq!(hir.top_order, vec![HirTopItem::Class { class_index: 0 }]);
+    }
+
+    #[test]
+    fn 接口保留嵌入方法签名可见性与顶层顺序() {
+        let source = "\
+公开 接口 有名的说话者
+    嵌入 未来接口
+    嵌入 未来接口
+    方法 说话(整数 次数, 任意... 其余) -> 字符串
+    方法 取名(字符串 前缀 = \"名\") -> 字符串
+结束
+函数 甲()
+    返回 空
+结束
+模型 鹦鹉
+结束
+变量 数量 = 1
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.interfaces.len(), 1);
+        let interface = &hir.interfaces[0];
+        assert_eq!(interface.name, "有名的说话者");
+        assert_eq!(interface.embeds, vec!["未来接口", "未来接口"]);
+        assert_eq!(interface.visibility, HirVisibility::Public);
+        assert_eq!(interface.pos.line, 1);
+        assert_eq!(interface.methods.len(), 2);
+        assert_eq!(interface.methods[0].name, "说话");
+        assert_eq!(interface.methods[0].return_types, vec!["字符串"]);
+        assert_eq!(interface.methods[0].params.len(), 2);
+        assert_eq!(interface.methods[0].params[0].name, "次数");
+        assert_eq!(interface.methods[0].params[0].type_name, "整数");
+        assert!(!interface.methods[0].params[0].variadic);
+        assert_eq!(interface.methods[0].params[1].name, "其余");
+        assert_eq!(interface.methods[0].params[1].type_name, "");
+        assert!(interface.methods[0].params[1].variadic);
+        assert_eq!(interface.methods[1].name, "取名");
+        assert_eq!(interface.methods[1].return_types, vec!["字符串"]);
+        assert_eq!(interface.methods[1].params[0].name, "前缀");
+        assert_eq!(interface.methods[1].params[0].type_name, "字符串");
+        assert!(matches!(
+            interface.methods[1].params[0].default.as_deref(),
+            Some(HirExpr::Str(value, _)) if value == "名"
+        ));
+        assert_eq!(hir.functions.len(), 1, "接口签名不应进入函数表");
+        assert_eq!(hir.exports, vec!["有名的说话者"]);
+        assert_eq!(
+            hir.top_order,
+            vec![
+                HirTopItem::Interface { interface_index: 0 },
+                HirTopItem::Function {
+                    name: "甲".to_string(),
+                    func_index: 0,
+                },
+                HirTopItem::Class { class_index: 0 },
+                HirTopItem::Entry(0),
+            ]
+        );
+        let debug = format!("{interface:?}");
+        assert!(!debug.contains("StoreLocal"));
+        assert!(!debug.contains("InterfaceChunk"));
     }
 
     #[test]
@@ -2085,7 +2159,7 @@ mod tests {
     }
 
     #[test]
-    fn 类型声明与接口的块级和顶层边界明确报错() {
+    fn 类型声明与接口的块级边界明确报错() {
         let cases = [
             (
                 "定义 函数 内部()\n    类型 状态 整数\n结束\n",
@@ -2093,9 +2167,9 @@ mod tests {
                 "仅支持模块顶层",
             ),
             (
-                "接口 说话者\n    方法 说话() -> 字符串\n结束\n",
+                "定义 函数 内部()\n    接口 内部接口\n        方法 说话()\n    结束\n结束\n",
                 "Stmt::Interface",
-                "暂不支持",
+                "接口声明仅支持模块顶层",
             ),
         ];
         for (source, expected_what, expected_reason) in cases {

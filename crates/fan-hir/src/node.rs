@@ -18,10 +18,11 @@
 //!   Composite 字面量、普通模型方法、基本类型/命名类型扩展方法与 `自己` 接收者，
 //!   以及 `是`/`转为`、命名类型声明、`通过 模块` 作用域表达式、隐式接收者调用、
 //!   非标识符/非成员 callee 的普通间接调用、Spawn 派生表达式/语句、普通
-//!   匿名/箭头/局部具名函数表达式（嵌套函数与捕获由后端解析），以及 Defer
-//!   延迟语句（实参提升、合成闭包与 upvalue 由后端生成）。
-//!   字段/下标目标的读改写、函数表达式 native/mixfix/标签、模型 native
-//!   契约/方法标签、Interface 及其余构造仍由降级器 fail-fast 拒绝。
+//!   匿名/箭头/局部具名函数表达式（嵌套函数与捕获由后端解析）、Defer
+//!   延迟语句（实参提升、合成闭包与 upvalue 由后端生成）、顶层 Interface
+//!   签名，以及 native 模型/字段契约。
+//!   字段/下标目标的读改写、函数表达式 native/mixfix/标签、模型标签、
+//!   方法标签及其余构造仍由降级器 fail-fast 拒绝。
 
 use fan_ast::Position;
 
@@ -32,8 +33,10 @@ pub struct HirProgram {
     pub entry: Vec<HirStmt>,
     /// 顶层函数集合（含原生绑定函数；后者不生成字节码函数体）。
     pub functions: Vec<HirFunction>,
-    /// 顶层普通模型集合，按源码声明顺序排列。
+    /// 顶层普通及 native 模型集合，按源码声明顺序排列。
     pub classes: Vec<HirClass>,
+    /// 顶层接口声明集合，按源码声明顺序排列。
+    pub interfaces: Vec<HirInterface>,
     /// 顶层普通模型方法集合，按源码声明顺序排列。
     pub methods: Vec<HirMethod>,
     /// 顶层基本类型/命名类型扩展方法集合，按源码声明顺序排列。
@@ -71,6 +74,11 @@ pub enum HirTopItem {
         /// 在 `HirProgram.classes` 中的下标；不是后端类表索引。
         class_index: usize,
     },
+    /// 顶层接口声明，以 `HirProgram.interfaces` 下标引用对应接口。
+    Interface {
+        /// 在 `HirProgram.interfaces` 中的下标；不是后端接口表索引。
+        interface_index: usize,
+    },
     /// 顶层普通模型方法声明，以 `HirProgram.methods` 下标引用对应方法。
     Method {
         /// 在 `HirProgram.methods` 中的下标；不是后端函数表或方法表索引。
@@ -102,7 +110,7 @@ pub enum HirVisibility {
     Private,
 }
 
-/// 一个普通模型字段的源码语义。
+/// 一个模型字段的源码语义。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirField {
     /// 字段名。
@@ -111,11 +119,13 @@ pub struct HirField {
     pub type_name: String,
     /// 字段可见性。
     pub visibility: HirVisibility,
+    /// 字段级原生契约键；无 `原生("...")` 声明时为 None。
+    pub native_alias: Option<String>,
     /// 字段声明位置。
     pub pos: Position,
 }
 
-/// 一个普通模型声明；native 契约和标签不在本档承接范围内。
+/// 一个普通或 native 模型声明；模型标签不在本档承接范围内。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirClass {
     /// 模型名。
@@ -124,9 +134,39 @@ pub struct HirClass {
     pub fields: Vec<HirField>,
     /// 嵌入目标名，严格按 AST 中的嵌入声明顺序保存；不解析或展开目标模型。
     pub embeds: Vec<String>,
+    /// 模型级原生契约；普通模型为 None。
+    pub native: Option<HirNativeDecl>,
     /// 模型可见性。
     pub visibility: HirVisibility,
     /// 模型声明位置。
+    pub pos: Position,
+}
+
+/// 一个顶层接口声明；嵌入和方法签名均不在这里解析或展平。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirInterface {
+    /// 接口名。
+    pub name: String,
+    /// 嵌入的接口名，严格按 AST 顺序保存。
+    pub embeds: Vec<String>,
+    /// 自身声明的方法签名，严格按源码顺序保存。
+    pub methods: Vec<HirInterfaceMethod>,
+    /// 接口可见性。
+    pub visibility: HirVisibility,
+    /// 接口声明位置。
+    pub pos: Position,
+}
+
+/// 接口中的一个方法签名（无函数体）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirInterfaceMethod {
+    /// 方法名。
+    pub name: String,
+    /// 完整形参信息；字节码后端只使用声明类型名。
+    pub params: Vec<HirParam>,
+    /// 返回类型名列表；未标注时为空。
+    pub return_types: Vec<String>,
+    /// 方法签名位置。
     pub pos: Position,
 }
 
