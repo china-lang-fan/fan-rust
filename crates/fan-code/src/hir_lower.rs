@@ -13,7 +13,7 @@
 //!   构造在 AST→HIR 阶段拒绝，非法内部 HIR 由本后端显式报错。
 
 use fan_ast::DeclType;
-use fan_hir::{HirExpr, HirProgram, HirStmt, HirSwitchKind};
+use fan_hir::{HirExpr, HirMixfix, HirProgram, HirStmt, HirSwitchKind};
 
 use crate::chunk::{
     Arity, ChunkBuilder, ClassChunk, FunctionChunk, InterfaceChunk, InterfaceMethodChunk,
@@ -1296,6 +1296,47 @@ impl LowerCtx {
         Ok(())
     }
 
+    /// 分段调用的共同降级：只按源码顺序编译实参，登记模块级段结构表，
+    /// 最后发 MixfixCall。Ident 与 Member callee 共用；Member receiver 不编译，
+    /// 与 AST 直降 compile_call 在普通 callee 分派前返回的行为一致。
+    fn lower_mixfix_call(
+        &mut self,
+        info: &HirMixfix,
+        args: &[HirExpr],
+        builder: &mut ChunkBuilder,
+        scope: &mut LexicalScopes,
+    ) -> HirLowerResult<()> {
+        if args.iter().any(|a| matches!(a, HirExpr::Spread { .. })) {
+            return Err("分段函数调用不支持展开参数 ...".to_string());
+        }
+        let chunk_info = MixfixChunk {
+            root: info.root.clone(),
+            segments: info.segments.clone(),
+            connectors: info.connectors.clone(),
+            group_sizes: info.group_sizes.clone(),
+            signature: String::new(),
+        };
+        let info_index = {
+            let mut table = self.mixfix_calls.borrow_mut();
+            if let Some(existing) = table.iter().position(|m| {
+                m.segments == chunk_info.segments
+                    && m.connectors == chunk_info.connectors
+                    && m.group_sizes == chunk_info.group_sizes
+            }) {
+                existing as u16
+            } else {
+                let idx = table.len() as u16;
+                table.push(chunk_info);
+                idx
+            }
+        };
+        for arg in args {
+            self.lower_expr(arg, builder, scope)?;
+        }
+        builder.emit(Opcode::MixfixCall(info_index, args.len() as u8));
+        Ok(())
+    }
+
     fn lower_expr(
         &mut self,
         expr: &HirExpr,
@@ -1318,35 +1359,7 @@ impl LowerCtx {
                 // 分段（mixfix）调用最优先：段结构在编译期确定，登记模块表后发 MixfixCall，
                 // 不走 native/普通分派。与 AST 直降 compile_call 的 mixfix 臂同构。
                 if let Some(info) = mixfix {
-                    if args.iter().any(|a| matches!(a, HirExpr::Spread { .. })) {
-                        return Err("分段函数调用不支持展开参数 ...".to_string());
-                    }
-                    let chunk_info = MixfixChunk {
-                        root: info.root.clone(),
-                        segments: info.segments.clone(),
-                        connectors: info.connectors.clone(),
-                        group_sizes: info.group_sizes.clone(),
-                        signature: String::new(),
-                    };
-                    let info_index = {
-                        let mut table = self.mixfix_calls.borrow_mut();
-                        if let Some(existing) = table.iter().position(|m| {
-                            m.segments == chunk_info.segments
-                                && m.connectors == chunk_info.connectors
-                                && m.group_sizes == chunk_info.group_sizes
-                        }) {
-                            existing as u16
-                        } else {
-                            let idx = table.len() as u16;
-                            table.push(chunk_info);
-                            idx
-                        }
-                    };
-                    for arg in args {
-                        self.lower_expr(arg, builder, scope)?;
-                    }
-                    builder.emit(Opcode::MixfixCall(info_index, args.len() as u8));
-                    return Ok(());
+                    return self.lower_mixfix_call(info, args, builder, scope);
                 }
                 // AST 在命名类型/native 分派前先判断名字是否已绑定；这个查询也会
                 // 为顶层函数等根绑定登记 upvalue，即使随后走 CallNative 而不压 callee。
@@ -1441,6 +1454,10 @@ impl LowerCtx {
                     builder.emit(Opcode::Call(args.len() as u8));
                 }
                 Ok(())
+            }
+            HirExpr::MemberMixfixCall { args, mixfix, .. } => {
+                // receiver/name 是 HIR 源码信息；当前 AST 直降不编译 Member callee。
+                self.lower_mixfix_call(mixfix, args, builder, scope)
             }
             HirExpr::IndirectCall { callee, args, .. } => {
                 // 与 AST compile_call 的普通间接 callee 路径同构：实参先入栈，
@@ -3527,6 +3544,59 @@ mod tests {
             mnemonics(&main_fn.body).iter().any(|m| m == "MIXFIX_CALL"),
             "主函数应发 MixfixCall"
         );
+    }
+
+    #[test]
+    fn member分段调用完整模块结构与不加载receiver对拍() {
+        let source = "\
+导入 \"基础/模块工具\" 作为 工具
+导入 \"时间/时间\" 作为 时间模块
+导入 \"文本/字符串\" 作为 字符串模块
+
+函数 测试跨模块分段函数()
+    返回 工具.求([3, 9, 2])的最大值()
+结束
+
+函数 测试时间加减()
+    变量 时间戳 = 1000000
+    返回 时间模块.在(时间戳)上加秒(5)
+结束
+
+函数 测试字符串替换()
+    变量 甲 = 字符串模块.把(\"a-b-a\")里的(\"a\")替换成(\"X\")
+    变量 乙 = 字符串模块.把(\"abc\")里的(\"\")替换成(\"X\")
+    返回 甲
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(chunk.mixfix_calls.len(), 3, "同构字符串调用应去重");
+        for name in ["测试跨模块分段函数", "测试时间加减", "测试字符串替换"] {
+            let function = chunk
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("应存在函数 {name}"));
+            assert!(
+                function.upvalues.is_empty(),
+                "{name} 不应登记模块 receiver upvalue"
+            );
+            let ops = mnemonics(&function.body);
+            assert!(
+                ops.iter().any(|op| op == "MIXFIX_CALL"),
+                "{name} 应发 MixfixCall：{ops:?}"
+            );
+            for forbidden in ["LOAD_UPVALUE", "GET_MEMBER", "CALL"] {
+                assert!(
+                    !ops.iter().any(|op| op == forbidden),
+                    "{name} 不应额外发射 {forbidden}：{ops:?}"
+                );
+            }
+        }
     }
 
     #[test]

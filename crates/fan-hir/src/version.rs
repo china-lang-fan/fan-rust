@@ -87,4 +87,7 @@ impl std::fmt::Display for HirVersion {
 /// - `0.27`（Interface 与 native 模型档）：minor 追加 HirInterface、
 ///   HirInterfaceMethod、HirProgram.interfaces 与 HirTopItem::Interface，
 ///   并为 HirClass/HirField 追加可选 native 契约字段，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 27);
+/// - `0.28`（Member 分段调用档）：minor 追加 HirExpr::MemberMixfixCall，
+///   保留 Member callee 的 receiver/name 与完整分段结构；既有 Call/MethodCall
+///   形状及普通调用语义不变，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 28);

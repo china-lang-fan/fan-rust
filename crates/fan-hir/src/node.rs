@@ -10,7 +10,8 @@
 //! - 当前覆盖切片：顶层函数、整数字面量、普通调用、返回/表达式语句、局部声明/赋值
 //!   （含无初值单变量声明）、控制流（Block/If/While/Repeat/Times/ForEach/Break/Continue）、
 //!   Switch 多分支判断、二元运算（含短路逻辑）、基础字面量（字符串/布尔/空值/小数/字符）、
-//!   字符串插值、一元运算，成员/下标访问、方法调用、无括号零参调用与字段/下标赋值，
+//!   字符串插值、一元运算，成员/下标访问、普通方法调用、Member 分段调用、
+//!   无括号零参调用与字段/下标赋值，
 //!   以及数组/字典/元组/切片字面量、展开与多目标声明/赋值、标识符目标的复合赋值与自增自减；
 //!   另承载原生绑定（`定义 原生("...") 函数`）、顶层可见性/公开导出（`公开`）、模块导入
 //!   （`导入 "..." 作为 ...`）、默认参数（`HirParam.default`）与分段/混fix 函数
@@ -672,7 +673,7 @@ pub enum HirExpr {
         /// 访问起始位置。
         pos: Position,
     },
-    /// 方法调用 `obj.m(args)`（AST 中 callee 为成员访问的调用）。
+    /// 普通方法调用 `obj.m(args)`（callee 为成员访问且不带分段结构）。
     ///
     /// 与按名 [`HirExpr::Call`] 区分：本节点显式携带接收者；后端按
     /// 「实参压栈 → 接收者压栈 → GetMember 取可调用值 → Call」降级。
@@ -683,6 +684,22 @@ pub enum HirExpr {
         name: String,
         /// 显式实参（不含接收者）。
         args: Vec<HirExpr>,
+        /// 调用起始位置。
+        pos: Position,
+    },
+    /// callee 为成员访问的分段调用 `工具.求(x)的最大值()`。
+    ///
+    /// receiver/name 保留源码中的 Member callee 结构，完整段信息由 mixfix 承载。
+    /// 当前字节码后端沿用 AST 直降契约：只降低 args，不额外求值 receiver。
+    MemberMixfixCall {
+        /// Member callee 的接收者表达式。
+        receiver: Box<HirExpr>,
+        /// parser 写入 Member 的首段或完整连接名。
+        name: String,
+        /// 按源码顺序排列的全部分段实参。
+        args: Vec<HirExpr>,
+        /// 完整分段调用结构。
+        mixfix: Box<HirMixfix>,
         /// 调用起始位置。
         pos: Position,
     },
@@ -806,7 +823,9 @@ impl HirExpr {
             HirExpr::Update { pos, .. } => *pos,
             HirExpr::Member { pos, .. } => *pos,
             HirExpr::Index { pos, .. } => *pos,
-            HirExpr::MethodCall { pos, .. } | HirExpr::ImplicitReceiverCall { pos, .. } => *pos,
+            HirExpr::MethodCall { pos, .. }
+            | HirExpr::MemberMixfixCall { pos, .. }
+            | HirExpr::ImplicitReceiverCall { pos, .. } => *pos,
             HirExpr::MaybeCall { pos, .. } => *pos,
             HirExpr::Array { pos, .. } => *pos,
             HirExpr::Tuple { pos, .. } => *pos,

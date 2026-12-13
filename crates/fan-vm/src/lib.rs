@@ -1493,6 +1493,37 @@ mod tests {
     }
 
     #[test]
+    fn hir_member分段跨模块与三段调用执行对拍() {
+        let mut sources = std::collections::HashMap::new();
+        sources.insert(
+            "工具".to_string(),
+            "公开 函数 求(数组 数列)的最大值() -> 整数\n\
+             \t变量 结果 = 数列[0]\n\
+             \t遍历 数列 中的 值\n\
+             \t\t如果 值 > 结果 那么\n\
+             \t\t\t结果 = 值\n\
+             \t\t结束\n\
+             \t结束\n\
+             \t返回 结果\n\
+             结束\n\
+             公开 函数 计算(整数 甲)加上(整数 乙)再乘(整数 丙) -> 整数\n\
+             \t返回 (甲 + 乙) * 丙\n\
+             结束\n"
+                .to_string(),
+        );
+        let main = "\
+导入 \"工具\" 作为 工具
+变量 最大值 = 工具.求([3, 9, 2])的最大值()
+变量 计算值 = 工具.计算(1)加上(2)再乘(3)
+[最大值, 计算值]
+";
+        assert_eq!(
+            run_hir_modules_execution_parity(main, sources).unwrap(),
+            Object::array(vec![Object::Int(9), Object::Int(9)])
+        );
+    }
+
+    #[test]
     fn 崩溃恢复后规范错误携带非空调用栈() {
         // 回归：VM 调用字节码函数时未向 Runtime 压函数帧，导致 崩溃了 的错误
         // 调用栈恒为空，与树遍历求值器不一致。

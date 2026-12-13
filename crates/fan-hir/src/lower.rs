@@ -700,7 +700,52 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             pos: id.pos,
         }),
         Expr::Call(call) => {
-            // 方法调用：callee 为成员访问时转 MethodCall（后端按 实参→接收者→
+            // 分段信息必须先于 callee 的普通调用分类处理，否则 Member 会被提前
+            // 降成 MethodCall 并丢失 mixfix。parser 只为 Ident/Member 首段生成
+            // mixfix；手工 AST 中的其他 callee 继续明确拒绝。
+            if let Some(info) = &call.mixfix {
+                let mixfix = Box::new(HirMixfix {
+                    root: info.root.clone(),
+                    segments: info.segments.clone(),
+                    connectors: info.connectors.clone(),
+                    group_sizes: info.group_sizes.clone(),
+                });
+                return match &*call.callee {
+                    Expr::Ident(id) => {
+                        let args = call
+                            .args
+                            .iter()
+                            .map(lower_expr)
+                            .collect::<LowerResult<Vec<_>>>()?;
+                        Ok(HirExpr::Call {
+                            name: id.name.clone(),
+                            args,
+                            mixfix: Some(mixfix),
+                            pos: call.pos,
+                        })
+                    }
+                    Expr::Member(m) => {
+                        let args = call
+                            .args
+                            .iter()
+                            .map(lower_expr)
+                            .collect::<LowerResult<Vec<_>>>()?;
+                        Ok(HirExpr::MemberMixfixCall {
+                            receiver: Box::new(lower_expr(&m.object)?),
+                            name: m.name.clone(),
+                            args,
+                            mixfix,
+                            pos: call.pos,
+                        })
+                    }
+                    _ => Err(LowerError::unsupported(
+                        call.pos,
+                        "CallExpr.mixfix",
+                        "非标识符/非成员 callee 的分段调用暂不支持",
+                    )),
+                };
+            }
+            // 普通方法调用：callee 为成员访问时转 MethodCall（后端按 实参→接收者→
             // GetMember→Call 降级）；其他非 Ident callee 走 IndirectCall。
             if let Expr::Member(m) = &*call.callee {
                 let args = call
@@ -716,15 +761,7 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
                 });
             }
             // 间接调用：Index、嵌套 Call 等 callee 作为独立表达式递归承载。
-            // parser 只会为 Ident/Member 首段生成 mixfix；手工 AST 不得丢弃该元数据。
             let Expr::Ident(id) = &*call.callee else {
-                if call.mixfix.is_some() {
-                    return Err(LowerError::unsupported(
-                        call.pos,
-                        "CallExpr.mixfix",
-                        "非标识符/非成员 callee 的分段调用暂不支持",
-                    ));
-                }
                 let args = call
                     .args
                     .iter()
@@ -743,23 +780,10 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
                 .iter()
                 .map(lower_expr)
                 .collect::<LowerResult<Vec<_>>>()?;
-            // 分段（mixfix）调用：段结构后端中立承载，普通调用为 None。
-            let mixfix = call
-                .mixfix
-                .as_ref()
-                .map(|info| {
-                    Ok::<Box<HirMixfix>, LowerError>(Box::new(HirMixfix {
-                        root: info.root.clone(),
-                        segments: info.segments.clone(),
-                        connectors: info.connectors.clone(),
-                        group_sizes: info.group_sizes.clone(),
-                    }))
-                })
-                .transpose()?;
             Ok(HirExpr::Call {
                 name,
                 args,
-                mixfix,
+                mixfix: None,
                 pos: call.pos,
             })
         }

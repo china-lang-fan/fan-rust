@@ -52,9 +52,9 @@ mod tests {
     }
 
     #[test]
-    fn 当前版本为零点二十七() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 27));
-        assert_eq!(HIR_VERSION.to_string(), "0.27");
+    fn 当前版本为零点二十八() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 28));
+        assert_eq!(HIR_VERSION.to_string(), "0.28");
     }
 
     #[test]
@@ -296,6 +296,48 @@ mod tests {
             _ => false,
         });
         assert!(has_mixfix_call, "主函数应含分段调用");
+    }
+
+    #[test]
+    fn member分段调用保留接收者全名实参段结构与位置() {
+        let source = "\
+定义 函数 调用面(任意 工具) -> 整数
+    变量 最大值 = 工具.求([3, 9, 2])的最大值()
+    变量 普通值 = 工具.加倍(21)
+    返回 最大值
+结束
+";
+        let hir = lower_src(source);
+        let func = &hir.functions[0];
+        let HirStmt::Let { value, .. } = &func.body[0] else {
+            panic!("首条应为 Let，实际 {:?}", func.body[0]);
+        };
+        let HirExpr::MemberMixfixCall {
+            receiver,
+            name,
+            args,
+            mixfix,
+            pos,
+        } = value
+        else {
+            panic!("Member 分段调用应生成专用节点，实际 {value:?}");
+        };
+        assert!(matches!(receiver.as_ref(), HirExpr::Ident { name, .. } if name == "工具"));
+        assert_eq!(name, "求的最大值");
+        assert_eq!(args.len(), 1);
+        assert!(matches!(args[0], HirExpr::Array { .. }));
+        assert_eq!(mixfix.root, "求");
+        assert_eq!(mixfix.segments, vec!["求", "最大值"]);
+        assert_eq!(mixfix.connectors, vec!["", "的"]);
+        assert_eq!(mixfix.group_sizes, vec![1, 0]);
+        assert_eq!(*pos, value.pos());
+        assert_eq!(pos.line, 2);
+
+        let HirStmt::Let { value, .. } = &func.body[1] else {
+            panic!("第二条应为 Let，实际 {:?}", func.body[1]);
+        };
+        assert!(matches!(value, HirExpr::MethodCall { name, .. } if name == "加倍"));
+        assert!(!format!("{hir:?}").contains("MixfixCall("));
     }
 
     #[test]
