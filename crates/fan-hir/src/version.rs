@@ -81,4 +81,7 @@ impl std::fmt::Display for HirVersion {
 /// - `0.25`（函数表达式与闭包档）：minor 追加 HirExpr::Function 与
 ///   HirStmt::ImplicitAssign；前者递归承载嵌套函数签名与函数体，后者保留
 ///   无关键字 VarDecl 的赋值语义，均不携带后端槽位或捕获信息，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 25);
+/// - `0.26`（Defer 延迟语句档）：minor 追加 HirStmt::Defer，递归保留延迟调用
+///   或函数字面量及源码位置；实参提升、合成闭包索引与 upvalue 由后端生成，
+///   不进入 HIR，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 26);

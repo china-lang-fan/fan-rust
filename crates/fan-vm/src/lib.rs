@@ -1960,6 +1960,18 @@ mod tests {
     /// 同一源码分别走 AST 直降与 HIR 并行降级，由两个全新 VM 执行并比较结果。
     /// 错误只比较稳定 message/code；HIR 尚无源码行号，不比较 offset/line。
     fn run_hir_execution_parity(source: &str) -> Result<Object, VmError> {
+        run_hir_execution_parity_inner(source, false)
+    }
+
+    /// 与 [`run_hir_execution_parity`] 相同，但为两个 VM 注册同一组原生函数。
+    fn run_hir_native_execution_parity(source: &str) -> Result<Object, VmError> {
+        run_hir_execution_parity_inner(source, true)
+    }
+
+    fn run_hir_execution_parity_inner(
+        source: &str,
+        register_natives: bool,
+    ) -> Result<Object, VmError> {
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "测试源码不应有解析错误：{errors:?}");
         let ast_chunk = compile_program(&program).expect("AST 直降应成功");
@@ -1968,6 +1980,9 @@ mod tests {
 
         let run = |chunk: &fan_code::ModuleChunk| {
             let runtime = Rc::new(RefCell::new(Runtime::new()));
+            if register_natives {
+                fan_native::register_natives(&mut runtime.borrow_mut());
+            }
             let mut vm = Vm::new(chunk, runtime);
             vm.run()
         };
@@ -2670,6 +2685,152 @@ c.收集(1, 2, 3)
                 Object::Int(5),
                 Object::Int(21),
             ])
+        );
+    }
+
+    #[test]
+    fn hir_defer零参多参调用与实参快照执行对拍() {
+        let source = "\
+定义 原生(\"append\") 函数 追加(数组 记录, 任意 项)
+    返回 空
+结束
+变量 抓到 = []
+函数 无参()
+    抓到 = 追加(抓到, \"无参\")
+结束
+函数 接收(任意 甲, 任意 乙)
+    抓到 = 追加(抓到, 甲)
+    抓到 = 追加(抓到, 乙)
+结束
+函数 执行()
+    变量 甲 = \"旧甲\"
+    变量 乙 = \"旧乙\"
+    稍后 接收(甲, 乙)
+    稍后 无参()
+    甲 = \"新甲\"
+    乙 = \"新乙\"
+结束
+执行()
+抓到
+";
+        assert_eq!(
+            run_hir_native_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::string("无参"),
+                Object::string("旧甲"),
+                Object::string("旧乙"),
+            ])
+        );
+    }
+
+    #[test]
+    fn hir_defer的callee延迟解析执行对拍() {
+        let source = "\
+定义 原生(\"append\") 函数 追加(数组 记录, 任意 项)
+    返回 空
+结束
+变量 抓到 = []
+函数 旧回调()
+    抓到 = 追加(抓到, \"旧\")
+结束
+函数 新回调()
+    抓到 = 追加(抓到, \"新\")
+结束
+函数 执行()
+    变量 回调 = 旧回调
+    稍后 回调()
+    回调 = 新回调
+结束
+执行()
+抓到
+";
+        assert_eq!(
+            run_hir_native_execution_parity(source).unwrap(),
+            Object::array(vec![Object::string("新")])
+        );
+    }
+
+    #[test]
+    fn hir_defer的lifo与返回标识符重读执行对拍() {
+        let source = "\
+定义 原生(\"append\") 函数 追加(数组 记录, 任意 项)
+    返回 空
+结束
+函数 取记录()
+    变量 记录 = []
+    稍后 函数()
+        记录 = 追加(记录, \"甲\")
+    结束
+    稍后 函数()
+        记录 = 追加(记录, \"乙\")
+    结束
+    返回 记录
+结束
+函数 取数()
+    变量 数 = 1
+    稍后 函数()
+        数 = 数 加 10
+    结束
+    返回 数
+结束
+[取记录(), 取数()]
+";
+        assert_eq!(
+            run_hir_native_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::array(vec![Object::string("乙"), Object::string("甲")]),
+                Object::Int(11),
+            ])
+        );
+    }
+
+    #[test]
+    fn hir_defer函数字面量共享捕获与嵌套lambda执行对拍() {
+        let source = "\
+函数 执行()
+    变量 总计 = 0
+    稍后 函数()
+        变量 加倍 = (整数 x) => x 乘 2
+        总计 = 总计 加 加倍(3)
+    结束
+    稍后 函数()
+        总计 = 总计 加 5
+    结束
+    返回 总计
+结束
+执行()
+";
+        assert_eq!(run_hir_execution_parity(source).unwrap(), Object::Int(11));
+    }
+
+    #[test]
+    fn hir模块入口defer执行对拍() {
+        let source = "\
+定义 函数 记录()
+    返回 空
+结束
+稍后 记录()
+42
+";
+        assert_eq!(run_hir_execution_parity(source).unwrap(), Object::Int(42));
+    }
+
+    #[test]
+    fn hir_defer崩溃恢复的稳定消息与错误码执行对拍() {
+        let source = "\
+变量 拿到 = 空
+函数 执行()
+    稍后 函数()
+        拿到 = 恢复()
+    结束
+    崩溃了(error(\"磁盘满\", \"IO_FULL\"))
+结束
+执行()
+[拿到.消息, 拿到.错误码]
+";
+        assert_eq!(
+            run_hir_native_execution_parity(source).unwrap(),
+            Object::array(vec![Object::string("磁盘满"), Object::string("IO_FULL")])
         );
     }
 }

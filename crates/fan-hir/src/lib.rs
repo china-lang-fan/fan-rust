@@ -16,8 +16,8 @@
 //!
 //! ## H1 切片范围
 //!
-//! 当前切片已覆盖顶层函数、普通/成员/间接调用、普通 lambda/嵌套函数、控制流、
-//! 模型/方法与 Spawn 等构造。仍未承接的 EVOLVING 特性（Defer、Interface、
+//! 当前切片已覆盖顶层函数、普通/成员/间接调用、普通 lambda/嵌套函数、Defer、
+//! 控制流、模型/方法与 Spawn 等构造。仍未承接的 EVOLVING 特性（Interface、
 //! 模型 native 契约等）由降级器显式返回
 //! [`LowerError::UnsupportedConstruct`]，不静默分歧。
 //!
@@ -52,9 +52,9 @@ mod tests {
     }
 
     #[test]
-    fn 当前版本为零点二十五() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 25));
-        assert_eq!(HIR_VERSION.to_string(), "0.25");
+    fn 当前版本为零点二十六() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 26));
+        assert_eq!(HIR_VERSION.to_string(), "0.26");
     }
 
     #[test]
@@ -2446,7 +2446,7 @@ mod tests {
     }
 
     #[test]
-    fn 函数表达式的标签native分段及函数体defer明确报错() {
+    fn 函数表达式的标签native分段明确报错() {
         use fan_ast::stmt::{Stmt, VarDecl};
 
         fn parse_outer() -> fan_ast::Program {
@@ -2512,18 +2512,171 @@ mod tests {
             assert_eq!(what, "Expr::Function");
             assert_eq!(err_pos, pos);
         }
+    }
 
-        let defer_source = "\
-定义 函数 外层()
-    变量 f = 函数()
+    #[test]
+    fn defer调用与函数字面量保留表达式树且不进入顶层表() {
+        let source = "\
+定义 函数 外层(整数 当前值)
+    稍后 清理(当前值)
+    稍后 函数()
         稍后 清理()
     结束
-    返回 f
 结束
 ";
-        let (program, errors) = parse_program(defer_source);
-        assert!(errors.is_empty(), "{errors:?}");
-        let err = lower_program(&program).expect_err("嵌套函数体中的 Defer 应继续拒绝");
+        let hir = lower_src(source);
+        assert_eq!(hir.functions.len(), 1, "只有外层函数进入顶层表");
+        assert_eq!(hir.top_order.len(), 1);
+        let body = &hir.functions[0].body;
+        assert_eq!(body.len(), 2);
+
+        let HirStmt::Defer { call, pos } = &body[0] else {
+            panic!("首条应为 Defer");
+        };
+        assert!(pos.line > 0 && pos.column > 0);
+        let HirExpr::Call { name, args, .. } = &**call else {
+            panic!("延迟目标应为普通调用");
+        };
+        assert_eq!(name, "清理");
+        assert_eq!(args.len(), 1);
+        assert!(matches!(&args[0], HirExpr::Ident { name, .. } if name == "当前值"));
+
+        let HirStmt::Defer { call, .. } = &body[1] else {
+            panic!("第二条应为 Defer");
+        };
+        let HirExpr::Function { function, .. } = &**call else {
+            panic!("延迟目标应为函数字面量");
+        };
+        assert_eq!(function.name, "");
+        assert_eq!(function.body.len(), 1);
+        assert!(matches!(&function.body[0], HirStmt::Defer { .. }));
+        assert!(!format!("{hir:?}").contains("__稍后实参"));
+        assert!(!format!("{hir:?}").contains("RegisterDefer"));
+    }
+
+    #[test]
+    fn defer成员与间接调用保留相应调用节点() {
+        let source = "\
+定义 函数 外层()
+    稍后 记录器.写入(1)
+    稍后 回调表[0](2)
+结束
+";
+        let hir = lower_src(source);
+        let body = &hir.functions[0].body;
+        let HirStmt::Defer { call: first, .. } = &body[0] else {
+            panic!("首条应为 Defer");
+        };
+        assert!(
+            matches!(&**first, HirExpr::MethodCall { name, args, .. } if name == "写入" && args.len() == 1)
+        );
+        let HirStmt::Defer { call: second, .. } = &body[1] else {
+            panic!("次条应为 Defer");
+        };
+        assert!(matches!(&**second, HirExpr::IndirectCall { args, .. } if args.len() == 1));
+    }
+
+    #[test]
+    fn defer非法目标与直接展开实参明确报错() {
+        use fan_ast::stmt::{Stmt, VarDecl};
+
+        fn parse_outer() -> fan_ast::Program {
+            let (program, errors) = parse_program("定义 函数 外层()\n    稍后 清理(1)\n结束\n");
+            assert!(errors.is_empty(), "{errors:?}");
+            program
+        }
+
+        fn first_defer(program: &mut fan_ast::Program) -> &mut fan_ast::stmt::DeferStmt {
+            let Stmt::VarDecl(VarDecl {
+                value: Some(fan_ast::Expr::Function(outer)),
+                ..
+            }) = &mut program.statements[0]
+            else {
+                panic!("应为外层函数");
+            };
+            let Stmt::Defer(defer) = &mut outer.body.statements[0] else {
+                panic!("首条应为 Defer");
+            };
+            defer
+        }
+
+        let mut invalid_target = parse_outer();
+        let defer = first_defer(&mut invalid_target);
+        let pos = defer.pos;
+        defer.call = fan_ast::Expr::Ident(fan_ast::expr::Ident {
+            pos,
+            name: "清理".to_string(),
+        });
+        let err = lower_program(&invalid_target).expect_err("非调用目标应失败");
         assert!(format!("{err}").contains("Stmt::Defer"), "实际：{err}");
+        assert!(format!("{err}").contains("只支持函数调用"), "实际：{err}");
+
+        let mut spread = parse_outer();
+        let defer = first_defer(&mut spread);
+        let pos = defer.pos;
+        let fan_ast::Expr::Call(call) = &mut defer.call else {
+            panic!("应为调用");
+        };
+        call.args
+            .push(fan_ast::Expr::Spread(fan_ast::expr::SpreadExpr {
+                pos,
+                value: Box::new(fan_ast::Expr::Ident(fan_ast::expr::Ident {
+                    pos,
+                    name: "项".to_string(),
+                })),
+            }));
+        let err = lower_program(&spread).expect_err("直接展开实参应失败");
+        assert!(format!("{err}").contains("Stmt::Defer"), "实际：{err}");
+        assert!(format!("{err}").contains("暂不支持展开实参"), "实际：{err}");
+    }
+
+    #[test]
+    fn defer函数字面量的native分段和标签仍明确报错() {
+        use fan_ast::stmt::{Stmt, VarDecl};
+
+        for case in ["tags", "native", "segmented"] {
+            let source = "\
+定义 函数 外层()
+    稍后 函数()
+        返回 1
+    结束
+结束
+";
+            let (mut program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "{errors:?}");
+            let Stmt::VarDecl(VarDecl {
+                value: Some(fan_ast::Expr::Function(outer)),
+                ..
+            }) = &mut program.statements[0]
+            else {
+                panic!("应为外层函数");
+            };
+            let Stmt::Defer(defer) = &mut outer.body.statements[0] else {
+                panic!("首条应为 Defer");
+            };
+            let fan_ast::Expr::Function(function) = &mut defer.call else {
+                panic!("Defer 目标应为函数字面量");
+            };
+            let pos = function.pos;
+            match case {
+                "tags" => function.tags.push(fan_ast::expr::TagExpr {
+                    pos,
+                    type_name: "标记".to_string(),
+                    positional: Vec::new(),
+                    named: Vec::new(),
+                }),
+                "native" => {
+                    function.native = Some(Box::new(fan_ast::expr::NativeDecl::parse(
+                        "codec.echo",
+                        pos,
+                    )));
+                }
+                "segmented" => function.name_segments = vec!["内层".to_string(), "为".to_string()],
+                _ => unreachable!(),
+            }
+            let err = lower_program(&program).expect_err("非法 Defer 函数字面量应失败");
+            let LowerError::UnsupportedConstruct { what, .. } = err;
+            assert_eq!(what, "Expr::Function");
+        }
     }
 }

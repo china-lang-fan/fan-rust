@@ -15,11 +15,13 @@
 //! extension_methods/named_types/top_order 保留声明顺序；`是`/`转为` 保留为类型表达式，
 //! `通过 模块` 保留为带模块别名的递归作用域表达式，隐式接收者调用保留 receiver、
 //! 成员名、实参与 spaced 标记，普通间接调用保留任意已纳管 callee，Spawn 保留内部
-//! 调用并区分表达式与独立语句，普通函数表达式递归复用函数/参数/函数体降级。
+//! 调用并区分表达式与独立语句，普通函数表达式递归复用函数/参数/函数体降级，Defer
+//! 保留延迟调用或函数字面量及位置（实参提升由后端负责）。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
-//! 类型声明、方法标签/native/分段形态、函数表达式 native/分段/标签、模型 native
-//! 契约/标签、字段 native alias、非标识符模型 Composite、Defer、Interface、非
-//! VarDecl/Class/MethodDef/TypeDef 的 Public 或非 Public 顶层可见性包裹等）时返回
+//! 类型声明、方法标签/native/分段形态、函数表达式 native/分段/标签、Defer 的非法
+//! 目标或直接展开实参、模型 native 契约/标签、字段 native alias、非标识符模型
+//! Composite、Interface、非 VarDecl/Class/MethodDef/TypeDef 的 Public 或非 Public
+//! 顶层可见性包裹等）时返回
 //! [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
@@ -158,6 +160,7 @@ fn lower_top_level(
         | Stmt::CompoundAssign(_)
         | Stmt::Expr(_)
         | Stmt::Spawn(_)
+        | Stmt::Defer(_)
         | Stmt::Return(_) => {
             let entry_index = hir.entry.len();
             let lowered = lower_stmt(stmt)?;
@@ -518,6 +521,10 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
         Stmt::Spawn(sp) => Ok(HirStmt::Spawn {
             call: lower_spawn_call(&sp.call, "Stmt::Spawn")?,
             pos: sp.pos,
+        }),
+        Stmt::Defer(defer) => Ok(HirStmt::Defer {
+            call: lower_defer_call(defer)?,
+            pos: defer.pos,
         }),
         // 函数体或块内的局部声明（含无初值声明）。
         Stmt::VarDecl(decl) => lower_var_decl(decl),
@@ -940,6 +947,33 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             "该表达式构造不在 H1 最小切片内，暂不支持",
         )),
     }
+}
+
+/// 降级 Defer 的延迟目标；parser 只允许调用或函数字面量，手工 AST 也不得绕过。
+fn lower_defer_call(defer: &fan_ast::stmt::DeferStmt) -> LowerResult<Box<HirExpr>> {
+    match &defer.call {
+        Expr::Call(call) => {
+            if let Some(arg) = call.args.iter().find(|arg| matches!(arg, Expr::Spread(_))) {
+                return Err(LowerError::unsupported(
+                    arg.pos(),
+                    "Stmt::Defer",
+                    "稍后 调用暂不支持展开实参 ...",
+                ));
+            }
+        }
+        Expr::Function(_) => {}
+        other => {
+            return Err(LowerError::unsupported(
+                other.pos(),
+                "Stmt::Defer",
+                format!(
+                    "稍后 只支持函数调用或函数字面量，实际是 {}",
+                    expr_name(other)
+                ),
+            ));
+        }
+    }
+    Ok(Box::new(lower_expr(&defer.call)?))
 }
 
 /// 降级 Spawn 内的调用；parser 只允许 `启动 调用(...)`，手工 AST 也不得绕过该校验。

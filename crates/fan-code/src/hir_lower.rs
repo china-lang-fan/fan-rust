@@ -630,6 +630,17 @@ struct LoopCtx {
     continues: Vec<usize>,
 }
 
+/// Defer 调用在执行期重新降级的 callee；实参已在外层帧提前提升。
+enum DeferCallee<'a> {
+    Ident(&'a str),
+    Member {
+        object: &'a HirExpr,
+        name: &'a str,
+        pos: fan_ast::Position,
+    },
+    Expr(&'a HirExpr),
+}
+
 impl LowerCtx {
     fn new(
         in_module: bool,
@@ -750,6 +761,7 @@ impl LowerCtx {
             }
             // AST 的 Stmt::Spawn 不经过 Stmt::Expr，因此这里不补 Pop。
             HirStmt::Spawn { call, .. } => self.lower_spawn_call(call, builder, scope),
+            HirStmt::Defer { call, pos } => self.lower_defer(call, *pos, builder, scope),
             HirStmt::Return(values, _pos) => {
                 match values.as_slice() {
                     [] => {
@@ -1289,6 +1301,26 @@ impl LowerCtx {
                 // AST 在命名类型/native 分派前先判断名字是否已绑定；这个查询也会
                 // 为顶层函数等根绑定登记 upvalue，即使随后走 CallNative 而不压 callee。
                 let bound = scope.resolve(name).is_some() || scope.resolve_upvalue(name).is_some();
+                // 异常控制流关键字与 AST compile_call 同构：仅在名字未被局部/upvalue
+                // 绑定时生效，用户自定义同名函数优先。Defer 的专用 callee 路径不经过这里。
+                if !bound && name == "恢复" {
+                    if !args.is_empty() {
+                        return Err("恢复 不接受参数".to_string());
+                    }
+                    builder.emit(Opcode::Recover);
+                    return Ok(());
+                }
+                if !bound && name == "崩溃了" {
+                    if args.len() != 1 {
+                        return Err(format!(
+                            "崩溃了 需要 1 个参数（错误描述），实际 {} 个",
+                            args.len()
+                        ));
+                    }
+                    self.lower_expr(&args[0], builder, scope)?;
+                    builder.emit(Opcode::Throw);
+                    return Ok(());
+                }
                 // 命名类型构造：类型名不是运行期 callee。参数/局部/捕获绑定优先；
                 // native 别名在 AST 根作用域中已函数提升，也属于同名值绑定。
                 if self.available_named_types.contains(name)
@@ -1758,6 +1790,143 @@ impl LowerCtx {
                 Ok(())
             }
         }
+    }
+
+    /// 编译 `稍后`：调用实参在外层提前提升，callee 与函数体在零参子帧执行期降级。
+    fn lower_defer(
+        &mut self,
+        call: &HirExpr,
+        defer_pos: fan_ast::Position,
+        builder: &mut ChunkBuilder,
+        scope: &mut LexicalScopes,
+    ) -> HirLowerResult<()> {
+        let mut args: &[HirExpr] = &[];
+        let mut callee: Option<DeferCallee<'_>> = None;
+        let mut is_function = false;
+        match call {
+            HirExpr::Call {
+                name,
+                args: call_args,
+                ..
+            } => {
+                args = call_args;
+                callee = Some(DeferCallee::Ident(name));
+            }
+            HirExpr::MethodCall {
+                receiver,
+                name,
+                args: call_args,
+                pos,
+            } => {
+                args = call_args;
+                callee = Some(DeferCallee::Member {
+                    object: receiver,
+                    name,
+                    pos: *pos,
+                });
+            }
+            HirExpr::IndirectCall {
+                callee: call_callee,
+                args: call_args,
+                ..
+            } => {
+                args = call_args;
+                callee = Some(DeferCallee::Expr(call_callee));
+            }
+            HirExpr::Function { .. } => is_function = true,
+            _ => return Err("稍后 只支持函数调用或函数字面量".to_string()),
+        }
+
+        if !is_function {
+            if args.iter().any(|arg| matches!(arg, HirExpr::Spread { .. })) {
+                return Err("稍后 调用暂不支持展开实参 ...".to_string());
+            }
+            for (index, arg) in args.iter().enumerate() {
+                self.lower_expr(arg, builder, scope)?;
+                let temp = format!("__稍后实参{}_{}__", defer_pos.line, index);
+                let slot = scope.declare(&temp);
+                builder.emit(Opcode::StoreLocal(slot));
+            }
+        }
+
+        scope.begin_function();
+        let mut child = LowerCtx::new(
+            false,
+            Rc::clone(&self.native_aliases),
+            Rc::clone(&self.functions),
+            Rc::clone(&self.mixfix_calls),
+            self.available_named_types.clone(),
+        );
+        let mut child_builder = ChunkBuilder::new();
+        let body_result: HirLowerResult<()> = (|| {
+            if is_function {
+                child.lower_expr(call, &mut child_builder, scope)?;
+                child_builder.emit(Opcode::Call(0));
+            } else {
+                for index in 0..args.len() {
+                    let temp = format!("__稍后实参{}_{}__", defer_pos.line, index);
+                    let upvalue = scope
+                        .resolve_upvalue(&temp)
+                        .ok_or_else(|| format!("稍后 实参 {temp} 提升为 upvalue 失败"))?;
+                    child_builder.emit(Opcode::LoadUpvalue(upvalue));
+                }
+                let callee = callee.ok_or_else(|| "稍后 调用缺少 callee".to_string())?;
+                match callee {
+                    DeferCallee::Ident(name) => {
+                        if let Some(spec) = child.native_aliases.get(name).cloned() {
+                            let spec_idx = child_builder.add_constant(ConstValue::Str(spec));
+                            child_builder.emit(Opcode::CallNative(spec_idx, args.len() as u8));
+                            child_builder.emit(Opcode::Pop);
+                            return Ok(());
+                        }
+                        child.emit_load_name(name, &mut child_builder, scope);
+                    }
+                    DeferCallee::Member { object, name, pos } => {
+                        let member = HirExpr::Member {
+                            object: Box::new(object.clone()),
+                            name: name.to_string(),
+                            pos,
+                        };
+                        child.lower_expr(&member, &mut child_builder, scope)?;
+                    }
+                    DeferCallee::Expr(callee) => {
+                        child.lower_expr(callee, &mut child_builder, scope)?;
+                    }
+                }
+                child_builder.emit(Opcode::Call(args.len() as u8));
+            }
+            child_builder.emit(Opcode::Pop);
+            Ok(())
+        })();
+        let upvalues = scope.end_function();
+        body_result?;
+
+        let nil = child_builder.add_constant(ConstValue::Nil);
+        child_builder.emit(Opcode::Const(nil));
+        child_builder.emit(Opcode::Return);
+        let chunk = FunctionChunk {
+            name: "<稍后>".to_string(),
+            arity: Arity {
+                fixed: 0,
+                variadic: false,
+                optional: 0,
+            },
+            params: Vec::new(),
+            param_types: Vec::new(),
+            return_types: Vec::new(),
+            body: child_builder.build(),
+            upvalues,
+            mixfix: None,
+        };
+        let function_index = {
+            let mut table = self.functions.borrow_mut();
+            let index = table.len() as u16;
+            table.push(chunk);
+            index
+        };
+        builder.emit(Opcode::MakeClosure(function_index));
+        builder.emit(Opcode::RegisterDefer);
+        Ok(())
     }
 
     /// 按名读取：Through 模块作用域优先，其次局部槽/upvalue/全局名。
@@ -5198,6 +5367,262 @@ c.累加(2)
             entry.contains(&"MAKE_CLOSURE fn[2]".to_string()),
             "{entry:?}"
         );
+    }
+
+    #[test]
+    fn defer调用提升实参并生成相同合成闭包() {
+        let source = "\
+定义 函数 记录(任意 项)
+    返回 空
+结束
+定义 函数 执行()
+    变量 文本 = \"旧\"
+    稍后 记录(文本)
+    文本 = \"新\"
+    返回 文本
+结束
+执行()
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let chunk = compile_program(&program).expect("AST 直降应成功");
+        assert_eq!(chunk.functions.len(), 3, "记录、<稍后>、执行依次入表");
+        assert_eq!(chunk.functions[1].name, "<稍后>");
+        assert_eq!(chunk.functions[1].arity.fixed, 0);
+        assert!(!chunk.functions[1].arity.variadic);
+        assert_eq!(chunk.functions[1].arity.optional, 0);
+        assert!(chunk.functions[1].params.is_empty());
+        assert_eq!(
+            chunk.functions[1].upvalues,
+            vec![
+                UpvalueDesc {
+                    name: "__稍后实参6_0__".to_string(),
+                    from_local: true,
+                    index: 1,
+                },
+                UpvalueDesc {
+                    name: "记录".to_string(),
+                    from_local: false,
+                    index: 0,
+                },
+            ]
+        );
+
+        let outer = op_texts(&chunk.functions[2].body);
+        assert!(outer.contains(&"LOAD_LOCAL 0".to_string()), "{outer:?}");
+        assert!(outer.contains(&"STORE_LOCAL 1".to_string()), "{outer:?}");
+        assert!(
+            outer.contains(&"MAKE_CLOSURE fn[1]".to_string()),
+            "{outer:?}"
+        );
+        assert!(outer.contains(&"REGISTER_DEFER".to_string()), "{outer:?}");
+        let deferred = op_texts(&chunk.functions[1].body);
+        assert!(
+            deferred.contains(&"LOAD_UPVALUE 0".to_string()),
+            "{deferred:?}"
+        );
+        assert!(
+            deferred.contains(&"LOAD_UPVALUE 1".to_string()),
+            "{deferred:?}"
+        );
+        assert!(
+            deferred.iter().any(|text| text.starts_with("CALL argc=1")),
+            "{deferred:?}"
+        );
+        assert!(deferred.contains(&"Pop".to_string()), "{deferred:?}");
+    }
+
+    #[test]
+    fn defer零参与多参调用对拍() {
+        let source = "\
+定义 函数 清理()
+    返回 空
+结束
+定义 函数 记录(任意 甲, 任意 乙)
+    返回 空
+结束
+定义 函数 执行()
+    稍后 清理()
+    稍后 记录(1, 2)
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 多个defer与循环块作用域对拍() {
+        let source = "\
+定义 函数 记录(任意 项)
+    返回 空
+结束
+定义 函数 执行()
+    变量 项 = 0
+    稍后 记录(项)
+    重复 2 次
+        稍后 记录(项)
+    结束
+    如果 真 那么
+        稍后 记录(项)
+    结束
+    稍后 记录(项)
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn defer局部函数callee对拍() {
+        let source = "\
+定义 函数 执行()
+    函数 内层()
+        返回 空
+    结束
+    稍后 内层()
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn defer的native成员与间接callee对拍() {
+        let native_source = "\
+定义 原生(\"print\") 函数 打印(任意... 值)
+    返回 空
+结束
+定义 函数 执行()
+    稍后 打印(\"旧\")
+结束
+";
+        assert_parity(native_source);
+        let (program, errors) = parse_program(native_source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(chunk.functions.len(), 2, "<稍后> 与 执行");
+        let deferred = op_texts(&chunk.functions[0].body);
+        assert!(
+            deferred.iter().any(|text| text.starts_with("CALL_NATIVE")),
+            "{deferred:?}"
+        );
+        assert!(
+            !deferred
+                .iter()
+                .any(|text| text.starts_with("LOAD_UPVALUE 1")),
+            "native 名不应额外捕获：{deferred:?}"
+        );
+
+        let callee_source = "\
+定义 函数 执行()
+    变量 记录器 = {}
+    变量 回调表 = []
+    稍后 记录器.写入(1)
+    稍后 回调表[0](2)
+结束
+";
+        assert_parity(callee_source);
+    }
+
+    #[test]
+    fn defer函数字面量与嵌套lambda函数表对拍() {
+        let source = "\
+定义 函数 执行()
+    稍后 函数()
+        变量 加倍 = (整数 x) => x * 2
+        返回 加倍(3)
+    结束
+结束
+";
+        assert_parity(source);
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let chunk = compile_program(&program).expect("AST 直降应成功");
+        assert_eq!(
+            chunk.functions.len(),
+            4,
+            "lambda、延迟函数字面量、<稍后>、执行"
+        );
+        assert_eq!(chunk.functions[2].name, "<稍后>");
+        assert!(op_texts(&chunk.functions[1].body)
+            .iter()
+            .any(|text| text.starts_with("MAKE_CLOSURE fn[0]")));
+        assert!(op_texts(&chunk.functions[2].body)
+            .iter()
+            .any(|text| text.starts_with("MAKE_CLOSURE fn[1]")));
+        assert!(op_texts(&chunk.functions[3].body)
+            .iter()
+            .any(|text| text.starts_with("MAKE_CLOSURE fn[2]")));
+    }
+
+    #[test]
+    fn 模块入口defer对拍且非法内部目标报错() {
+        let source = "\
+定义 函数 记录(任意 项)
+    返回 空
+结束
+变量 项 = 1
+稍后 记录(项)
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut hir = lower_program(&program).expect("AST→HIR 应成功");
+        let defer = hir
+            .entry
+            .iter_mut()
+            .find_map(|stmt| match stmt {
+                HirStmt::Defer { call, .. } => Some(call),
+                _ => None,
+            })
+            .expect("入口应有 Defer");
+        **defer = HirExpr::Nil(Default::default());
+        assert_eq!(
+            lower_hir(&hir).expect_err("非法内部 Defer 目标应失败"),
+            "稍后 只支持函数调用或函数字面量"
+        );
+    }
+
+    #[test]
+    fn 异常恢复与崩溃特殊调用及同名绑定对拍() {
+        let special_source = "\
+定义 函数 执行()
+    稍后 函数()
+        变量 拿到 = 恢复()
+    结束
+    崩溃了(\"失败\")
+结束
+";
+        assert_parity(special_source);
+
+        let shadowed_source = "\
+定义 函数 执行()
+    变量 恢复 = 函数()
+        返回 空
+    结束
+    变量 崩溃了 = 函数(任意 消息)
+        返回 消息
+    结束
+    稍后 函数()
+        恢复()
+    结束
+    崩溃了(\"普通调用\")
+结束
+";
+        assert_parity(shadowed_source);
+
+        for source in [
+            "定义 函数 执行()\n    恢复(1)\n结束\n",
+            "定义 函数 执行()\n    崩溃了()\n结束\n",
+        ] {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "{errors:?}");
+            let ast_error = compile_program(&program).expect_err("AST 应拒绝非法参数数量");
+            let hir = lower_program(&program).expect("AST→HIR 应成功");
+            let hir_error = lower_hir(&hir).expect_err("HIR 后端应拒绝非法参数数量");
+            assert_eq!(hir_error, ast_error);
+        }
     }
 
     #[test]
