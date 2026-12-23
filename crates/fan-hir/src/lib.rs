@@ -33,8 +33,8 @@ pub use error::LowerError;
 pub use lower::{lower_program, LowerResult};
 pub use node::{
     HirBranch, HirClass, HirCompositeField, HirExpr, HirField, HirFunction, HirInterface,
-    HirInterfaceMethod, HirMethod, HirMixfix, HirNativeDecl, HirParam, HirProgram, HirStmt,
-    HirSwitchBranch, HirSwitchKind, HirTopItem, HirVisibility,
+    HirInterfaceMethod, HirMethod, HirMixfix, HirNamedTagArg, HirNativeDecl, HirParam, HirProgram,
+    HirStmt, HirSwitchBranch, HirSwitchKind, HirTag, HirTopItem, HirVisibility,
 };
 pub use version::{HirVersion, HIR_VERSION};
 
@@ -52,9 +52,9 @@ mod tests {
     }
 
     #[test]
-    fn 当前版本为零点二十八() {
-        assert_eq!(HIR_VERSION, HirVersion::new(0, 28));
-        assert_eq!(HIR_VERSION.to_string(), "0.28");
+    fn 当前版本为零点二十九() {
+        assert_eq!(HIR_VERSION, HirVersion::new(0, 29));
+        assert_eq!(HIR_VERSION.to_string(), "0.29");
     }
 
     #[test]
@@ -1756,6 +1756,90 @@ mod tests {
     }
 
     #[test]
+    fn 顶层控制流与多目标赋值统一进入入口顺序() {
+        let source = "\
+变量 计数 = 0
+变量 甲, 乙 = 1, 2
+变量 映射 = {\"名\": \"凡\"}
+变量 名单 = [1]
+如果 真 那么
+    计数 = 1
+否则
+    计数 = 2
+结束
+遍历 [1, 2] 中的 项
+    如果 项 等于 1 那么
+        继续
+    结束
+    计数 = 计数 加 项
+结束
+当 计数 小于 0 循环
+    跳出
+结束
+甲, 乙 = 3, 4
+映射.名 = \"改\"
+名单[0] = 2
+定义 函数 后置()
+    返回 甲
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.entry.len(), 10);
+        let expected = [
+            "Let",
+            "MultiDecl",
+            "Let",
+            "Let",
+            "If",
+            "ForEach",
+            "While",
+            "MultiAssign",
+            "FieldAssign",
+            "IndexAssign",
+        ];
+        for (index, expected) in expected.iter().enumerate() {
+            let actual = match &hir.entry[index] {
+                HirStmt::Let { .. } => "Let",
+                HirStmt::MultiDecl { .. } => "MultiDecl",
+                HirStmt::If { .. } => "If",
+                HirStmt::ForEach { .. } => "ForEach",
+                HirStmt::While { .. } => "While",
+                HirStmt::MultiAssign { .. } => "MultiAssign",
+                HirStmt::FieldAssign { .. } => "FieldAssign",
+                HirStmt::IndexAssign { .. } => "IndexAssign",
+                other => panic!("未预期的入口语句 {index}：{other:?}"),
+            };
+            assert_eq!(actual, *expected, "entry[{index}] 类型不符");
+        }
+
+        let expected_order: Vec<_> = (0..10).map(HirTopItem::Entry).collect();
+        assert_eq!(
+            hir.top_order,
+            [
+                expected_order,
+                vec![HirTopItem::Function {
+                    name: "后置".to_string(),
+                    func_index: 0,
+                }],
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn 顶层循环外跳转保留结构并交给后端校验() {
+        for source in ["跳出\n", "继续\n"] {
+            let hir = lower_src(source);
+            assert_eq!(hir.entry.len(), 1);
+            assert_eq!(hir.top_order, vec![HirTopItem::Entry(0)]);
+            match (&hir.entry[0], source.trim()) {
+                (HirStmt::Break(_), "跳出") | (HirStmt::Continue(_), "继续") => {}
+                (other, expected) => panic!("{expected} 应保留对应节点，实际 {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn 复合赋值保留四种运算符与表达式树() {
         let source = "\
 定义 函数 计算(整数 甲, 整数 乙)
@@ -1861,27 +1945,106 @@ mod tests {
     }
 
     #[test]
-    fn 非标识符读改写目标均显式报错() {
-        let cases = [
-            ("甲.计数 += 1", "Stmt::CompoundAssign"),
-            ("乙[0] += 1", "Stmt::CompoundAssign"),
-            ("甲.计数++", "Expr::Update"),
-            ("++甲.计数", "Expr::Update"),
-            ("乙[0]--", "Expr::Update"),
-            ("--乙[0]", "Expr::Update"),
-        ];
-        for (statement, expected_what) in cases {
-            let source = format!("定义 函数 改(任意 甲, 任意 乙)\n    {statement}\n结束\n");
+    fn 字段下标读改写保留完整目标树() {
+        let source = "\
+定义 函数 改(任意 甲, 任意 乙)
+    甲.计数 += 1
+    乙[0] += 2
+    甲.计数++
+    ++乙[0]
+    外层.项[甲].值--
+    矩阵[乙][0] += 3
+结束
+";
+        let hir = lower_src(source);
+        let body = &hir.functions[0].body;
+        assert!(matches!(
+            &body[0],
+            HirStmt::CompoundAssign { target, .. }
+                if matches!(&**target, HirExpr::Member { object, name, .. }
+                    if matches!(&**object, HirExpr::Ident { name, .. } if name == "甲") && name == "计数")
+        ));
+        assert!(matches!(
+            &body[1],
+            HirStmt::CompoundAssign { target, .. }
+                if matches!(&**target, HirExpr::Index { target, index, .. }
+                    if matches!(&**target, HirExpr::Ident { name, .. } if name == "乙")
+                        && matches!(&**index, HirExpr::Int(0, _))
+                )
+        ));
+        assert!(matches!(
+            &body[2],
+            HirStmt::Expr(HirExpr::Update { target, prefix: false, .. })
+                if matches!(&**target, HirExpr::Member { .. })
+        ));
+        assert!(matches!(
+            &body[3],
+            HirStmt::Expr(HirExpr::Update { target, prefix: true, .. })
+                if matches!(&**target, HirExpr::Index { .. })
+        ));
+        assert!(matches!(
+            &body[4],
+            HirStmt::Expr(HirExpr::Update { target, prefix: false, .. })
+                if matches!(&**target, HirExpr::Member { object, .. }
+                    if matches!(&**object, HirExpr::Index { .. })
+                )
+        ));
+        assert!(matches!(
+            &body[5],
+            HirStmt::CompoundAssign { target, .. }
+                if matches!(&**target, HirExpr::Index { target, index, .. }
+                    if matches!(&**target, HirExpr::Index { .. })
+                        && matches!(&**index, HirExpr::Int(0, _))
+                )
+        ));
+    }
+
+    #[test]
+    fn 非法读改写目标均显式报错() {
+        use fan_ast::stmt::Stmt;
+
+        // 普通非法复合赋值会在 parser 阶段被拒；这里移植手工 AST 目标，
+        // 验证 HIR 对绕过 parser 的输入仍然 fail-fast。
+        for target_source in ["取值()", "甲 加 乙"] {
+            let (target_program, errors) = parse_program(target_source);
+            assert!(errors.is_empty(), "目标 {target_source}：{errors:?}");
+            let target = match &target_program.statements[0] {
+                Stmt::Expr(stmt) => stmt.expr.clone(),
+                other => panic!("目标应为表达式语句，实际 {other:?}"),
+            };
+            let (mut program, errors) = parse_program("甲 += 1");
+            assert!(errors.is_empty(), "{errors:?}");
+            let Stmt::CompoundAssign(assign) = &mut program.statements[0] else {
+                panic!("应为 CompoundAssign");
+            };
+            assign.target = target;
+            let err = lower_program(&program).expect_err("非法复合赋值目标应返回 HIR 错误");
+            match err {
+                LowerError::UnsupportedConstruct { what, reason, .. } => {
+                    assert_eq!(what, "Stmt::CompoundAssign");
+                    assert!(
+                        reason.contains("仅支持标识符、字段或下标"),
+                        "实际原因：{reason}"
+                    );
+                }
+            }
+        }
+
+        for statement in ["取值()++", "++取值()"] {
+            let source = format!("定义 函数 改()\n    {statement}\n结束\n");
             let (program, errors) = parse_program(&source);
             assert!(
                 errors.is_empty(),
                 "源码 {statement} 应无解析错误：{errors:?}"
             );
-            let err = lower_program(&program).expect_err("非标识符目标应返回 HIR 错误");
+            let err = lower_program(&program).expect_err("非法 Update 目标应返回 HIR 错误");
             match err {
                 LowerError::UnsupportedConstruct { what, reason, .. } => {
-                    assert_eq!(what, expected_what, "用例 {statement}");
-                    assert!(reason.contains("仅支持标识符目标"), "实际原因：{reason}");
+                    assert_eq!(what, "Expr::Update", "用例 {statement}");
+                    assert!(
+                        reason.contains("仅支持标识符、字段或下标"),
+                        "实际原因：{reason}"
+                    );
                 }
             }
         }
@@ -2040,9 +2203,37 @@ mod tests {
     }
 
     #[test]
-    fn 模型标签与非标识符composite均显式报错() {
+    fn 模型标签完整保留且不影响模型元数据() {
+        let source = "\
+@任意标记(\"位置\", 说明 = 1)
+公开 模型 带标签
+    属性 值
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.classes.len(), 1);
+        let class = &hir.classes[0];
+        assert_eq!(class.name, "带标签");
+        assert_eq!(class.visibility, HirVisibility::Public);
+        assert_eq!(class.fields.len(), 1);
+        assert_eq!(class.tags.len(), 1);
+        let tag = &class.tags[0];
+        assert_eq!(tag.type_name, "任意标记");
+        assert!(tag.pos.line > 0);
+        assert_eq!(tag.positional.len(), 1);
+        assert!(matches!(
+            &tag.positional[0],
+            HirExpr::Str(value, _) if value == "位置"
+        ));
+        assert_eq!(tag.named.len(), 1);
+        assert_eq!(tag.named[0].name, "说明");
+        assert!(matches!(&tag.named[0].value, HirExpr::Int(1, _)));
+        assert_eq!(hir.exports, vec!["带标签".to_string()]);
+    }
+
+    #[test]
+    fn 非标识符composite与块内模型显式报错() {
         let cases = [
-            ("@标记\n模型 带标签\n结束\n", "Stmt::Class", "模型标签"),
             (
                 "定义 函数 构造()\n    变量 p = 模块.坐标{横向: 1}\n    返回 p\n结束\n",
                 "Expr::Composite.model",
@@ -2562,7 +2753,7 @@ mod tests {
     }
 
     #[test]
-    fn 函数表达式的标签native分段明确报错() {
+    fn 函数表达式的native分段明确报错() {
         use fan_ast::stmt::{Stmt, VarDecl};
 
         fn parse_outer() -> fan_ast::Program {
@@ -2597,17 +2788,11 @@ mod tests {
             inner
         }
 
-        for case in ["tags", "native", "segmented"] {
+        for case in ["native", "segmented"] {
             let mut program = parse_outer();
             let pos = {
                 let function = inner_function(&mut program);
                 match case {
-                    "tags" => function.tags.push(fan_ast::expr::TagExpr {
-                        pos: function.pos,
-                        type_name: "标记".to_string(),
-                        positional: Vec::new(),
-                        named: Vec::new(),
-                    }),
                     "native" => {
                         function.native = Some(Box::new(fan_ast::expr::NativeDecl::parse(
                             "codec.echo",
@@ -2628,6 +2813,126 @@ mod tests {
             assert_eq!(what, "Expr::Function");
             assert_eq!(err_pos, pos);
         }
+    }
+
+    #[test]
+    fn 顶层与局部函数声明标签按顺序完整保留() {
+        let source = "\
+@第一标记(基数)
+@第二标记(\"文本\", 命名 = 2)
+公开 定义 函数 带标签(整数 基数)
+    @局部标记(基数)
+    函数 局部()
+        返回 基数
+    结束
+    返回 局部()
+结束
+";
+        let hir = lower_src(source);
+        assert_eq!(hir.functions.len(), 1);
+        assert_eq!(hir.exports, vec!["带标签".to_string()]);
+        let function = &hir.functions[0];
+        assert_eq!(function.tags.len(), 2);
+        assert_eq!(function.tags[0].type_name, "第一标记");
+        assert_eq!(function.tags[1].type_name, "第二标记");
+        assert!(matches!(
+            &function.tags[0].positional[0],
+            HirExpr::Ident { name, .. } if name == "基数"
+        ));
+        assert!(matches!(
+            &function.tags[1].positional[0],
+            HirExpr::Str(value, _) if value == "文本"
+        ));
+        assert_eq!(function.tags[1].named[0].name, "命名");
+        assert!(matches!(
+            function.tags[1].named[0].value,
+            HirExpr::Int(2, _)
+        ));
+
+        let value = match &function.body[0] {
+            HirStmt::ImplicitAssign { value, .. } | HirStmt::Let { value, .. } => value,
+            other => panic!("局部函数应为声明语句，实际 {other:?}"),
+        };
+        let HirExpr::Function {
+            function: local, ..
+        } = value
+        else {
+            panic!("局部声明初值应为函数");
+        };
+        assert_eq!(local.tags.len(), 1);
+        assert_eq!(local.tags[0].type_name, "局部标记");
+        assert!(matches!(
+            &local.tags[0].positional[0],
+            HirExpr::Ident { name, .. } if name == "基数"
+        ));
+    }
+
+    #[test]
+    fn 非声明返回位置的函数标签明确报错() {
+        use fan_ast::stmt::Stmt;
+
+        let source = "\
+定义 函数 外层()
+    返回 函数()
+        返回 1
+    结束
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut program = program;
+        let Stmt::VarDecl(outer_decl) = &mut program.statements[0] else {
+            panic!("应为外层函数声明");
+        };
+        let Some(fan_ast::Expr::Function(outer)) = outer_decl.value.as_mut() else {
+            panic!("应为外层函数");
+        };
+        let Stmt::Return(ret) = &mut outer.body.statements[0] else {
+            panic!("应为返回语句");
+        };
+        let fan_ast::Expr::Function(function) = &mut ret.values[0] else {
+            panic!("应直接返回函数字面量");
+        };
+        function.tags.push(fan_ast::expr::TagExpr {
+            pos: function.pos,
+            type_name: "标记".to_string(),
+            positional: Vec::new(),
+            named: Vec::new(),
+        });
+        let err = lower_program(&program).expect_err("返回位置的标签函数必须失败");
+        let LowerError::UnsupportedConstruct { what, reason, .. } = err;
+        assert_eq!(what, "Expr::Function");
+        assert!(reason.contains("非直接变量声明位置"));
+    }
+
+    #[test]
+    fn native函数标签明确报错而非静默丢弃() {
+        use fan_ast::stmt::Stmt;
+
+        let source = "\
+定义 原生(\"len\") 函数 长度(任意 值)
+    返回 空
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut program = program;
+        let Stmt::VarDecl(decl) = &mut program.statements[0] else {
+            panic!("应为 native 函数声明");
+        };
+        let Some(fan_ast::Expr::Function(function)) = decl.value.as_mut() else {
+            panic!("应为函数");
+        };
+        function.tags.push(fan_ast::expr::TagExpr {
+            pos: function.pos,
+            type_name: "标记".to_string(),
+            positional: Vec::new(),
+            named: Vec::new(),
+        });
+        let err = lower_program(&program).expect_err("native 标签必须失败");
+        let LowerError::UnsupportedConstruct { what, reason, .. } = err;
+        assert_eq!(what, "FunctionLit.tags");
+        assert!(reason.contains("native"));
     }
 
     #[test]

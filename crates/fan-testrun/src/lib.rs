@@ -11,6 +11,7 @@
 //! 因此用例之间共享同一份环境。
 
 use fan_ast::{Expr, Ident, Program, Stmt, TagExpr};
+pub use fan_code::VmCodegen;
 use fan_eval::{default_modules_dirs, FanError, Interpreter};
 use fan_object::{Object, Runtime};
 use fan_parser::parse_program;
@@ -125,7 +126,19 @@ impl Runner {
     }
 
     /// 在 `target` 下发现并执行测试，显式选择执行引擎。
+    ///
+    /// VM 默认使用 HIR 代码生成；需要显式 AST 对照时调用
+    /// [`Runner::run_with_engine_and_codegen`]。
     pub fn run_with_engine(target: &str, engine: Engine) -> Result<Vec<FileResult>, String> {
+        Self::run_with_engine_and_codegen(target, engine, VmCodegen::default())
+    }
+
+    /// 在 `target` 下发现并执行测试，同时指定 VM 代码生成路径。
+    pub fn run_with_engine_and_codegen(
+        target: &str,
+        engine: Engine,
+        codegen: VmCodegen,
+    ) -> Result<Vec<FileResult>, String> {
         let root = std::path::absolute(Path::new(target))
             .map_err(|e| format!("路径 {} 无法解析：{}", target, e))?;
         if !root.exists() {
@@ -134,7 +147,7 @@ impl Runner {
         let paths = discover_files(&root);
         let results: Vec<FileResult> = paths
             .iter()
-            .map(|p| run_file_with_engine(p, engine))
+            .map(|p| run_file_with_engine_and_codegen(p, engine, codegen))
             .collect();
         Ok(results)
     }
@@ -210,7 +223,19 @@ pub fn run_file(path: &Path) -> FileResult {
 }
 
 /// 以指定引擎执行单个测试文件。
+///
+/// VM 默认使用 HIR 代码生成；需要显式 AST 对照时调用
+/// [`run_file_with_engine_and_codegen`]。
 pub fn run_file_with_engine(path: &Path, engine: Engine) -> FileResult {
+    run_file_with_engine_and_codegen(path, engine, VmCodegen::default())
+}
+
+/// 以指定引擎和 VM 代码生成路径执行单个测试文件。
+pub fn run_file_with_engine_and_codegen(
+    path: &Path,
+    engine: Engine,
+    codegen: VmCodegen,
+) -> FileResult {
     let display = path.to_string_lossy().to_string();
     let source = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -239,7 +264,7 @@ pub fn run_file_with_engine(path: &Path, engine: Engine) -> FileResult {
     // 用例判定是纯语法职责，两引擎共用同一套收集规则。
     let tests = collect_tests(&program);
     match engine {
-        Engine::Vm => vm_run::run_file_vm(path, tests),
+        Engine::Vm => vm_run::run_file_vm(path, tests, codegen),
         Engine::Tree => run_file_tree(path, &program, tests),
     }
 }
@@ -524,6 +549,53 @@ mod tests {
         assert_eq!(result.tests.len(), 1);
         assert!(result.failures.is_empty(), "{:?}", result.failures);
         assert!(!result.failed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vm嵌套模块在hir与ast下均执行() {
+        let dir = temp_dir("vm-codegen-import");
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        write(
+            &lib,
+            "运算.凡",
+            "公开 函数 相加(整数 a, 整数 b) -> 整数\n  返回 a 加 b\n结束\n",
+        );
+        write(
+            &lib,
+            "几何.凡",
+            "导入 \"lib/运算\" 作为 运\n\
+             公开 函数 面积(整数 宽, 整数 高) -> 整数\n  返回 运.相加(宽, 高) 乘 2\n结束\n",
+        );
+        let path = write(
+            &dir,
+            "嵌套_测试.凡",
+            "导入 \"lib/几何\" 作为 几何\n\
+             函数 测试嵌套导入()\n\
+             \x20   如果 几何.面积(3, 4) 不等于 14 那么\n\
+             \x20     崩溃了(\"嵌套模块结果不对\")\n\
+             \x20   结束\n\
+             结束\n",
+        );
+
+        for codegen in [VmCodegen::Hir, VmCodegen::Ast] {
+            let results =
+                Runner::run_with_engine_and_codegen(&path.to_string_lossy(), Engine::Vm, codegen)
+                    .unwrap();
+            assert_eq!(results.len(), 1);
+            let result = &results[0];
+            assert_eq!(result.setup_error, "", "{codegen:?}");
+            assert_eq!(result.tests.len(), 1, "{codegen:?}");
+            assert!(
+                result.failures.is_empty(),
+                "{codegen:?}: {:?}",
+                result.failures
+            );
+            let summary = Runner::summary(&results);
+            assert_eq!(summary.passed, 1);
+            assert_eq!(summary.failed, 0);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

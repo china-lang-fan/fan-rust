@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use fan_code::compiler::compile_program;
+use fan_code::{compile_program_for_vm, VmCodegen};
 use fan_eval::{default_modules_dirs, register_builtins};
 use fan_object::{ModuleValue, Object, Runtime};
 use fan_parser::parse_program;
@@ -30,6 +30,7 @@ use crate::{Failure, FileResult, TestCase};
 /// 跨嵌套加载共享的可变核心：缓存、模块块所有权、ID 分配与环检测。
 struct Core {
     search_dirs: Vec<String>,
+    codegen: VmCodegen,
     runtime: Rc<RefCell<Runtime>>,
     registry: SharedRegistry,
     modules: SharedModules,
@@ -57,6 +58,7 @@ impl FsTestLoader {
     ) -> FsTestLoader {
         let core = Rc::new(RefCell::new(Core {
             search_dirs: default_modules_dirs(script_dir),
+            codegen: VmCodegen::default(),
             runtime,
             registry,
             modules,
@@ -68,6 +70,11 @@ impl FsTestLoader {
             next_id: 1,
         }));
         FsTestLoader { core }
+    }
+
+    fn with_codegen(self, codegen: VmCodegen) -> Self {
+        self.core.borrow_mut().codegen = codegen;
+        self
     }
 
     fn proxy(&self) -> FsTestLoader {
@@ -107,6 +114,7 @@ impl ModuleLoader for FsTestLoader {
 
 impl FsTestLoader {
     fn execute(&mut self, full: &str) -> VmResult<Object> {
+        let codegen = self.core.borrow().codegen;
         let id = {
             let core = self.core.borrow();
             core.path_to_id.get(full).copied()
@@ -123,7 +131,7 @@ impl FsTestLoader {
                         errors.0.first().expect("至少一个解析错误")
                     )));
                 }
-                let chunk = compile_program(&program).map_err(VmError::new)?;
+                let chunk = compile_program_for_vm(&program, codegen).map_err(VmError::new)?;
                 let mut core = self.core.borrow_mut();
                 let id = core.next_id;
                 core.next_id += 1;
@@ -228,7 +236,7 @@ fn candidate_names(path: &str) -> Vec<String> {
 }
 
 /// 以 VM 引擎执行单个测试文件，产出与 tree 路径同构的 [`FileResult`]。
-pub fn run_file_vm(path: &Path, tests: Vec<TestCase>) -> FileResult {
+pub fn run_file_vm(path: &Path, tests: Vec<TestCase>, codegen: VmCodegen) -> FileResult {
     let display = path.to_string_lossy().to_string();
     let source = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -263,7 +271,7 @@ pub fn run_file_vm(path: &Path, tests: Vec<TestCase>) -> FileResult {
         .set_process_context(display.clone(), Vec::new());
     register_builtins(&mut rt.borrow_mut());
 
-    let module = match compile_program(&program) {
+    let module = match compile_program_for_vm(&program, codegen) {
         Ok(m) => m,
         Err(e) => {
             return FileResult {
@@ -290,7 +298,8 @@ pub fn run_file_vm(path: &Path, tests: Vec<TestCase>) -> FileResult {
         Rc::clone(&modules),
         Rc::clone(&mixfix),
         Rc::clone(&methods),
-    );
+    )
+    .with_codegen(codegen);
     let mut vm = vm
         .with_shared_registry(registry)
         .with_shared_modules(modules)

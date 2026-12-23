@@ -11,10 +11,12 @@
 
 pub mod artifact;
 pub mod chunk;
+pub mod compile;
 pub mod compiler;
 pub mod disasm;
 pub mod hir_lower;
 pub mod opcode;
+pub(crate) mod rmw;
 pub mod serialize;
 
 pub use artifact::{artifact_path, compiled_extension, is_fan_source};
@@ -22,6 +24,7 @@ pub use chunk::{
     Arity, Chunk, ChunkBuilder, ConstValue, FunctionChunk, ModuleChunk, UpvalueDesc,
     BYTECODE_VERSION, MAGIC, MANIFEST_MARKER,
 };
+pub use compile::{compile_program_for_vm, VmCodegen};
 pub use disasm::{disassemble, DisasmLine};
 pub use hir_lower::lower_hir;
 pub use opcode::Opcode;

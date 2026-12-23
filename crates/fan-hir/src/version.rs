@@ -90,4 +90,7 @@ impl std::fmt::Display for HirVersion {
 /// - `0.28`（Member 分段调用档）：minor 追加 HirExpr::MemberMixfixCall，
 ///   保留 Member callee 的 receiver/name 与完整分段结构；既有 Call/MethodCall
 ///   形状及普通调用语义不变，major 不变。
-pub const HIR_VERSION: HirVersion = HirVersion::new(0, 28);
+/// - `0.29`（通用标签档）：minor 追加 HirTag/HirNamedTagArg，并为
+///   HirFunction/HirClass 保留声明标签及参数表达式；不包含后端标签表、
+///   ApplyTag 索引或运行期处理器信息，major 不变。
+pub const HIR_VERSION: HirVersion = HirVersion::new(0, 29);

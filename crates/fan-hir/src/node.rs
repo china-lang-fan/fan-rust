@@ -21,7 +21,7 @@
 //!   非标识符/非成员 callee 的普通间接调用、Spawn 派生表达式/语句、普通
 //!   匿名/箭头/局部具名函数表达式（嵌套函数与捕获由后端解析）、Defer
 //!   延迟语句（实参提升、合成闭包与 upvalue 由后端生成）、顶层 Interface
-//!   签名，以及 native 模型/字段契约。
+//!   签名，native 模型/字段契约，以及函数/模型上的通用标签元数据。
 //!   字段/下标目标的读改写、函数表达式 native/mixfix/标签、模型标签、
 //!   方法标签及其余构造仍由降级器 fail-fast 拒绝。
 
@@ -126,8 +126,8 @@ pub struct HirField {
     pub pos: Position,
 }
 
-/// 一个普通或 native 模型声明；模型标签不在本档承接范围内。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 一个普通或 native 模型声明。
+#[derive(Debug, Clone, PartialEq)]
 pub struct HirClass {
     /// 模型名。
     pub name: String,
@@ -139,6 +139,8 @@ pub struct HirClass {
     pub native: Option<HirNativeDecl>,
     /// 模型可见性。
     pub visibility: HirVisibility,
+    /// 模型标签，按源码中的连续声明顺序保存；当前仅作声明元数据。
+    pub tags: Vec<HirTag>,
     /// 模型声明位置。
     pub pos: Position,
 }
@@ -242,6 +244,28 @@ pub struct HirNativeDecl {
     pub name: String,
 }
 
+/// 一个声明标签 `@标记(...)` 的后端中立源码表示。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirTag {
+    /// 标签名（`@` 后的标识符），不按内建标签特判。
+    pub type_name: String,
+    /// 标签位置参数表达式；保持 AST 顺序，数量检查由具体后端按语言规则执行。
+    pub positional: Vec<HirExpr>,
+    /// 命名参数及其值表达式，保持源码中的命名参数顺序。
+    pub named: Vec<HirNamedTagArg>,
+    /// 标签在源码中的起始位置。
+    pub pos: Position,
+}
+
+/// 标签的一个命名参数。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirNamedTagArg {
+    /// 参数名。
+    pub name: String,
+    /// 参数值表达式。
+    pub value: HirExpr,
+}
+
 /// 一个函数定义。
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirFunction {
@@ -258,6 +282,8 @@ pub struct HirFunction {
     pub native: Option<HirNativeDecl>,
     /// 分段（mixfix）函数的段结构；普通函数为 `None`。
     pub mixfix: Option<HirMixfix>,
+    /// 函数声明标签，按源码连续顺序保存；不包含后端标签表或绑定槽信息。
+    pub tags: Vec<HirTag>,
     /// 顶层声明的可见性（默认文件级）。
     pub visibility: HirVisibility,
     /// 函数在源码中的起始位置。

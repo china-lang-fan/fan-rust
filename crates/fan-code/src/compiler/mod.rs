@@ -20,6 +20,7 @@ use crate::chunk::{
     MethodChunk, MixfixChunk, ModuleChunk, NamedTypeChunk, TagChunk, UpvalueDesc,
 };
 use crate::opcode::Opcode;
+use crate::rmw::{allocate_new, allocate_old, AddressSlots};
 use crate::ConstValue;
 
 use scope::ScopeTracker;
@@ -1636,25 +1637,77 @@ impl<'p> Compiler<'p> {
         Ok(())
     }
 
-    /// 编译复合赋值 `甲 += 乙`：读取当前值与右侧表达式做二元运算后写回，
-    /// 运算符与 tree eval_compound_assign 对齐（加/减/乘/除）。当前仅支持标识符目标。
+    /// 编译复合赋值 `目标 += 右值`：先解析并保存字段/下标地址，再读取当前值、
+    /// 求值右值并做二元运算后写回。标识符保持原有名字读写序列。
     fn compile_compound_assign(
         &mut self,
         c: &fan_ast::stmt::CompoundAssignStmt,
     ) -> CompileResult<()> {
-        self.line(c.pos.line as u32);
-        let fan_ast::expr::Expr::Ident(id) = &c.target else {
-            return Err("字节码编译器暂不支持对非标识符复合赋值".to_string());
-        };
         match c.op.as_str() {
             "加" | "减" | "乘" | "除" => {}
             other => return Err(format!("未知复合赋值运算符：{other}")),
         }
-        self.emit_load_name(&id.name)?;
+        self.line(c.pos.line as u32);
+        match &c.target {
+            Expr::Ident(id) => {
+                self.emit_load_name(&id.name)?;
+                self.compile_expr(&c.value)?;
+                let op_idx = self.add_string_const(&c.op);
+                self.builder.emit(Opcode::BinOp(op_idx));
+                self.emit_store_name(&id.name)
+            }
+            Expr::Member(_) | Expr::Index(_) => {
+                self.scope.push();
+                let result = self.compile_addressed_compound_assign(c);
+                self.scope.pop();
+                result
+            }
+            _ => Err("复合赋值读改写仅支持标识符、字段或下标目标".to_string()),
+        }
+    }
+
+    /// 在临时子作用域中编译 Member/Index 复合赋值；作用域由调用方统一弹出。
+    fn compile_addressed_compound_assign(
+        &mut self,
+        c: &fan_ast::stmt::CompoundAssignStmt,
+    ) -> CompileResult<()> {
+        let (address, member_name) = self.compile_rmw_address(&c.target)?;
+        address.emit_get(&mut self.builder, member_name);
         self.compile_expr(&c.value)?;
         let op_idx = self.add_string_const(&c.op);
         self.builder.emit(Opcode::BinOp(op_idx));
-        self.emit_store_name(&id.name)
+        let new_slot = allocate_new(&mut self.scope);
+        self.builder.emit(Opcode::StoreLocal(new_slot));
+        address.emit_set(&mut self.builder, new_slot, member_name);
+        Ok(())
+    }
+
+    /// 求值一次 Member/Index 的地址并存入合成局部槽。
+    fn compile_rmw_address(&mut self, target: &Expr) -> CompileResult<(AddressSlots, Option<u16>)> {
+        match target {
+            Expr::Member(m) => {
+                let address = AddressSlots::allocate(&mut self.scope, false);
+                let AddressSlots::Member { object } = address else {
+                    unreachable!("Member 目标必须分配 object 槽");
+                };
+                self.compile_expr(&m.object)?;
+                self.builder.emit(Opcode::StoreLocal(object));
+                let name_idx = self.add_string_const(&m.name);
+                Ok((address, Some(name_idx)))
+            }
+            Expr::Index(idx) => {
+                let address = AddressSlots::allocate(&mut self.scope, true);
+                let AddressSlots::Index { container, index } = address else {
+                    unreachable!("Index 目标必须分配 container/index 槽");
+                };
+                self.compile_expr(&idx.target)?;
+                self.builder.emit(Opcode::StoreLocal(container));
+                self.compile_expr(&idx.index)?;
+                self.builder.emit(Opcode::StoreLocal(index));
+                Ok((address, None))
+            }
+            _ => Err("读改写地址仅支持字段或下标目标".to_string()),
+        }
     }
 
     /// 编译插值字符串：parts 与 exprs 交错，表达式经 ToStr 文本化后用字符串拼接累积。
@@ -1687,33 +1740,62 @@ impl<'p> Compiler<'p> {
         Ok(())
     }
 
-    /// 编译自增自减（`甲++`/`甲--` 及前缀形式），仅支持标识符目标。
+    /// 编译自增自减（`目标++`/`目标--` 及前缀形式）。
     ///
-    /// 栈效果：读取当前值（Dup 保留一份作为表达式结果），加/减 1 后写回目标；
-    /// 后缀返回旧值，前缀返回新值，与树遍历求值器 eval_update 对齐。
+    /// 标识符路径沿用 Dup 保留旧值；Member/Index 把地址、old、new 分别存入
+    /// 合成槽。后缀返回旧值，前缀返回新值，与 tree/fan-go 对齐。
     fn compile_update(&mut self, u: &fan_ast::expr::UpdateExpr) -> CompileResult<()> {
-        let fan_ast::expr::Expr::Ident(id) = &*u.target else {
-            return Err("字节码编译器暂不支持对非标识符自增自减".to_string());
-        };
-        let delta = match u.op.as_str() {
-            "加" => 1i64,
-            "减" => -1,
+        match u.op.as_str() {
+            "加" | "减" => {}
             other => return Err(format!("未知自增运算符：{other}")),
-        };
-        // 前缀结果是新值，后缀结果是旧值；两者都需要先取当前值并写回新值。
-        self.emit_load_name(&id.name)?; // 栈：当前值
-        self.builder.emit(Opcode::Dup); // 栈：当前值、当前值
-        let one = self.builder.add_constant(ConstValue::Int(1));
-        self.builder.emit(Opcode::Const(one)); // 栈：当前值、当前值、1
-        let bin_op = if delta > 0 { "加" } else { "减" };
-        let op_idx = self.add_string_const(bin_op);
-        self.builder.emit(Opcode::BinOp(op_idx)); // 栈：当前值、新值
-        self.emit_store_name(&id.name)?; // 栈：当前值（写回弹出新值）
-        if u.prefix {
-            // 前缀：结果应为新值。当前栈顶是旧值，改为重新读取写回后的目标。
-            self.builder.emit(Opcode::Pop);
-            self.emit_load_name(&id.name)?;
         }
+        match &*u.target {
+            Expr::Ident(id) => {
+                self.emit_load_name(&id.name)?; // 栈：当前值
+                self.builder.emit(Opcode::Dup); // 栈：当前值、当前值
+                let one = self.builder.add_constant(ConstValue::Int(1));
+                self.builder.emit(Opcode::Const(one)); // 栈：当前值、当前值、1
+                let op_idx = self.add_string_const(&u.op);
+                self.builder.emit(Opcode::BinOp(op_idx)); // 栈：当前值、新值
+                self.emit_store_name(&id.name)?; // 栈：当前值（写回弹出新值）
+                if u.prefix {
+                    // 前缀：结果应为新值。当前栈顶是旧值，改为重新读取写回后的目标。
+                    self.builder.emit(Opcode::Pop);
+                    self.emit_load_name(&id.name)?;
+                }
+                Ok(())
+            }
+            Expr::Member(_) | Expr::Index(_) => {
+                self.scope.push();
+                let result = self.compile_addressed_update(u);
+                self.scope.pop();
+                result
+            }
+            _ => Err("自增自减读改写仅支持标识符、字段或下标目标".to_string()),
+        }
+    }
+
+    /// 在临时子作用域中编译 Member/Index Update；作用域由调用方统一弹出。
+    fn compile_addressed_update(&mut self, u: &fan_ast::expr::UpdateExpr) -> CompileResult<()> {
+        let (address, member_name) = self.compile_rmw_address(&u.target)?;
+        address.emit_get(&mut self.builder, member_name);
+        let old_slot = allocate_old(&mut self.scope);
+        self.builder.emit(Opcode::StoreLocal(old_slot));
+
+        self.builder.emit(Opcode::LoadLocal(old_slot));
+        let one = self.builder.add_constant(ConstValue::Int(1));
+        self.builder.emit(Opcode::Const(one));
+        let op_idx = self.add_string_const(&u.op);
+        self.builder.emit(Opcode::BinOp(op_idx));
+        let new_slot = allocate_new(&mut self.scope);
+        self.builder.emit(Opcode::StoreLocal(new_slot));
+
+        address.emit_set(&mut self.builder, new_slot, member_name);
+        self.builder.emit(Opcode::LoadLocal(if u.prefix {
+            new_slot
+        } else {
+            old_slot
+        }));
         Ok(())
     }
 

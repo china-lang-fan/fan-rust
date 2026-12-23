@@ -32,18 +32,46 @@ pub use vm_function::{SharedRegistry, VmFunctionRegistry};
 mod tests {
     use super::*;
     use fan_code::compiler::compile_program;
+    use fan_code::{compile_program_for_vm, VmCodegen};
     use fan_object::{Object, Runtime};
     use fan_parser::parse_program;
     use std::cell::RefCell;
     use std::rc::Rc;
 
     fn run_source(source: &str) -> Result<Object, VmError> {
+        run_source_with_codegen(source, VmCodegen::Ast)
+    }
+
+    fn run_source_with_codegen(source: &str, codegen: VmCodegen) -> Result<Object, VmError> {
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "测试源码不应有解析错误：{errors:?}");
-        let module = compile_program(&program).expect("编译应成功");
+        let module = compile_program_for_vm(&program, codegen).expect("编译应成功");
         let runtime = Rc::new(RefCell::new(Runtime::new()));
         let mut vm = Vm::new(&module, runtime);
         vm.run()
+    }
+
+    fn assert_run_both(source: &str, expected: Object) {
+        for codegen in [VmCodegen::Ast, VmCodegen::Hir] {
+            let result = run_source_with_codegen(source, codegen);
+            assert_eq!(
+                result.unwrap_or_else(|error| panic!("{codegen:?} 执行失败：{error}")),
+                expected,
+                "源码：{source}"
+            );
+        }
+    }
+
+    fn assert_error_both(source: &str, needle: &str) {
+        for codegen in [VmCodegen::Ast, VmCodegen::Hir] {
+            let error =
+                run_source_with_codegen(source, codegen).expect_err("非法读改写应在运行期失败");
+            let message = error.to_string();
+            assert!(
+                message.contains(needle),
+                "{codegen:?} 错误应包含 {needle:?}，实际：{message}"
+            );
+        }
     }
 
     fn run_with_natives(source: &str) -> Result<Object, VmError> {
@@ -531,6 +559,107 @@ mod tests {
     }
 
     #[test]
+    fn 字段下标读改写在两种codegen下结果一致() {
+        let source = r#"
+变量 列表 = [1, 2]
+列表[0] += 4
+列表[1] *= 3
+变量 旧 = 列表[0]++
+变量 新 = ++列表[1]
+变量 映射 = {"计数": 1}
+映射["计数"] += 2
+映射["计数"]--
+[列表[0], 列表[1], 映射["计数"], 旧, 新]
+"#;
+        assert_run_both(
+            source,
+            Object::array(vec![
+                Object::Int(6),
+                Object::Int(7),
+                Object::Int(2),
+                Object::Int(5),
+                Object::Int(7),
+            ]),
+        );
+
+        let nested = r#"
+变量 矩阵 = [[1]]
+矩阵[0][0] += 2
+矩阵[0][0]++
+矩阵[0][0]
+"#;
+        assert_run_both(nested, Object::Int(4));
+    }
+
+    #[test]
+    fn vm读改写目标只求值一次() {
+        let source = r#"
+定义 模型 调用记录
+    属性 整数 值
+    属性 整数 次数
+结束
+函数 取索引(调用记录 记录) -> 整数
+    记录.次数 += 1
+    返回 0
+结束
+函数 取对象(调用记录 记录) -> 调用记录
+    记录.次数 += 1
+    返回 记录
+结束
+变量 记录 = 调用记录()
+记录.值 = 5
+记录.次数 = 0
+变量 列表 = [10]
+列表[取索引(记录)] += 2
+取对象(记录).值++
+[列表[0], 记录.值, 记录.次数]
+"#;
+        assert_run_both(
+            source,
+            Object::array(vec![Object::Int(12), Object::Int(6), Object::Int(2)]),
+        );
+    }
+
+    #[test]
+    fn vm复合赋值先读旧值再求右值并写回捕获地址() {
+        let source = r#"
+定义 模型 状态
+    属性 任意 列表
+    属性 任意 新列表
+    属性 整数 下标
+结束
+函数 替换(状态 s) -> 整数
+    变量 当前 = s.列表
+    当前[0] = 10
+    s.列表 = s.新列表
+    s.下标 = 1
+    返回 2
+结束
+变量 s = 状态()
+s.列表 = [1]
+s.新列表 = [100]
+s.下标 = 0
+变量 原列表 = s.列表
+s.列表[s.下标] += 替换(s)
+[原列表[0], s.列表[0], s.下标]
+"#;
+        assert_run_both(
+            source,
+            Object::array(vec![Object::Int(3), Object::Int(100), Object::Int(1)]),
+        );
+    }
+
+    #[test]
+    fn vm字段下标读改写保留运行时错误() {
+        assert_error_both("变量 列表 = [1]\n列表[2] += 1", "下标越界");
+        assert_error_both("变量 映射 = {}\n映射[[1]] += 1", "字典键");
+        assert_error_both(
+            "定义 模型 计数器\n属性 整数 值\n结束\n变量 c = 计数器()\nc.不存在 += 1",
+            "没有字段或方法",
+        );
+    }
+
+    #[test]
     fn 数组字面量展开与拼接() {
         let src = "变量 前 = [1, 2]\n变量 后 = [4, 5]\n[0, ...前, 3, ...后]";
         assert_eq!(
@@ -976,7 +1105,7 @@ mod tests {
                     @自定义标记(\"参数\")\n 定义 函数 被测()\n 返回 空\n结束\n\
                     被测()\n";
         assert_eq!(
-            run_with_natives(src).unwrap(),
+            run_hir_native_execution_parity(src).unwrap(),
             Object::string("来自标签处理器")
         );
     }
@@ -989,13 +1118,16 @@ mod tests {
                     注册(\"路由信息\", 路由处理)\n\
                     @路由信息(\"/用户\", 请求方法 = \"POST\")\n 定义 函数 创建用户()\n 返回 空\n结束\n\
                     创建用户()\n";
-        assert_eq!(run_with_natives(src).unwrap(), Object::string("POST:/用户"));
+        assert_eq!(
+            run_hir_native_execution_parity(src).unwrap(),
+            Object::string("POST:/用户")
+        );
     }
 
     #[test]
     fn 未注册标签静默忽略() {
         let src = "@不存在的标签\n 定义 函数 普通函数()\n 返回 7\n结束\n 普通函数()\n";
-        assert_eq!(run_source(src).unwrap(), Object::Int(7));
+        assert_eq!(run_hir_execution_parity(src).unwrap(), Object::Int(7));
     }
 
     #[test]
@@ -1008,13 +1140,30 @@ mod tests {
                     注册(\"第一标记\", 第一处理)\n 注册(\"第二标记\", 第二处理)\n\
                     @第一标记\n @第二标记\n 定义 函数 连续标签函数(整数 基数) -> 整数\n 返回 基数\n结束\n\
                     连续标签函数(31)\n";
-        assert_eq!(run_with_natives(src).unwrap(), Object::Int(42));
+        assert_eq!(
+            run_hir_native_execution_parity(src).unwrap(),
+            Object::Int(42)
+        );
     }
 
     #[test]
     fn 模型上的标签静默忽略() {
         let src = "@某标记\n 模型 盒子\n 属性 值\n结束\n 变量 b = 盒子{值: 1}\n b.值\n";
-        assert_eq!(run_source(src).unwrap(), Object::Int(1));
+        assert_eq!(run_hir_execution_parity(src).unwrap(), Object::Int(1));
+    }
+
+    #[test]
+    fn 局部函数标签在绑定槽上执行替换() {
+        let src = "定义 原生(\"tag.tagRegisterHandler\") 函数 注册(字符串 名，任意 处理)\n 返回 空\n结束\n\
+                    函数 新实现()\n 返回 9\n结束\n\
+                    函数 处理(任意 上下文)\n 上下文.替换实现(新实现)\n结束\n\
+                    注册(\"局部标记\", 处理)\n\
+                    定义 函数 外层()\n @局部标记\n 函数 本地()\n 返回 1\n结束\n 返回 本地()\n结束\n\
+                    外层()\n";
+        assert_eq!(
+            run_hir_native_execution_parity(src).unwrap(),
+            Object::Int(9)
+        );
     }
 
     #[test]
@@ -2493,6 +2642,67 @@ c.收集(1, 2, 3)
     }
 
     #[test]
+    fn hir模块顶层控制流与多目标状态执行对拍() {
+        let source = "\
+变量 计数 = 0
+如果 真 那么
+    计数 = 1
+否则
+    计数 = 2
+结束
+遍历 [2, 3] 中的 项
+    如果 项 等于 2 那么
+        继续
+    结束
+    计数 = 计数 加 项
+结束
+当 计数 小于 0 循环
+    跳出
+结束
+变量 甲, 乙 = 1, 2
+甲, 乙 = 3, 4
+变量 映射 = {\"名\": \"凡\"}
+变量 名单 = [1]
+映射.名 = \"改\"
+名单[0] = 9
+[计数, 甲, 乙, 映射.名, 名单[0]]
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::Int(4),
+                Object::Int(3),
+                Object::Int(4),
+                Object::string("改".to_string()),
+                Object::Int(9),
+            ])
+        );
+    }
+
+    #[test]
+    fn hir显式方法调用多spread执行对拍() {
+        let source = "\
+定义 函数 收集(任意... 值)
+    返回 值
+结束
+变量 包 = {\"收集\": 收集}
+变量 更多 = [2, 3]
+包.收集(1, ...更多, 4, ...[5, 6])
+";
+        assert_eq!(
+            run_hir_execution_parity(source).unwrap(),
+            Object::array(vec![
+                Object::Int(1),
+                Object::Int(2),
+                Object::Int(3),
+                Object::Int(4),
+                Object::Int(5),
+                Object::Int(6),
+            ])
+        );
+    }
+
+    #[test]
     fn hir隐式接收者普通零参与展开调用执行对拍() {
         let ordinary = "\
 定义 函数 翻倍(整数 x)
@@ -2942,6 +3152,41 @@ c.收集(1, 2, 3)
 物 是 乙
 ";
         let _ = run_hir_execution_parity(cycle);
+    }
+
+    #[test]
+    fn hir标签参数与处理器错误传播对拍() {
+        let parameter_source = "\
+@标记(缺失的标签变量)
+定义 函数 普通()
+    返回 1
+结束
+普通()
+";
+        let err = run_hir_execution_parity(parameter_source)
+            .expect_err("标签参数求值失败必须传播，不能跳过 ApplyTag");
+        assert!(!err.message.is_empty());
+
+        let handler_source = "\
+定义 原生(\"tag.tagRegisterHandler\") 函数 注册(字符串 名，任意 处理)
+    返回 空
+结束
+模型 坏标签
+    属性 值
+结束
+函数 坏处理(任意 上下文)
+    返回 上下文.标签.不存在的字段
+结束
+注册(\"坏标签\", 坏处理)
+@坏标签
+定义 函数 普通()
+    返回 1
+结束
+普通()
+";
+        let err = run_hir_native_execution_parity(handler_source)
+            .expect_err("处理器错误必须传播，不能假装标签未注册");
+        assert!(!err.message.is_empty());
     }
 
     #[test]

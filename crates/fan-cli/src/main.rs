@@ -10,6 +10,7 @@
 //! fan 帮助                      输出用法
 //! ```
 
+use fan_code::VmCodegen;
 use fan_eval::{default_modules_dirs, Interpreter};
 use fan_object::{Object, Runtime};
 use fan_parser::parse_program;
@@ -69,6 +70,33 @@ fn split_engine_args(args: &[String]) -> Result<(Engine, Vec<String>), String> {
     Ok((engine, positional))
 }
 
+/// 从参数中剥离 VM 字节码生成路径开关，默认 HIR；其余参数保持原顺序。
+fn split_vm_codegen_args(args: &[String]) -> Result<(VmCodegen, Vec<String>), String> {
+    let mut codegen = VmCodegen::default();
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if let Some(rest) = arg
+            .strip_prefix("--vm-codegen=")
+            .or_else(|| arg.strip_prefix("--代码生成="))
+        {
+            codegen = VmCodegen::parse(rest)?;
+            i += 1;
+        } else if arg == "--vm-codegen" || arg == "--代码生成" {
+            let value = args
+                .get(i + 1)
+                .ok_or_else(|| "--vm-codegen 需要一个值（hir 或 ast）".to_string())?;
+            codegen = VmCodegen::parse(value)?;
+            i += 2;
+        } else {
+            positional.push(arg.clone());
+            i += 1;
+        }
+    }
+    Ok((codegen, positional))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(args) {
@@ -93,12 +121,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
             let path = &args[1];
             let (engine, script_args) = split_engine_args(&args[2..])?;
-            run_file(path, &script_args, engine)
+            let (codegen, script_args) = split_vm_codegen_args(&script_args)?;
+            run_file(path, &script_args, engine, codegen)
         }
         "测试" | "test" => {
             let (engine, positional) = split_engine_args(&args[1..])?;
+            let (codegen, positional) = split_vm_codegen_args(&positional)?;
             let target = positional.first().map(|s| s.as_str()).unwrap_or(".");
-            run_tests(target, engine)
+            run_tests(target, engine, codegen)
         }
         "检查" | "check" => {
             let target = args.get(1).map(|s| s.as_str()).unwrap_or(".");
@@ -128,8 +158,8 @@ fn usage_text() -> String {
         "凡语言 {}（命令名：fan）\n\
          \n\
           用法：\n\
-          \x20 fan 运行 <脚本.凡> [--engine=tree|vm] [参数...]   执行脚本（默认 tree 引擎，vm 为字节码虚拟机）\n\
-          \x20 fan 测试 [目录或文件] [--engine=tree|vm]  执行 *_测试.凡 中的测试函数（默认 tree 引擎）\n\
+          \x20 fan 运行 <脚本.凡> [--engine=tree|vm] [--vm-codegen=hir|ast] [参数...]   执行脚本（默认 tree 引擎，vm 为字节码虚拟机）\n\
+          \x20 fan 测试 [目录或文件] [--engine=tree|vm] [--vm-codegen=hir|ast]  执行 *_测试.凡 中的测试函数（默认 tree 引擎）\n\
           \x20 fan 检查 [目录或文件]          静态检查（不运行），报告未定义名、坏导入等\n\
           \x20 fan 交互                      进入交互式求值（REPL）\n\
           \x20 fan 模块 <动作> [参数]         管理 git 源依赖（init/add/install/remove/tidy）\n\
@@ -137,13 +167,20 @@ fn usage_text() -> String {
           \x20 fan 版本                      输出版本\n\
           \x20 fan 帮助                      输出本帮助\n\
          \n\
-         模块搜索目录：脚本所在目录 → 环境变量 FAN_SDK → 可执行文件旁 → 系统安装位置。\n",
+         VM 代码生成默认 hir（AST→HIR→字节码），可显式选 ast 回退；也可用中文 --代码生成。\n\
+         \x20 该选项仅影响 --engine=vm，不会自动回退。\n\
+         \x20 模块搜索目录：脚本所在目录 → 环境变量 FAN_SDK → 可执行文件旁 → 系统安装位置。\n",
         VERSION
     )
 }
 
 /// 执行一个脚本文件。
-fn run_file(path: &str, script_args: &[String], engine: Engine) -> Result<(), String> {
+fn run_file(
+    path: &str,
+    script_args: &[String],
+    engine: Engine,
+    codegen: VmCodegen,
+) -> Result<(), String> {
     let source = std::fs::read_to_string(path).map_err(|e| format!("无法读取 {}: {}", path, e))?;
     let (program, errors) = parse_program(&source);
     if !errors.is_empty() {
@@ -167,22 +204,33 @@ fn run_file(path: &str, script_args: &[String], engine: Engine) -> Result<(), St
             let mut interp = Interpreter::for_script(rt, default_modules_dirs(&dir), &dir, &abs);
             interp.run(&program).map_err(|e| e.display())?;
         }
-        Engine::Vm => run_vm(&program, rt, &dir)?,
+        Engine::Vm => run_vm_with_codegen(&program, rt, &dir, codegen)?,
     }
     Ok(())
 }
 
-/// 以栈式字节码虚拟机执行已解析的程序：先 AST→ModuleChunk 编译，再取指执行。
-///
-/// 注入基于文件系统的模块加载器，使 `导入` 语句可在运行期解析外部纯凡模块；
-/// 遇到 fan-code 尚未覆盖的语法会返回明确错误，由调用方提示回退树遍历引擎。
+/// 测试与旧内部调用使用默认 HIR 路径。
+#[cfg(test)]
 fn run_vm(
     program: &fan_ast::Program,
     rt: Rc<RefCell<Runtime>>,
     script_dir: &str,
 ) -> Result<(), String> {
+    run_vm_with_codegen(program, rt, script_dir, VmCodegen::default())
+}
+
+/// 以栈式字节码虚拟机执行已解析的程序：按 `codegen` 生成 ModuleChunk，再取指执行。
+///
+/// 注入基于文件系统的模块加载器，使 `导入` 语句可在运行期解析外部纯凡模块；
+/// 遇到所选代码路径尚未覆盖的语法会返回明确错误，不自动切换到另一条生成路径。
+fn run_vm_with_codegen(
+    program: &fan_ast::Program,
+    rt: Rc<RefCell<Runtime>>,
+    script_dir: &str,
+    codegen: VmCodegen,
+) -> Result<(), String> {
     fan_eval::register_builtins(&mut rt.borrow_mut());
-    let module = fan_code::compiler::compile_program(program)?;
+    let module = fan_code::compile_program_for_vm(program, codegen)?;
     // 用未链接的构造器建主 VM，先注入共享表，再把主模块登记到最终使用的表上，
     // 保证主/子 VM 共享同一组分派表（闭包、模块块、分段函数）。
     let vm = fan_vm::Vm::new_unlinked(fan_vm::MAIN_MODULE, &module, Rc::clone(&rt));
@@ -197,7 +245,8 @@ fn run_vm(
         Rc::clone(&modules),
         Rc::clone(&mixfix),
         Rc::clone(&methods),
-    );
+    )
+    .with_codegen(codegen);
     let mut vm = vm
         .with_shared_registry(registry)
         .with_shared_modules(modules)
@@ -210,12 +259,12 @@ fn run_vm(
 }
 
 /// 执行目录下的测试文件。
-fn run_tests(target: &str, engine: Engine) -> Result<(), String> {
+fn run_tests(target: &str, engine: Engine, codegen: VmCodegen) -> Result<(), String> {
     let test_engine = match engine {
         Engine::Tree => fan_testrun::Engine::Tree,
         Engine::Vm => fan_testrun::Engine::Vm,
     };
-    let results = fan_testrun::Runner::run_with_engine(target, test_engine)?;
+    let results = fan_testrun::Runner::run_with_engine_and_codegen(target, test_engine, codegen)?;
     for r in &results {
         println!("{}", r.path);
         if !r.setup_error.is_empty() {
@@ -592,6 +641,51 @@ mod tests {
         assert!(err.contains("需要一个值"), "实际：{err}");
     }
 
+    #[test]
+    fn 解析代码生成开关支持中英文与等号写法() {
+        let (codegen, rest) =
+            split_vm_codegen_args(&args(&["--vm-codegen=ast", "a", "b"])).unwrap();
+        assert_eq!(codegen, VmCodegen::Ast);
+        assert_eq!(rest, args(&["a", "b"]));
+
+        let (codegen, rest) =
+            split_vm_codegen_args(&args(&["--vm-codegen", "HIR", "脚本.凡"])).unwrap();
+        assert_eq!(codegen, VmCodegen::Hir);
+        assert_eq!(rest, args(&["脚本.凡"]));
+
+        let (codegen, _) = split_vm_codegen_args(&args(&["--代码生成=AST"])).unwrap();
+        assert_eq!(codegen, VmCodegen::Ast);
+        let (codegen, _) = split_vm_codegen_args(&args(&["--代码生成", "hir"])).unwrap();
+        assert_eq!(codegen, VmCodegen::Hir);
+
+        let (codegen, rest) = split_vm_codegen_args(&args(&["脚本.凡"])).unwrap();
+        assert_eq!(codegen, VmCodegen::Hir);
+        assert_eq!(rest, args(&["脚本.凡"]));
+
+        let (engine, rest) = split_engine_args(&args(&[
+            "--代码生成=ast",
+            "--engine=vm",
+            "脚本.凡",
+            "甲",
+            "乙",
+        ]))
+        .unwrap();
+        let (codegen, rest) = split_vm_codegen_args(&rest).unwrap();
+        assert_eq!(engine, Engine::Vm);
+        assert_eq!(codegen, VmCodegen::Ast);
+        assert_eq!(rest, args(&["脚本.凡", "甲", "乙"]));
+    }
+
+    #[test]
+    fn 未知代码生成名或缺值报错() {
+        let err = split_vm_codegen_args(&args(&["--vm-codegen=llvm"])).unwrap_err();
+        assert!(err.contains("未知 VM 代码生成路径"), "实际：{err}");
+        let err = split_vm_codegen_args(&args(&["--vm-codegen"])).unwrap_err();
+        assert!(err.contains("需要一个值"), "实际：{err}");
+        let err = split_vm_codegen_args(&args(&["--代码生成"])).unwrap_err();
+        assert!(err.contains("需要一个值"), "实际：{err}");
+    }
+
     /// 用独立内存输出缓冲跑一个引擎，返回捕获到的 stdout 文本。
     fn run_engine_captured(source: &str, engine: Engine) -> Result<String, String> {
         use std::io::Cursor;
@@ -606,7 +700,7 @@ mod tests {
             }
             Engine::Vm => {
                 fan_eval::register_builtins(&mut rt.borrow_mut());
-                let module = fan_code::compiler::compile_program(&program)?;
+                let module = fan_code::compile_program_for_vm(&program, VmCodegen::default())?;
                 let mut vm = fan_vm::Vm::new(&module, rt);
                 vm.run().map_err(|e| e.to_string())?;
             }
@@ -751,6 +845,15 @@ mod tests {
     /// 文件级双引擎对拍：在临时目录运行主模块（可含导入），用内存输出 sink
     /// 捕获结果并写入指定文件，供 tree/vm 两次运行后比对。
     fn run_file_engine_captured(path: &str, engine: Engine, out_file: &str) {
+        run_file_engine_captured_with_codegen(path, engine, out_file, VmCodegen::Hir);
+    }
+
+    fn run_file_engine_captured_with_codegen(
+        path: &str,
+        engine: Engine,
+        out_file: &str,
+        codegen: VmCodegen,
+    ) {
         let source = std::fs::read_to_string(path).unwrap();
         let (program, errors) = parse_program(&source);
         assert!(errors.is_empty(), "解析错误：{:?}", errors.0);
@@ -768,7 +871,7 @@ mod tests {
                     Interpreter::for_script(rt, default_modules_dirs(&dir), &dir, &abs);
                 interp.run(&program).unwrap();
             }
-            Engine::Vm => run_vm(&program, rt, &dir).unwrap(),
+            Engine::Vm => run_vm_with_codegen(&program, rt, &dir, codegen).unwrap(),
         }
         let captured = String::from_utf8(sink.borrow().get_ref().clone()).unwrap();
         std::fs::write(out_file, captured).unwrap();
@@ -858,12 +961,20 @@ mod tests {
         );
         let tree_out = dir.join("tree.txt").to_string_lossy().to_string();
         let vm_out = dir.join("vm.txt").to_string_lossy().to_string();
+        let ast_out = dir.join("vm-ast.txt").to_string_lossy().to_string();
         run_file_engine_captured(&main_path, Engine::Tree, &tree_out);
         run_file_engine_captured(&main_path, Engine::Vm, &vm_out);
+        run_file_engine_captured_with_codegen(&main_path, Engine::Vm, &ast_out, VmCodegen::Ast);
+        let tree_text = std::fs::read_to_string(&tree_out).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&tree_out).unwrap(),
+            tree_text,
             std::fs::read_to_string(&vm_out).unwrap(),
             "嵌套导入双引擎输出不一致"
+        );
+        assert_eq!(
+            tree_text,
+            std::fs::read_to_string(&ast_out).unwrap(),
+            "AST 模式的嵌套导入输出不一致"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

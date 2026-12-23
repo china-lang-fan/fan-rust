@@ -17,12 +17,13 @@ use fan_hir::{HirExpr, HirMixfix, HirProgram, HirStmt, HirSwitchKind};
 
 use crate::chunk::{
     Arity, ChunkBuilder, ClassChunk, FunctionChunk, InterfaceChunk, InterfaceMethodChunk,
-    MethodChunk, MixfixChunk, ModuleChunk, NamedTypeChunk, UpvalueDesc,
+    MethodChunk, MixfixChunk, ModuleChunk, NamedTypeChunk, TagChunk, UpvalueDesc,
 };
 use crate::compiler::scope::ScopeTracker;
 use crate::opcode::{
     Opcode, FOR_NO_INDEX_SLOT, FOR_TAG_ARRAY, FOR_TAG_DICT, FOR_TAG_DYNAMIC, FOR_TAG_STRING,
 };
+use crate::rmw::{allocate_new, allocate_old, AddressSlots};
 use crate::ConstValue;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -66,6 +67,9 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
 
     // 模块级分段调用段结构表，跨全部函数共享，MixfixCall 以索引引用（对齐老编译器）。
     let mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>> = Rc::new(RefCell::new(Vec::new()));
+
+    // 函数声明标签表；ApplyTag 以追加顺序引用，重复标签也保留每次出现。
+    let tags: Rc<RefCell<Vec<TagChunk>>> = Rc::new(RefCell::new(Vec::new()));
 
     // 第一遍只校验 top_order 的索引、重复与完整性；实际代码生成在第二遍随同一顺序推进。
     let mut seen_functions = vec![false; program.functions.len()];
@@ -208,6 +212,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         Rc::new(native_aliases),
         Rc::clone(&functions),
         Rc::clone(&mixfix_calls),
+        Rc::clone(&tags),
         HashSet::new(),
     );
     for item in &program.top_order {
@@ -218,8 +223,12 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                     .functions
                     .get(*func_index)
                     .expect("top_order 的函数下标应有效");
-                // native 函数栈上无函数值，仅占槽，不发 MakeClosure。
+                // native 函数栈上无函数值，仅占槽，不发 MakeClosure；标签无法
+                // 通过现有槽位 ApplyTag 替换 native alias 分派，必须显式失败。
                 if func.native.is_some() {
+                    if !func.tags.is_empty() {
+                        return Err(format!("native 函数 {} 的标签暂不支持", func.name));
+                    }
                     continue;
                 }
                 let function_index = compile_function(
@@ -228,6 +237,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                     &ctx.native_aliases,
                     &functions,
                     Rc::clone(&mixfix_calls),
+                    Rc::clone(&tags),
                     &ctx.available_named_types,
                     &mut scopes,
                 )?;
@@ -237,6 +247,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                 entry.emit(Opcode::LoadLocal(slot));
                 // 模块入口对函数声明不保留该临时值，再存回同一槽位使栈净空（对齐 AST 直降）。
                 entry.emit(Opcode::StoreLocal(slot));
+                ctx.emit_apply_tags(&func.tags, slot, &mut entry, &mut scopes)?;
             }
             fan_hir::HirTopItem::Class { class_index } => {
                 let class = program.classes.get(*class_index).ok_or_else(|| {
@@ -299,6 +310,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                     &ctx.native_aliases,
                     &functions,
                     Rc::clone(&mixfix_calls),
+                    Rc::clone(&tags),
                     &ctx.available_named_types,
                     &mut scopes,
                 )?;
@@ -326,6 +338,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
                     &ctx.native_aliases,
                     &functions,
                     Rc::clone(&mixfix_calls),
+                    Rc::clone(&tags),
                     &ctx.available_named_types,
                     &mut scopes,
                 )?;
@@ -363,6 +376,7 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
     // 避免 try_unwrap 对存活弱/强引用计数的依赖（表内容即最终模块段结构）。
     let functions = functions.borrow().clone();
     let mixfix_calls = mixfix_calls.borrow().clone();
+    let tag_chunks = tags.borrow().clone();
     Ok(ModuleChunk {
         entry: entry.build(),
         functions,
@@ -375,21 +389,26 @@ pub fn lower_hir(program: &HirProgram) -> HirLowerResult<ModuleChunk> {
         native_exports: program.native_exports.clone(),
         imports: program.imports.clone(),
         mixfix_calls,
-        ..ModuleChunk::default()
+        tags: tag_chunks,
     })
 }
 
 /// 编译单个 HIR 函数为 FunctionChunk；`method` 为 `(目标类型名, 接收者名)` 时
 /// 额外前置接收者槽，普通模型方法与扩展方法共用该布局。
+#[allow(clippy::too_many_arguments)]
 fn compile_function(
     func: &fan_hir::HirFunction,
     method: Option<(&str, &str)>,
     native_aliases: &Rc<std::collections::HashMap<String, String>>,
     functions: &Rc<RefCell<Vec<FunctionChunk>>>,
     mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
+    tags: Rc<RefCell<Vec<TagChunk>>>,
     available_named_types: &HashSet<String>,
     scopes: &mut LexicalScopes,
 ) -> HirLowerResult<u16> {
+    if method.is_some() && !func.tags.is_empty() {
+        return Err("方法标签暂不支持：现有 ApplyTag 不能替换方法表实现".to_string());
+    }
     if method.is_some() && (func.native.is_some() || func.mixfix.is_some()) {
         return Err("方法不能是 native 或分段函数".to_string());
     }
@@ -430,6 +449,7 @@ fn compile_function(
         Rc::clone(native_aliases),
         Rc::clone(functions),
         mixfix_calls,
+        tags,
         available_named_types.clone(),
     );
     for (body_index, param) in body_params.iter().enumerate() {
@@ -585,6 +605,10 @@ impl LexicalScopes {
         self.frames.last_mut().expect("根帧存在").scope.push();
     }
 
+    fn current_scope_mut(&mut self) -> &mut ScopeTracker {
+        &mut self.frames.last_mut().expect("根帧存在").scope
+    }
+
     fn pop_block(&mut self) {
         self.frames.last_mut().expect("根帧存在").scope.pop();
     }
@@ -664,6 +688,8 @@ struct LowerCtx {
     functions: Rc<RefCell<Vec<FunctionChunk>>>,
     /// 模块级分段调用段结构表，跨全部函数共享，MixfixCall 以索引引用（与老编译器同构）。
     mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
+    /// 模块级标签表，跨函数与声明共享，ApplyTag 以索引引用。
+    tags: Rc<RefCell<Vec<TagChunk>>>,
     /// 当前编译点之前已经声明的命名类型；函数保存顶层时序快照，入口随声明逐项推进。
     available_named_types: HashSet<String>,
     /// 嵌套循环的跳转回填栈，与 AST 直降编译器的 LoopCtx 同构。
@@ -697,6 +723,7 @@ impl LowerCtx {
         native_aliases: Rc<std::collections::HashMap<String, String>>,
         functions: Rc<RefCell<Vec<FunctionChunk>>>,
         mixfix_calls: Rc<RefCell<Vec<MixfixChunk>>>,
+        tags: Rc<RefCell<Vec<TagChunk>>>,
         available_named_types: HashSet<String>,
     ) -> Self {
         LowerCtx {
@@ -704,6 +731,7 @@ impl LowerCtx {
             native_aliases,
             functions,
             mixfix_calls,
+            tags,
             available_named_types,
             loops: Vec::new(),
             through_modules: Vec::new(),
@@ -730,6 +758,42 @@ impl LowerCtx {
         self.lower_stmt(stmt, builder, scope)
     }
 
+    /// 把函数声明上的全部标签按顺序登记并应用到已绑定槽位。
+    fn emit_apply_tags(
+        &mut self,
+        tags: &[fan_hir::HirTag],
+        slot: u16,
+        builder: &mut ChunkBuilder,
+        scope: &mut LexicalScopes,
+    ) -> HirLowerResult<()> {
+        for tag in tags {
+            if tag.positional.len() > 1 {
+                return Err("标签未命名参数最多一个".to_string());
+            }
+            let mut argc: u8 = 0;
+            if let Some(first) = tag.positional.first() {
+                self.lower_expr(first, builder, scope)?;
+                argc += 1;
+            }
+            for arg in &tag.named {
+                self.lower_expr(&arg.value, builder, scope)?;
+                argc += 1;
+            }
+            let index = {
+                let mut table = self.tags.borrow_mut();
+                let index = table.len() as u16;
+                table.push(TagChunk {
+                    name: tag.type_name.clone(),
+                    named_names: tag.named.iter().map(|arg| arg.name.clone()).collect(),
+                    has_positional: !tag.positional.is_empty(),
+                });
+                index
+            };
+            builder.emit(Opcode::ApplyTag(index, slot, argc));
+        }
+        Ok(())
+    }
+
     /// 降低单变量显式声明或无关键字隐式赋值。
     fn lower_single_declaration(
         &mut self,
@@ -739,21 +803,34 @@ impl LowerCtx {
         builder: &mut ChunkBuilder,
         scope: &mut LexicalScopes,
     ) -> HirLowerResult<()> {
-        self.lower_expr(value, builder, scope)?;
+        let declaration_tags = if let HirExpr::Function { function, .. } = value {
+            self.lower_function_value(function, builder, scope, true)?;
+            function.tags.as_slice()
+        } else {
+            self.lower_expr(value, builder, scope)?;
+            &[]
+        };
         // 与 AST VarDecl 一致：隐式赋值先写已有局部或 upvalue，两者都未命中时
         // 才声明新槽；显式声明始终走 declare_or_reuse_root。
         if !is_explicit {
             if let Some(slot) = scope.resolve(name) {
                 builder.emit(Opcode::StoreLocal(slot));
+                self.emit_apply_tags(declaration_tags, slot, builder, scope)?;
                 return Ok(());
             }
             if let Some(upvalue) = scope.resolve_upvalue(name) {
+                if !declaration_tags.is_empty() {
+                    return Err(format!(
+                        "带标签函数 {name} 命中外层 upvalue：ApplyTag 暂不能写回 upvalue"
+                    ));
+                }
                 builder.emit(Opcode::StoreUpvalue(upvalue));
                 return Ok(());
             }
         }
         let slot = scope.declare_or_reuse_root(name);
         builder.emit(Opcode::StoreLocal(slot));
+        self.emit_apply_tags(declaration_tags, slot, builder, scope)?;
         Ok(())
     }
 
@@ -785,21 +862,29 @@ impl LowerCtx {
             HirStmt::CompoundAssign {
                 target, op, value, ..
             } => {
-                // 与 AST 直降一致：仅标识符；先读旧值，再降级右值并运算，最后写回。
-                let name = match &**target {
-                    HirExpr::Ident { name, .. } => name,
-                    _ => return Err("字节码编译器暂不支持对非标识符复合赋值".to_string()),
-                };
                 match op.as_str() {
                     "加" | "减" | "乘" | "除" => {}
                     other => return Err(format!("未知复合赋值运算符：{other}")),
                 }
-                self.emit_load_name(name, builder, scope);
-                self.lower_expr(value, builder, scope)?;
-                let op_idx = builder.add_constant(ConstValue::Str(op.clone()));
-                builder.emit(Opcode::BinOp(op_idx));
-                self.emit_store_name(name, builder, scope);
-                Ok(())
+                match &**target {
+                    HirExpr::Ident { name, .. } => {
+                        // 标识符保持原有名字读写：先读旧值，再降级右值并运算，最后写回。
+                        self.emit_load_name(name, builder, scope);
+                        self.lower_expr(value, builder, scope)?;
+                        let op_idx = builder.add_constant(ConstValue::Str(op.clone()));
+                        builder.emit(Opcode::BinOp(op_idx));
+                        self.emit_store_name(name, builder, scope);
+                        Ok(())
+                    }
+                    HirExpr::Member { .. } | HirExpr::Index { .. } => {
+                        scope.push_block();
+                        let result =
+                            self.lower_addressed_compound_assign(target, op, value, builder, scope);
+                        scope.pop_block();
+                        result
+                    }
+                    _ => Err("复合赋值读改写仅支持标识符、字段或下标目标".to_string()),
+                }
             }
             HirStmt::Expr(expr) => {
                 self.lower_expr(expr, builder, scope)?;
@@ -1337,6 +1422,90 @@ impl LowerCtx {
         Ok(())
     }
 
+    /// 在临时子作用域中降低 Member/Index 复合赋值；作用域由调用方弹出。
+    fn lower_addressed_compound_assign(
+        &mut self,
+        target: &HirExpr,
+        op: &str,
+        value: &HirExpr,
+        builder: &mut ChunkBuilder,
+        scope: &mut LexicalScopes,
+    ) -> HirLowerResult<()> {
+        let (address, member_name) = self.lower_rmw_address(target, builder, scope)?;
+        address.emit_get(builder, member_name);
+        self.lower_expr(value, builder, scope)?;
+        let op_idx = builder.add_constant(ConstValue::Str(op.to_string()));
+        builder.emit(Opcode::BinOp(op_idx));
+        let new_slot = allocate_new(scope.current_scope_mut());
+        builder.emit(Opcode::StoreLocal(new_slot));
+        address.emit_set(builder, new_slot, member_name);
+        Ok(())
+    }
+
+    /// 在临时子作用域中降低 Member/Index Update；作用域由调用方弹出。
+    fn lower_addressed_update(
+        &mut self,
+        target: &HirExpr,
+        op: &str,
+        prefix: bool,
+        builder: &mut ChunkBuilder,
+        scope: &mut LexicalScopes,
+    ) -> HirLowerResult<()> {
+        let (address, member_name) = self.lower_rmw_address(target, builder, scope)?;
+        address.emit_get(builder, member_name);
+        let old_slot = allocate_old(scope.current_scope_mut());
+        builder.emit(Opcode::StoreLocal(old_slot));
+
+        builder.emit(Opcode::LoadLocal(old_slot));
+        let one = builder.add_constant(ConstValue::Int(1));
+        builder.emit(Opcode::Const(one));
+        let op_idx = builder.add_constant(ConstValue::Str(op.to_string()));
+        builder.emit(Opcode::BinOp(op_idx));
+        let new_slot = allocate_new(scope.current_scope_mut());
+        builder.emit(Opcode::StoreLocal(new_slot));
+
+        address.emit_set(builder, new_slot, member_name);
+        builder.emit(Opcode::LoadLocal(if prefix { new_slot } else { old_slot }));
+        Ok(())
+    }
+
+    /// 只求值一次目标地址并保存到与 AST 直降相同顺序的合成槽。
+    fn lower_rmw_address(
+        &mut self,
+        target: &HirExpr,
+        builder: &mut ChunkBuilder,
+        scope: &mut LexicalScopes,
+    ) -> HirLowerResult<(AddressSlots, Option<u16>)> {
+        match target {
+            HirExpr::Member { object, name, .. } => {
+                let address = AddressSlots::allocate(scope.current_scope_mut(), false);
+                let AddressSlots::Member { object: slot } = address else {
+                    unreachable!("Member 目标必须分配 object 槽");
+                };
+                self.lower_expr(object, builder, scope)?;
+                builder.emit(Opcode::StoreLocal(slot));
+                let name_idx = builder.add_constant(ConstValue::Str(name.clone()));
+                Ok((address, Some(name_idx)))
+            }
+            HirExpr::Index { target, index, .. } => {
+                let address = AddressSlots::allocate(scope.current_scope_mut(), true);
+                let AddressSlots::Index {
+                    container,
+                    index: index_slot,
+                } = address
+                else {
+                    unreachable!("Index 目标必须分配 container/index 槽");
+                };
+                self.lower_expr(target, builder, scope)?;
+                builder.emit(Opcode::StoreLocal(container));
+                self.lower_expr(index, builder, scope)?;
+                builder.emit(Opcode::StoreLocal(index_slot));
+                Ok((address, None))
+            }
+            _ => Err("读改写地址仅支持字段或下标目标".to_string()),
+        }
+    }
+
     fn lower_expr(
         &mut self,
         expr: &HirExpr,
@@ -1589,28 +1758,36 @@ impl LowerCtx {
             HirExpr::Update {
                 target, op, prefix, ..
             } => {
-                // 读取当前值并 Dup 一份作为表达式结果；运算后的新值写回目标。
-                let name = match &**target {
-                    HirExpr::Ident { name, .. } => name,
-                    _ => return Err("字节码编译器暂不支持对非标识符自增自减".to_string()),
-                };
                 match op.as_str() {
                     "加" | "减" => {}
                     other => return Err(format!("未知自增运算符：{other}")),
                 }
-                self.emit_load_name(name, builder, scope);
-                builder.emit(Opcode::Dup);
-                let one = builder.add_constant(ConstValue::Int(1));
-                builder.emit(Opcode::Const(one));
-                let op_idx = builder.add_constant(ConstValue::Str(op.clone()));
-                builder.emit(Opcode::BinOp(op_idx));
-                self.emit_store_name(name, builder, scope);
-                if *prefix {
-                    // 前缀结果为新值：弹出保留的旧值，再读取写回后的名字。
-                    builder.emit(Opcode::Pop);
-                    self.emit_load_name(name, builder, scope);
+                match &**target {
+                    HirExpr::Ident { name, .. } => {
+                        // 标识符路径读取当前值并 Dup 一份作为表达式结果。
+                        self.emit_load_name(name, builder, scope);
+                        builder.emit(Opcode::Dup);
+                        let one = builder.add_constant(ConstValue::Int(1));
+                        builder.emit(Opcode::Const(one));
+                        let op_idx = builder.add_constant(ConstValue::Str(op.clone()));
+                        builder.emit(Opcode::BinOp(op_idx));
+                        self.emit_store_name(name, builder, scope);
+                        if *prefix {
+                            // 前缀结果为新值：弹出保留的旧值，再读取写回后的名字。
+                            builder.emit(Opcode::Pop);
+                            self.emit_load_name(name, builder, scope);
+                        }
+                        Ok(())
+                    }
+                    HirExpr::Member { .. } | HirExpr::Index { .. } => {
+                        scope.push_block();
+                        let result =
+                            self.lower_addressed_update(target, op, *prefix, builder, scope);
+                        scope.pop_block();
+                        result
+                    }
+                    _ => Err("自增自减读改写仅支持标识符、字段或下标目标".to_string()),
                 }
-                Ok(())
             }
             HirExpr::Member { object, name, .. } => {
                 // object 压栈，成员名入池，发 GetMember（与 compile_expr 的 Member 同构）。
@@ -1636,18 +1813,33 @@ impl LowerCtx {
                 args,
                 pos: _,
             } => {
-                // 方法调用的展开实参无真实样本，本档不实现其 Marked 序列，显式 fail-fast。
-                if args.iter().any(|a| matches!(a, HirExpr::Spread { .. })) {
-                    return Err("方法调用的展开实参（...）暂不支持".to_string());
-                }
-                // 栈序对齐 compile_call：实参先压栈，再压接收者，GetMember 取可调用值，最后 Call。
-                for arg in args {
-                    self.lower_expr(arg, builder, scope)?;
+                // 栈序对齐 compile_call：实参先压栈，再压接收者，GetMember 取可调用值。
+                // 含展开实参时使用标记栈和 CallMarked，不能按 HIR 参数个数发 Call(argc)。
+                let has_spread = args.iter().any(|a| matches!(a, HirExpr::Spread { .. }));
+                if has_spread {
+                    builder.emit(Opcode::PushMark);
+                    for arg in args {
+                        match arg {
+                            HirExpr::Spread { value, .. } => {
+                                self.lower_expr(value, builder, scope)?;
+                                builder.emit(Opcode::Spread);
+                            }
+                            other => self.lower_expr(other, builder, scope)?,
+                        }
+                    }
+                } else {
+                    for arg in args {
+                        self.lower_expr(arg, builder, scope)?;
+                    }
                 }
                 self.lower_expr(receiver, builder, scope)?;
                 let idx = builder.add_constant(ConstValue::Str(name.clone()));
                 builder.emit(Opcode::GetMember(idx));
-                builder.emit(Opcode::Call(args.len() as u8));
+                if has_spread {
+                    builder.emit(Opcode::CallMarked);
+                } else {
+                    builder.emit(Opcode::Call(args.len() as u8));
+                }
                 Ok(())
             }
             HirExpr::ImplicitReceiverCall {
@@ -1815,32 +2007,7 @@ impl LowerCtx {
                 Ok(())
             }
             HirExpr::Function { function, .. } => {
-                // 正常 AST→HIR 已拒绝这些形态；手工构造的内部 HIR 也不能静默
-                // 把 native/mixfix 表达式当成普通函数体编译。
-                if function.native.is_some() {
-                    return Err("表达式位置的 native 函数暂不支持".to_string());
-                }
-                if function.mixfix.is_some() {
-                    return Err("表达式位置的分段/mixfix 函数暂不支持".to_string());
-                }
-                let function_index = compile_function(
-                    function,
-                    None,
-                    &self.native_aliases,
-                    &self.functions,
-                    Rc::clone(&self.mixfix_calls),
-                    &self.available_named_types,
-                    scope,
-                )?;
-                builder.emit(Opcode::MakeClosure(function_index));
-                // 与 AST compile_function_literal 一致：具名函数表达式先自绑定并留值，
-                // 外层 VarDecl 随后还会再 StoreLocal 一次；此处不做局部递归预声明。
-                if !function.name.is_empty() {
-                    let slot = scope.declare_or_reuse_root(&function.name);
-                    builder.emit(Opcode::StoreLocal(slot));
-                    builder.emit(Opcode::LoadLocal(slot));
-                }
-                Ok(())
+                self.lower_function_value(function, builder, scope, false)
             }
             HirExpr::Through {
                 module_name, expr, ..
@@ -1857,6 +2024,50 @@ impl LowerCtx {
                 Ok(())
             }
         }
+    }
+
+    /// 降低表达式位置的函数值。只有直接 VarDecl 初值允许携带标签，且标签会在
+    /// 外层 StoreLocal 之后由 `emit_apply_tags` 应用到同一绑定槽。
+    fn lower_function_value(
+        &mut self,
+        function: &fan_hir::HirFunction,
+        builder: &mut ChunkBuilder,
+        scope: &mut LexicalScopes,
+        allow_tags: bool,
+    ) -> HirLowerResult<()> {
+        // 正常 AST→HIR 已拒绝这些形态；手工构造的内部 HIR 也不能静默
+        // 把 native/mixfix/标签表达式当成普通函数体编译。
+        if function.native.is_some() {
+            return Err("表达式位置的 native 函数暂不支持".to_string());
+        }
+        if function.mixfix.is_some() {
+            return Err("表达式位置的分段/mixfix 函数暂不支持".to_string());
+        }
+        if !allow_tags && !function.tags.is_empty() {
+            return Err("非直接变量声明位置的函数标签暂不支持".to_string());
+        }
+        if allow_tags && function.native.is_some() {
+            return Err("native 函数标签暂不支持".to_string());
+        }
+        let function_index = compile_function(
+            function,
+            None,
+            &self.native_aliases,
+            &self.functions,
+            Rc::clone(&self.mixfix_calls),
+            Rc::clone(&self.tags),
+            &self.available_named_types,
+            scope,
+        )?;
+        builder.emit(Opcode::MakeClosure(function_index));
+        // 与 AST compile_function_literal 一致：具名函数表达式先自绑定并留值，
+        // 外层 VarDecl 随后还会再 StoreLocal 一次；此处不做局部递归预声明。
+        if !function.name.is_empty() {
+            let slot = scope.declare_or_reuse_root(&function.name);
+            builder.emit(Opcode::StoreLocal(slot));
+            builder.emit(Opcode::LoadLocal(slot));
+        }
+        Ok(())
     }
 
     /// 编译 `稍后`：调用实参在外层提前提升，callee 与函数体在零参子帧执行期降级。
@@ -1922,6 +2133,7 @@ impl LowerCtx {
             Rc::clone(&self.native_aliases),
             Rc::clone(&self.functions),
             Rc::clone(&self.mixfix_calls),
+            Rc::clone(&self.tags),
             self.available_named_types.clone(),
         );
         let mut child_builder = ChunkBuilder::new();
@@ -2210,6 +2422,7 @@ mod tests {
             "native_exports 不一致"
         );
         assert_eq!(ast_chunk.imports, hir_chunk.imports, "imports 不一致");
+        assert_eq!(ast_chunk.tags, hir_chunk.tags, "tags 元数据或顺序不一致");
 
         // 分段调用段结构表：按确定性四字段排序后比对内容集合（表索引经助记符归一消除噪音）。
         let mixfix_key = |m: &crate::chunk::MixfixChunk| {
@@ -2899,6 +3112,65 @@ mod tests {
 结束
 ";
         assert_parity(source);
+    }
+
+    #[test]
+    fn 方法调用展开实参使用标记栈与标记调用() {
+        let source = "\
+定义 函数 收集面(任意 包, 数组 甲, 数组 乙)
+    包.收集(0, ...甲, 2, ...乙)
+    包.子包.收集(...甲, 取更多())
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let function = chunk
+            .functions
+            .iter()
+            .find(|function| function.name == "收集面")
+            .expect("缺少收集面函数");
+        let texts = op_texts(&function.body);
+        let marked = texts
+            .iter()
+            .position(|text| text == "CALL_MARKED")
+            .unwrap_or_else(|| panic!("缺少 CallMarked：{texts:?}"));
+
+        assert!(texts[marked - 1].starts_with("GET_MEMBER"), "{texts:?}");
+        assert!(texts[marked - 1].contains("\"收集\""), "{texts:?}");
+        assert!(texts[marked - 2].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert_eq!(texts[marked - 3], "SPREAD", "{texts:?}");
+        assert!(texts[marked - 4].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert!(texts[marked - 5].contains("Int(2)"), "{texts:?}");
+        assert_eq!(texts[marked - 6], "SPREAD", "{texts:?}");
+        assert!(texts[marked - 7].starts_with("LOAD_LOCAL"), "{texts:?}");
+        assert!(texts[marked - 8].contains("Int(0)"), "{texts:?}");
+        assert_eq!(texts[marked - 9], "PUSH_MARK", "{texts:?}");
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.as_str() == "SPREAD")
+                .count(),
+            3,
+            "每个 Spread value 只能降低并展开一次：{texts:?}"
+        );
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.as_str() == "PUSH_MARK")
+                .count(),
+            2,
+            "每个 marked 调用只能有一个标记：{texts:?}"
+        );
+        assert!(
+            !texts[marked - 9..=marked]
+                .iter()
+                .any(|text| text.starts_with("CALL argc=")),
+            "外层含 Spread 方法调用不得改发 Call(argc)：{texts:?}"
+        );
     }
 
     #[test]
@@ -3714,6 +3986,92 @@ mod tests {
     }
 
     #[test]
+    fn 字段下标复合赋值与嵌套目标对拍() {
+        let source = r#"
+定义 函数 计算(任意 对象, 任意 映射, 任意 矩阵, 整数 r, 整数 c, 整数 乙)
+    对象.计数 += 乙 乘 2
+    对象.计数 -= 1
+    对象.计数 *= 2
+    对象.计数 /= 2
+    映射["计数"] += 3
+    矩阵[r][c] += 对象.计数
+    矩阵[r][c]++
+    --对象.计数
+    返回 矩阵[r][c]
+结束
+变量 顶层 = [1]
+顶层[0] += 2
+顶层[0]++
+"#;
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert!(
+            chunk
+                .top_slots
+                .iter()
+                .all(|(name, _)| !name.starts_with("$rmw_")),
+            "合成槽不得污染模块根 top_slots：{:?}",
+            chunk.top_slots
+        );
+        let function = chunk.functions.iter().find(|f| f.name == "计算").unwrap();
+        let text = op_texts(&function.body).join("\n");
+        assert!(text.contains("GET_MEMBER") || text.contains("GetMember"));
+        assert!(text.contains("SET_MEMBER") || text.contains("SetMember"));
+        assert!(text.contains("GET_INDEX") || text.contains("GetIndex"));
+        assert!(text.contains("SET_INDEX") || text.contains("SetIndex"));
+    }
+
+    #[test]
+    fn 字段下标update嵌套上下文与pop规则对拍() {
+        let source = r#"
+定义 函数 接受(整数 值) -> 整数
+    返回 值
+结束
+定义 函数 上下文(任意 列表, 任意 对象)
+    变量 旧 = 列表[0]++
+    变量 新 = ++对象.计数
+    列表[0]--
+    --对象.计数
+    返回 接受(列表[0]++)
+结束
+定义 函数 前缀返回(任意 对象)
+    返回 ++对象.计数
+结束
+"#;
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        let function = chunk.functions.iter().find(|f| f.name == "上下文").unwrap();
+        let pops = mnemonics(&function.body)
+            .into_iter()
+            .filter(|op| op == "Pop")
+            .count();
+        assert_eq!(pops, 2, "只有两条表达式语句应由外层补 Pop");
+
+        let module_source = "变量 列表 = [1]\n列表[0]++\n++列表[0]\n";
+        assert_parity(module_source);
+        let (program, errors) = parse_program(module_source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert!(
+            !mnemonics(&chunk.entry).iter().any(|op| op == "Pop"),
+            "模块入口 Update 不应额外 Pop"
+        );
+        assert!(chunk
+            .top_slots
+            .iter()
+            .all(|(name, _)| !name.starts_with("$rmw_")));
+    }
+
+    #[test]
     fn 顶层与函数体表达式语句pop规则对拍() {
         let module_source = "\
 变量 计数 = 0
@@ -3749,6 +4107,88 @@ mod tests {
     }
 
     #[test]
+    fn 模块顶层分支与全部循环形态完整对拍() {
+        let source = "\
+导入 \"工具\" 作为 工具
+变量 计数 = 0
+定义 函数 前置()
+    返回 计数
+结束
+如果 计数 等于 0 那么
+    计数 = 1
+否则如果 真 那么
+    计数 = 2
+否则
+    计数 = 3
+结束
+判断 计数
+    为 1
+        计数 = 10
+    为 2、3
+        计数 = 20
+    其他
+        计数 = 30
+结束
+当 计数 小于 0 循环
+    如果 真 那么
+        跳出
+    结束
+结束
+重复
+    计数 = 计数 加 1
+直到 计数 大于 0 结束
+重复 2 次
+    计数 = 计数 加 1
+结束
+遍历 [1, 2] 中的 项 序号
+    如果 项 等于 1 那么
+        继续
+    结束
+    计数 = 计数 加 项 加 序号
+结束
+定义 函数 后置()
+    返回 计数
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 模块顶层多目标字段下标与声明交错完整对拍() {
+        let source = "\
+变量 甲, 乙 = 1, 2
+定义 函数 前置()
+    返回 甲
+结束
+变量 无甲, 无乙
+变量 映射 = {\"名\": \"凡\"}
+变量 名单 = [1, 2]
+甲, 乙 = 3, 4
+无甲, 无乙 = 5, 6
+映射.名 = \"改\"
+映射 的 计数 = 甲 加 乙
+名单[0] = 9
+名单[1] = 名单[0] 加 乙
+定义 函数 后置()
+    返回 甲 加 乙
+结束
+";
+        assert_parity(source);
+    }
+
+    #[test]
+    fn 模块顶层循环外跳转两路径错误一致() {
+        for source in ["跳出\n", "继续\n"] {
+            let (program, errors) = parse_program(source);
+            assert!(errors.is_empty(), "{errors:?}");
+            let ast_err = compile_program(&program).expect_err("AST 直降应拒绝顶层循环外跳转");
+            let hir = lower_program(&program).expect("顶层跳转应先完成结构降级");
+            let hir_err = lower_hir(&hir).expect_err("HIR 后端应拒绝顶层循环外跳转");
+            assert_eq!(ast_err, hir_err, "源码：{source}");
+        }
+    }
+
+    #[test]
     fn 循环计数与累加组合对拍() {
         let source = "\
 定义 函数 累加(整数 上限)
@@ -3774,39 +4214,26 @@ mod tests {
                 pos,
             })
         };
-        let member = || {
-            Box::new(HirExpr::Member {
-                object: ident(),
-                name: "字段".to_string(),
-                pos,
-            })
-        };
-        let index = || {
-            Box::new(HirExpr::Index {
-                target: ident(),
-                index: Box::new(HirExpr::Int(0, pos)),
-                pos,
-            })
-        };
+        let invalid_target = || Box::new(HirExpr::Int(0, pos));
         let one = || HirExpr::Int(1, pos);
         let cases = vec![
             (
                 HirStmt::CompoundAssign {
-                    target: member(),
+                    target: invalid_target(),
                     op: "加".to_string(),
                     value: one(),
                     pos,
                 },
-                "字节码编译器暂不支持对非标识符复合赋值".to_string(),
+                "复合赋值读改写仅支持标识符、字段或下标目标".to_string(),
             ),
             (
                 HirStmt::Expr(HirExpr::Update {
-                    target: index(),
+                    target: invalid_target(),
                     op: "加".to_string(),
                     prefix: false,
                     pos,
                 }),
-                "字节码编译器暂不支持对非标识符自增自减".to_string(),
+                "自增自减读改写仅支持标识符、字段或下标目标".to_string(),
             ),
             (
                 HirStmt::CompoundAssign {
@@ -5957,6 +6384,193 @@ c.累加(2)
                 .unwrap_or_default();
             assert!(message.contains("classes 元数据不一致"), "{message}");
         }
+    }
+
+    #[test]
+    fn 函数与模型标签完整对拍且apply顺序精确() {
+        let source = "\
+@路由(\"/用户\", 请求方法 = \"POST\")
+@路由(\"/重复\")
+公开 定义 函数 创建用户()
+    返回 7
+结束
+
+定义 函数 外层(整数 基数) -> 整数
+    @局部标记(基数, 额外 = 1)
+    函数 内部()
+        返回 基数
+    结束
+    返回 内部()
+结束
+
+@模型标记(1)
+模型 盒子
+    属性 值
+结束
+";
+        assert_parity(source);
+
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        assert_eq!(hir.functions.len(), 2, "内部函数不应进入顶层函数表");
+        assert_eq!(hir.functions[0].tags.len(), 2);
+        assert_eq!(hir.functions[1].tags.len(), 0);
+        assert_eq!(hir.classes[0].tags.len(), 1);
+
+        let chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_eq!(
+            chunk.tags,
+            vec![
+                TagChunk {
+                    name: "路由".to_string(),
+                    named_names: vec!["请求方法".to_string()],
+                    has_positional: true,
+                },
+                TagChunk {
+                    name: "路由".to_string(),
+                    named_names: Vec::new(),
+                    has_positional: true,
+                },
+                TagChunk {
+                    name: "局部标记".to_string(),
+                    named_names: vec!["额外".to_string()],
+                    has_positional: true,
+                },
+            ],
+            "标签应按出现次数追加且模型标签不进入字节码标签表"
+        );
+
+        let entry_ops = op_texts(&chunk.entry);
+        let entry_applies: Vec<String> = entry_ops
+            .iter()
+            .filter(|text| text.starts_with("APPLY_TAG"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            entry_applies,
+            vec![
+                "APPLY_TAG tag[0] slot=0 argc=2".to_string(),
+                "APPLY_TAG tag[1] slot=0 argc=1".to_string(),
+            ],
+            "顶层连续标签必须在同一函数槽上按序应用：{entry_ops:?}"
+        );
+
+        let outer = chunk
+            .functions
+            .iter()
+            .find(|function| function.name == "外层")
+            .expect("应找到外层函数");
+        let outer_ops = op_texts(&outer.body);
+        let local_applies: Vec<String> = outer_ops
+            .iter()
+            .filter(|text| text.starts_with("APPLY_TAG"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            local_applies,
+            vec!["APPLY_TAG tag[2] slot=1 argc=2".to_string()],
+            "局部标签应作用于内部函数绑定槽：{outer_ops:?}"
+        );
+    }
+
+    #[test]
+    fn 标签多个位置参数在两路径均明确失败() {
+        let source = "\
+@坏标签(1, 2)
+定义 函数 普通()
+    返回 空
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_err = compile_program(&program).expect_err("AST 直降应拒绝多个位置参数");
+        assert!(ast_err.to_string().contains("最多一个"), "{ast_err}");
+
+        let hir = lower_program(&program).expect("HIR 保留通用位置参数，数量由后端检查");
+        let hir_err = lower_hir(&hir).expect_err("HIR 后端必须拒绝多个位置参数");
+        assert!(hir_err.contains("最多一个"), "{hir_err}");
+    }
+
+    #[test]
+    fn 带标签隐式函数命中upvalue时明确失败而非跳过() {
+        let source = "\
+定义 函数 外层()
+    变量 被装饰 = 空
+    函数 内层()
+        @标记
+        函数 被装饰()
+            返回 2
+        结束
+        返回 被装饰()
+    结束
+    返回 内层()
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut hir = lower_program(&program).expect("AST→HIR 应保留局部声明标签");
+        // 具名函数字面量会先在当前函数根作用域自绑定；清空内部函数自身名字，
+        // 模拟匿名函数字面量写入外层同名 upvalue 的可到达内部 HIR 形态。
+        let inner = hir.functions[0]
+            .body
+            .iter_mut()
+            .find_map(|stmt| match stmt {
+                HirStmt::ImplicitAssign { name, value, .. } | HirStmt::Let { name, value, .. }
+                    if name == "内层" =>
+                {
+                    match value {
+                        HirExpr::Function { function, .. } => Some(function),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("应找到内层函数");
+        let decorated = inner
+            .body
+            .iter_mut()
+            .find_map(|stmt| match stmt {
+                HirStmt::ImplicitAssign { name, value, .. } | HirStmt::Let { name, value, .. }
+                    if name == "被装饰" =>
+                {
+                    match value {
+                        HirExpr::Function { function, .. } => Some(function),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("应找到被装饰函数");
+        decorated.name.clear();
+        let err = lower_hir(&hir).expect_err("无法写回 upvalue 时不得静默跳过标签");
+        assert!(err.contains("upvalue"), "{err}");
+        assert!(err.contains("ApplyTag"), "{err}");
+    }
+
+    #[test]
+    fn 手工顶层标签不会在字节码层被忽略() {
+        let source = "\
+定义 函数 普通()
+    返回 空
+结束
+";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut hir = lower_program(&program).expect("AST→HIR 应成功");
+        hir.functions[0].tags.push(fan_hir::HirTag {
+            type_name: "标记".to_string(),
+            positional: Vec::new(),
+            named: Vec::new(),
+            pos: fan_ast::Position::new(1, 1),
+        });
+        // 顶层函数标签本身合法，这里只验证后端不会因手工 HIR 丢失标签；
+        // native/方法的 AST 边界由 fan-hir 测试覆盖。
+        let chunk = lower_hir(&hir).expect("手工顶层标签应可降级");
+        assert_eq!(chunk.tags.len(), 1);
+        assert!(op_texts(&chunk.entry)
+            .iter()
+            .any(|text| text.starts_with("APPLY_TAG")));
     }
 
     #[test]

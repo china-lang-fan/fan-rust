@@ -17,11 +17,13 @@
 //! 成员名、实参与 spaced 标记，普通间接调用保留任意已纳管 callee，Spawn 保留内部
 //! 调用并区分表达式与独立语句，普通函数表达式递归复用函数/参数/函数体降级，Defer
 //! 保留延迟调用或函数字面量及位置（实参提升由后端负责），顶层 Interface 保留嵌入
-//! 与方法签名，native 模型及字段保留英文契约名。
+//! 与方法签名，native 模型及字段保留英文契约名；顶层/直接局部函数声明与模型的
+//! 通用标签按顺序保留参数表达式。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
-//! 接口/类型声明、方法标签/native/分段形态、函数表达式 native/分段/标签、Defer 的
-//! 非法目标或直接展开实参、模型标签、非标识符模型 Composite、非
-//! VarDecl/Class/MethodDef/Interface/TypeDef 的 Public 或非 Public 顶层可见性包裹等）
+//! 接口/类型声明、方法标签/native/分段形态、native 函数标签、非直接声明的函数
+//! 表达式标签、Defer 的非法目标或直接展开实参/标签、Expr::Tag、非标识符模型
+//! Composite、非 VarDecl/Class/MethodDef/Interface/TypeDef 的 Public 或非 Public
+//! 顶层可见性包裹等）
 //! 时返回 [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
 use fan_ast::expr::{Expr, FunctionLit};
@@ -31,9 +33,9 @@ use fan_ast::Program;
 use crate::error::LowerError;
 use crate::node::{
     HirBranch, HirClass, HirCompositeField, HirDictPair, HirExpr, HirExtensionMethod, HirField,
-    HirFunction, HirInterface, HirInterfaceMethod, HirMethod, HirMixfix, HirNamedType,
-    HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind, HirTopItem,
-    HirVisibility,
+    HirFunction, HirInterface, HirInterfaceMethod, HirMethod, HirMixfix, HirNamedTagArg,
+    HirNamedType, HirNativeDecl, HirParam, HirProgram, HirStmt, HirSwitchBranch, HirSwitchKind,
+    HirTag, HirTopItem, HirVisibility,
 };
 
 /// 降级结果别名。
@@ -156,37 +158,40 @@ fn lower_top_level(
             hir.top_order.push(HirTopItem::Entry(entry_index));
             Ok(())
         }
-        // 模块入口允许的普通语句（含标识符复合赋值；Update 经 Expr 进入）。
-        Stmt::Assign(_)
+        // 其余可执行语句统一进入模块入口。节点本身已由 lower_stmt 承接，
+        // 顶层不再维护一份会漏掉新语句的白名单；循环外跳转等上下文错误由后端判定。
+        stmt @ (Stmt::Assign(_)
         | Stmt::CompoundAssign(_)
+        | Stmt::MultiDecl(_)
+        | Stmt::MultiAssign(_)
         | Stmt::Expr(_)
-        | Stmt::Spawn(_)
+        | Stmt::Block(_)
+        | Stmt::If(_)
+        | Stmt::Switch(_)
+        | Stmt::While(_)
+        | Stmt::Repeat(_)
+        | Stmt::Times(_)
+        | Stmt::ForEach(_)
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Return(_)
         | Stmt::Defer(_)
-        | Stmt::Return(_) => {
+        | Stmt::Spawn(_)
+        | Stmt::FieldAssign(_)
+        | Stmt::IndexAssign(_)) => {
             let entry_index = hir.entry.len();
             let lowered = lower_stmt(stmt)?;
             hir.entry.push(lowered);
             hir.top_order.push(HirTopItem::Entry(entry_index));
             Ok(())
         }
-        other => Err(LowerError::unsupported(
-            other.pos(),
-            stmt_name(other),
-            "该顶层构造暂不支持（或属演进中特性）",
-        )),
     }
 }
 
 /// 降级一个顶层普通或 native 模型：严格保留自身字段、嵌入目标与原生契约顺序，
 /// 并登记 classes、exports 与 top_order。嵌入目标只保存名字，不做存在性或展开检查。
 fn lower_top_class(class: &fan_ast::stmt::ClassStmt, hir: &mut HirProgram) -> LowerResult<()> {
-    if !class.tags.is_empty() {
-        return Err(LowerError::unsupported(
-            class.pos,
-            "Stmt::Class",
-            "模型标签属演进中的标签分派面，本档暂不支持",
-        ));
-    }
+    let tags = lower_tags(&class.tags)?;
     let fields = class
         .fields
         .iter()
@@ -208,6 +213,7 @@ fn lower_top_class(class: &fan_ast::stmt::ClassStmt, hir: &mut HirProgram) -> Lo
         embeds: class.embeds.clone(),
         native: class.native.as_ref().map(|native| lower_native(native)),
         visibility: map_visibility(class.visibility),
+        tags,
         pos: class.pos,
     });
     hir.top_order.push(HirTopItem::Class { class_index });
@@ -369,15 +375,22 @@ fn lower_var_decl_top(
 
 /// 把一个非函数的单变量声明降级为 `Let`、`ImplicitAssign` 或 `NoInitDecl`。
 fn lower_var_decl(decl: &fan_ast::stmt::VarDecl) -> LowerResult<HirStmt> {
-    match &decl.value {
+    let value = match &decl.value {
+        // 直接声明初值中的函数字面量有明确绑定槽，可承接其声明标签；
+        // 其他表达式位置的函数标签仍由 lower_function_expression 拒绝。
+        Some(Expr::Function(function)) => Some(lower_declared_function_expression(function)?),
+        Some(value) => Some(lower_expr(value)?),
+        None => None,
+    };
+    match value {
         Some(value) if decl.is_explicit => Ok(HirStmt::Let {
             name: decl.name.clone(),
-            value: lower_expr(value)?,
+            value,
             pos: decl.pos,
         }),
         Some(value) => Ok(HirStmt::ImplicitAssign {
             name: decl.name.clone(),
-            value: lower_expr(value)?,
+            value,
             pos: decl.pos,
         }),
         None => Ok(HirStmt::NoInitDecl {
@@ -424,12 +437,49 @@ fn lower_params(params: &[fan_ast::Parameter]) -> LowerResult<Vec<HirParam>> {
     Ok(lowered)
 }
 
+/// 按源码顺序降级声明标签及其全部参数表达式。
+fn lower_tags(tags: &[fan_ast::expr::TagExpr]) -> LowerResult<Vec<HirTag>> {
+    tags.iter()
+        .map(|tag| {
+            let positional = tag
+                .positional
+                .iter()
+                .map(lower_expr)
+                .collect::<LowerResult<Vec<_>>>()?;
+            let named = tag
+                .named
+                .iter()
+                .map(|arg| {
+                    Ok(HirNamedTagArg {
+                        name: arg.name.clone(),
+                        value: lower_expr(&arg.value)?,
+                    })
+                })
+                .collect::<LowerResult<Vec<_>>>()?;
+            Ok(HirTag {
+                type_name: tag.type_name.clone(),
+                positional,
+                named,
+                pos: tag.pos,
+            })
+        })
+        .collect()
+}
+
 /// 降级一个函数字面量为 HIR 函数。
 fn lower_function(
     name: &str,
     func: &FunctionLit,
     visibility: Visibility,
 ) -> LowerResult<HirFunction> {
+    if func.native.is_some() && !func.tags.is_empty() {
+        return Err(LowerError::unsupported(
+            func.pos,
+            "FunctionLit.tags",
+            "native 函数没有可由 ApplyTag 替换的运行期绑定槽，标签暂不支持",
+        ));
+    }
+    let tags = lower_tags(&func.tags)?;
     // 分段（mixfix）函数：后端中立承载段结构（root 取首段）。
     let mixfix = if func.is_segmented() {
         Some(HirMixfix {
@@ -456,16 +506,26 @@ fn lower_function(
         return_types,
         native,
         mixfix,
+        tags,
         visibility: map_visibility(visibility),
         pos: func.pos,
     })
 }
 
-/// 降级表达式位置的普通函数字面量。
+/// 降级非声明表达式位置的普通函数字面量。
 ///
-/// 与顶层函数不同，这里不能把标签、native 或分段元数据悄悄丢掉；这些形态在
-/// 嵌套表达式中暂无对应 HIR/后端语义，必须显式 fail-fast。
+/// native、分段与标签没有可由现有字节码 ApplyTag 写回的直接绑定槽，必须显式
+/// fail-fast，不能因复用 `HirFunction` 而悄悄丢掉。
 fn lower_function_expression(func: &FunctionLit) -> LowerResult<HirExpr> {
+    lower_function_value(func, false)
+}
+
+/// 降级直接作为单变量声明初值的函数字面量；该位置允许声明标签。
+fn lower_declared_function_expression(func: &FunctionLit) -> LowerResult<HirExpr> {
+    lower_function_value(func, true)
+}
+
+fn lower_function_value(func: &FunctionLit, allow_tags: bool) -> LowerResult<HirExpr> {
     if func.native.is_some() {
         return Err(LowerError::unsupported(
             func.pos,
@@ -480,11 +540,11 @@ fn lower_function_expression(func: &FunctionLit) -> LowerResult<HirExpr> {
             "表达式位置的分段/mixfix 函数暂不支持",
         ));
     }
-    if !func.tags.is_empty() {
+    if !allow_tags && !func.tags.is_empty() {
         return Err(LowerError::unsupported(
             func.pos,
             "Expr::Function",
-            "表达式位置的函数标签暂不支持",
+            "非直接变量声明位置的函数标签暂不支持",
         ));
     }
     let function = lower_function(&func.name, func, Visibility::File)?;
@@ -551,28 +611,12 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             value: lower_expr(&a.value)?,
             pos: a.pos,
         }),
-        Stmt::CompoundAssign(c) => {
-            // 本档仅对齐老字节码路径的标识符读写；通用 target 形状为后续扩展保留。
-            let name = match &c.target {
-                Expr::Ident(id) => id,
-                _ => {
-                    return Err(LowerError::unsupported(
-                        c.pos,
-                        "Stmt::CompoundAssign",
-                        "复合赋值读改写本档仅支持标识符目标，字段/下标目标暂不支持",
-                    ));
-                }
-            };
-            Ok(HirStmt::CompoundAssign {
-                target: Box::new(HirExpr::Ident {
-                    name: name.name.clone(),
-                    pos: name.pos,
-                }),
-                op: c.op.clone(),
-                value: lower_expr(&c.value)?,
-                pos: c.pos,
-            })
-        }
+        Stmt::CompoundAssign(c) => Ok(HirStmt::CompoundAssign {
+            target: lower_rmw_target(&c.target, "Stmt::CompoundAssign")?,
+            op: c.op.clone(),
+            value: lower_expr(&c.value)?,
+            pos: c.pos,
+        }),
         // 独立块：纯结构翻译，作用域开闭由后端据块结构推导。
         Stmt::Block(block) => Ok(HirStmt::Block(lower_block(&block.statements)?)),
         Stmt::If(if_stmt) => {
@@ -688,6 +732,20 @@ fn lower_stmt(stmt: &Stmt) -> LowerResult<HirStmt> {
             stmt_name(other),
             "该语句暂不支持",
         )),
+    }
+}
+
+/// 降级读改写的根目标：只接受可赋值的 Ident/Member/Index，但其内部的对象、
+/// 容器和下标表达式仍按普通表达式完整递归。
+fn lower_rmw_target(target: &Expr, construct: &str) -> LowerResult<Box<HirExpr>> {
+    if matches!(target, Expr::Ident(_) | Expr::Member(_) | Expr::Index(_)) {
+        Ok(Box::new(lower_expr(target)?))
+    } else {
+        Err(LowerError::unsupported(
+            target.pos(),
+            construct,
+            "读改写目标仅支持标识符、字段或下标，其他表达式不可赋值",
+        ))
     }
 }
 
@@ -818,28 +876,13 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             operand: Box::new(lower_expr(&u.right)?),
             pos: u.pos,
         }),
-        // 自增/自减：本档仅接受标识符目标，前后缀与 op 原样保留。
-        Expr::Update(u) => {
-            let id = match &*u.target {
-                Expr::Ident(id) => id,
-                _ => {
-                    return Err(LowerError::unsupported(
-                        u.pos,
-                        "Expr::Update",
-                        "自增自减读改写本档仅支持标识符目标，字段/下标目标暂不支持",
-                    ));
-                }
-            };
-            Ok(HirExpr::Update {
-                target: Box::new(HirExpr::Ident {
-                    name: id.name.clone(),
-                    pos: id.pos,
-                }),
-                op: u.op.clone(),
-                prefix: u.prefix,
-                pos: u.pos,
-            })
-        }
+        // 自增/自减：目标接受 Ident/Member/Index，前后缀与 op 原样保留。
+        Expr::Update(u) => Ok(HirExpr::Update {
+            target: lower_rmw_target(&u.target, "Expr::Update")?,
+            op: u.op.clone(),
+            prefix: u.prefix,
+            pos: u.pos,
+        }),
         // 成员访问：object 递归降级，成员名如实保留，链式由嵌套节点表达。
         Expr::Member(m) => Ok(HirExpr::Member {
             object: Box::new(lower_expr(&m.object)?),

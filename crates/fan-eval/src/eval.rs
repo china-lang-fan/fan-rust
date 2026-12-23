@@ -65,6 +65,27 @@ struct Deferred {
     env: Rc<RefCell<Environment>>,
 }
 
+/// 读改写操作开始时已解析的赋值目标。
+///
+/// Member/Index 的对象、容器和下标在这里只求值一次；后续读取与写回
+/// 复用保存的 Object，避免右值执行期间重新求值目标表达式。
+enum ResolvedTarget {
+    Ident {
+        name: String,
+        pos: Position,
+    },
+    Index {
+        container: Object,
+        index: Object,
+        pos: Position,
+    },
+    Member {
+        object: Object,
+        name: String,
+        pos: Position,
+    },
+}
+
 impl Default for Interpreter {
     fn default() -> Self {
         Interpreter::new()
@@ -741,9 +762,14 @@ impl Interpreter {
     }
 
     fn eval_compound_assign(&mut self, stmt: &ast::CompoundAssignStmt) -> EvalResult {
-        let current = self.eval_expr(&stmt.target)?.into_value()?;
-        let right = self.eval_expr(&stmt.value)?.into_value()?;
         let pos = stmt.pos;
+        match stmt.op.as_str() {
+            "加" | "减" | "乘" | "除" => {}
+            other => return Err(FanError::at(format!("未知复合赋值运算符：{}", other), pos)),
+        }
+        let target = self.resolve_assign_target(&stmt.target)?;
+        let current = self.read_resolved_target(&target)?;
+        let right = self.eval_expr(&stmt.value)?.into_value()?;
         let computed = match stmt.op.as_str() {
             "加" => operators::add(pos, &current, &right)?,
             "减" => operators::sub(pos, &current, &right)?,
@@ -751,7 +777,8 @@ impl Interpreter {
             "除" => operators::div(pos, &current, &right)?,
             other => return Err(FanError::at(format!("未知复合赋值运算符：{}", other), pos)),
         };
-        self.assign_to(&stmt.target, computed)
+        self.write_resolved_target(&target, computed.clone())?;
+        value(computed)
     }
 
     fn eval_multi_decl(&mut self, decl: &ast::MultiDecl) -> EvalResult {
@@ -801,31 +828,73 @@ impl Interpreter {
         value(Object::Nil)
     }
 
-    /// 把值写回可赋值的目标（标识符、下标、字段）。
-    fn assign_to(&mut self, target: &Expr, val: Object) -> EvalResult {
+    /// 在读改写开始时解析目标地址；Member/Index 的子表达式在此只求值一次。
+    fn resolve_assign_target(&mut self, target: &Expr) -> Result<ResolvedTarget, FanError> {
         match target {
-            Expr::Ident(id) => {
-                let env = self.env.clone();
-                env.borrow_mut()
-                    .assign(&id.name, val.clone())
-                    .map_err(|e| FanError::at(e, id.pos))?;
-                value(val)
-            }
+            Expr::Ident(id) => Ok(ResolvedTarget::Ident {
+                name: id.name.clone(),
+                pos: id.pos,
+            }),
             Expr::Index(idx) => {
                 let container = self.eval_expr(&idx.target)?.into_value()?;
                 let index = self.eval_expr(&idx.index)?.into_value()?;
-                self.set_index(&container, &index, val.clone(), idx.pos)?;
-                value(val)
+                Ok(ResolvedTarget::Index {
+                    container,
+                    index,
+                    pos: idx.pos,
+                })
             }
             Expr::Member(m) => {
                 let object = self.eval_expr(&m.object)?.into_value()?;
-                self.set_member(&object, &m.name, val.clone(), m.pos)?;
-                value(val)
+                Ok(ResolvedTarget::Member {
+                    object,
+                    name: m.name.clone(),
+                    pos: m.pos,
+                })
             }
             other => Err(FanError::at(
                 format!("不可赋值的目标：{}", other),
                 target.pos(),
             )),
+        }
+    }
+
+    /// 从已解析目标读取当前值，不重新求值目标表达式。
+    fn read_resolved_target(&mut self, target: &ResolvedTarget) -> Result<Object, FanError> {
+        match target {
+            ResolvedTarget::Ident { name, pos } => self.eval_ident(name, *pos)?.into_value(),
+            ResolvedTarget::Index {
+                container,
+                index,
+                pos,
+            } => self.get_index(container, index, *pos),
+            ResolvedTarget::Member { object, name, pos } => self.get_member(object, name, *pos),
+        }
+    }
+
+    /// 把计算结果写回已解析目标，不重新求值对象、容器或下标。
+    fn write_resolved_target(
+        &mut self,
+        target: &ResolvedTarget,
+        val: Object,
+    ) -> Result<(), FanError> {
+        match target {
+            ResolvedTarget::Ident { name, pos } => {
+                let env = self.env.clone();
+                let result = env
+                    .borrow_mut()
+                    .assign(name, val)
+                    .map_err(|e| FanError::at(e, *pos));
+                result
+            }
+            ResolvedTarget::Index {
+                container,
+                index,
+                pos,
+            } => self.set_index(container, index, val, *pos),
+            ResolvedTarget::Member { object, name, pos } => {
+                self.set_member(object, name, val, *pos)
+            }
         }
     }
 
@@ -1131,18 +1200,22 @@ impl Interpreter {
     }
 
     fn eval_update(&mut self, n: &ast::UpdateExpr) -> EvalResult {
-        let current = self.eval_expr(&n.target)?.into_value()?;
+        match n.op.as_str() {
+            "加" | "减" => {}
+            other => return Err(FanError::at(format!("未知自增运算符：{}", other), n.pos)),
+        }
+        let target = self.resolve_assign_target(&n.target)?;
+        let current = self.read_resolved_target(&target)?;
         let one = Object::Int(1);
         let next = match n.op.as_str() {
             "加" => operators::add(n.pos, &current, &one)?,
             "减" => operators::sub(n.pos, &current, &one)?,
             other => return Err(FanError::at(format!("未知自增运算符：{}", other), n.pos)),
         };
+        self.write_resolved_target(&target, next.clone())?;
         if n.prefix {
-            self.assign_to(&n.target, next.clone())?;
             value(next)
         } else {
-            self.assign_to(&n.target, next)?;
             value(current)
         }
     }
@@ -2070,6 +2143,128 @@ mod tests {
         check("变量 甲 = 5\n甲--\n甲", "4");
         // 后缀自增返回原值
         check("变量 甲 = 1\n变量 乙 = 甲++\n乙", "1");
+    }
+
+    #[test]
+    fn 字段下标支持复合赋值与前后缀() {
+        check(
+            r#"
+变量 列表 = [1, 2]
+列表[0] += 4
+列表[1] *= 3
+变量 旧 = 列表[0]++
+变量 新 = ++列表[1]
+[列表[0], 列表[1], 旧, 新]
+"#,
+            "[6, 7, 5, 7]",
+        );
+        check(
+            r#"
+变量 映射 = {"计数": 1}
+映射["计数"] += 2
+映射["计数"]--
+映射["计数"]
+"#,
+            "2",
+        );
+        check(
+            r#"
+定义 模型 计数器
+    属性 整数 值
+结束
+变量 c = 计数器()
+c.值 = 1
+c.值 += 5
+变量 旧 = c.值++
+变量 新 = ++c.值
+[c.值, 旧, 新]
+"#,
+            "[8, 6, 8]",
+        );
+        check(
+            r#"
+变量 矩阵 = [[1]]
+矩阵[0][0] += 2
+矩阵[0][0]++
+矩阵[0][0]
+"#,
+            "4",
+        );
+    }
+
+    #[test]
+    fn 读改写目标只求值一次() {
+        check(
+            r#"
+定义 模型 调用记录
+    属性 整数 值
+    属性 整数 次数
+结束
+函数 取索引(调用记录 记录) -> 整数
+    记录.次数 += 1
+    返回 0
+结束
+函数 取对象(调用记录 记录) -> 调用记录
+    记录.次数 += 1
+    返回 记录
+结束
+变量 记录 = 调用记录()
+记录.值 = 5
+记录.次数 = 0
+变量 列表 = [10]
+列表[取索引(记录)] += 2
+取对象(记录).值++
+[列表[0], 记录.值, 记录.次数]
+"#,
+            "[12, 6, 2]",
+        );
+    }
+
+    #[test]
+    fn 复合赋值先读旧值再执行右值并写回已捕获目标() {
+        check(
+            r#"
+变量 列表 = [1]
+函数 取右值() -> 整数
+    列表[0] = 10
+    返回 2
+结束
+列表[0] += 取右值()
+列表[0]
+"#,
+            "3",
+        );
+        check(
+            r#"
+变量 列表 = [1]
+变量 原列表 = 列表
+变量 新列表 = [100]
+变量 下标 = 0
+函数 替换() -> 整数
+    列表 = 新列表
+    下标 = 1
+    返回 1
+结束
+列表[下标] += 替换()
+[原列表[0], 列表[0], 下标]
+"#,
+            "[2, 100, 1]",
+        );
+    }
+
+    #[test]
+    fn 字段下标读改写保留运行时错误() {
+        assert!(run("变量 列表 = [1]\n列表[2] += 1")
+            .unwrap_err()
+            .contains("下标越界"));
+        assert!(run("变量 映射 = {}\n映射[[1]] += 1")
+            .unwrap_err()
+            .contains("字典键"));
+        assert!(
+            run("定义 模型 计数器\n属性 整数 值\n结束\n变量 c = 计数器()\nc.不存在 += 1")
+                .unwrap_err()
+                .contains("没有字段或方法")
+        );
     }
 
     #[test]

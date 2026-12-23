@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use fan_code::compiler::compile_program;
+use fan_code::{compile_program_for_vm, VmCodegen};
 use fan_object::{ModuleValue, Object, Runtime};
 use fan_parser::parse_program;
 use fan_vm::{
@@ -26,6 +26,7 @@ use fan_eval::default_modules_dirs;
 /// 跨嵌套加载共享的可变核心：缓存、模块块所有权、ID 分配、环检测。
 struct Core {
     search_dirs: Vec<String>,
+    codegen: VmCodegen,
     runtime: Rc<RefCell<Runtime>>,
     registry: SharedRegistry,
     /// 主/子 VM 共享的模块表，编译后的模块块以 Rc 登记其中。
@@ -56,6 +57,7 @@ impl FsModuleLoader {
     ) -> Self {
         let core = Core {
             search_dirs: default_modules_dirs(script_dir),
+            codegen: VmCodegen::default(),
             runtime,
             registry,
             modules,
@@ -69,6 +71,12 @@ impl FsModuleLoader {
         FsModuleLoader {
             core: Rc::new(RefCell::new(core)),
         }
+    }
+
+    /// 设置主模块选定的代码生成路径；代理共享该配置。
+    pub fn with_codegen(self, codegen: VmCodegen) -> Self {
+        self.core.borrow_mut().codegen = codegen;
+        self
     }
 
     /// 构造一个共享同一核心的代理，供子 VM 作为其加载器使用。
@@ -136,6 +144,7 @@ impl ModuleLoader for FsModuleLoader {
 
 impl FsModuleLoader {
     fn execute(&mut self, full: &str) -> VmResult<Object> {
+        let codegen = self.core.borrow().codegen;
         // 编译并分配模块 ID，注册到共享模块表。
         let id = {
             let core = self.core.borrow();
@@ -153,7 +162,7 @@ impl FsModuleLoader {
                         errors.0.first().expect("至少一个解析错误")
                     )));
                 }
-                let chunk = compile_program(&program).map_err(VmError::new)?;
+                let chunk = compile_program_for_vm(&program, codegen).map_err(VmError::new)?;
                 let mut core = self.core.borrow_mut();
                 let id = core.next_id;
                 core.next_id += 1;
