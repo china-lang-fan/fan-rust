@@ -84,6 +84,7 @@ fn decode_instruction(code: &[u8], start: usize) -> Result<(Opcode, usize), Stri
         Opcode::ApplyTag(..) => Opcode::ApplyTag(u16_at(0), u16_at(2), operand[4]),
         Opcode::ImportNames(..) => Opcode::ImportNames(u16_at(0), u16_at(2)),
         Opcode::Spawn(_) => Opcode::Spawn(operand[0]),
+        Opcode::NewInstanceDynamic(_) => Opcode::NewInstanceDynamic(operand[0]),
     };
     Ok((op, 1 + operand_size))
 }
@@ -154,6 +155,7 @@ fn render(op: &Opcode, chunk: &Chunk) -> String {
         Opcode::CallNativeMarked(i) => format!("CALL_NATIVE_MARKED {i} ；{}", const_str(*i)),
         Opcode::BindClass(i) => format!("BIND_CLASS {i}"),
         Opcode::NewInstance(i, n) => format!("NEW_INSTANCE {i} fields={n}"),
+        Opcode::NewInstanceDynamic(n) => format!("NEW_INSTANCE_DYNAMIC fields={n}"),
         Opcode::RegisterDefer => "REGISTER_DEFER".to_string(),
         Opcode::ReturnLocal(i) => format!("RETURN_LOCAL slot={i}"),
         Opcode::TypeTest(i) => format!("TYPE_TEST name_const={i}"),
@@ -192,5 +194,20 @@ mod tests {
     #[test]
     fn spawn反汇编文本含参数个数() {
         assert_eq!(render(&Opcode::Spawn(2), &Chunk::new()), "SPAWN argc=2");
+    }
+
+    #[test]
+    fn 动态实例化操作码追加在56并可往返() {
+        let mut builder = ChunkBuilder::new();
+        builder.emit(Opcode::NewInstanceDynamic(3));
+        let chunk = builder.build();
+        assert_eq!(Opcode::NewInstanceDynamic(0).code(), 56);
+        assert_eq!(chunk.code.len(), 2);
+        let (op, size) = decode_instruction(&chunk.code, 0).unwrap();
+        assert_eq!(op, Opcode::NewInstanceDynamic(3));
+        assert_eq!(size, 2);
+        assert_eq!(op.operand_size(), 1);
+        assert_eq!(render(&op, &chunk), "NEW_INSTANCE_DYNAMIC fields=3");
+        assert_eq!(crate::BYTECODE_VERSION, 11);
     }
 }

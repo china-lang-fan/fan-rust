@@ -145,6 +145,9 @@ pub enum Opcode {
     /// 派生协程：参数个数 `[u8]`（参数已在栈上、顺序入栈，栈顶之上为可调用对象）。
     /// 运行时构造 fiber 入就绪队尾，并把对应任务句柄压栈、不切换当前执行流。
     Spawn(u8) = 55,
+    /// 成员模型复合字面量：字段对数 `[u8]`；栈布局与 NewInstance 相同，
+    /// 但不把成员名当作期望类名，只使用栈顶的实际模型类对象。
+    NewInstanceDynamic(u8) = 56,
 }
 
 /// [`Opcode::ForStep`] 的可迭代对象类型标签。
@@ -204,8 +207,7 @@ impl Opcode {
             | Opcode::NewNamed(_) => 2,
             Opcode::Jump(_) | Opcode::JumpIfFalse(_) | Opcode::JumpIfTrue(_) => 4,
 
-            Opcode::Call(_) => 1,
-            Opcode::Spawn(_) => 1,
+            Opcode::Call(_) | Opcode::Spawn(_) | Opcode::NewInstanceDynamic(_) => 1,
             Opcode::ForStep(..) => 9,
             Opcode::CallNative(_, argc)
             | Opcode::MixfixCall(_, argc)
@@ -282,6 +284,7 @@ impl Opcode {
             53 => Some(Opcode::ApplyTag(0, 0, 0)),
             54 => Some(Opcode::ImportNames(0, 0)),
             55 => Some(Opcode::Spawn(0)),
+            56 => Some(Opcode::NewInstanceDynamic(0)),
             _ => None,
         }
     }

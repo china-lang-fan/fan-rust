@@ -1099,45 +1099,11 @@ impl<'m> Vm<'m> {
                 let name_idx = self.read_u16(&chunk)? as usize;
                 let pair_count = self.read_u8(&chunk)? as usize;
                 let class_name = self.string_const(&chunk, name_idx)?;
-                let class_obj = self.pop_operand()?;
-                let Object::Class(class) = class_obj else {
-                    return Err(VmError::new(format!(
-                        "复合字面量目标不是模型，实际是 {}",
-                        class_obj.kind()
-                    )));
-                };
-                if class.name != class_name {
-                    return Err(VmError::new(format!(
-                        "复合字面量模型不匹配：期望 {class_name}，实际 {}",
-                        class.name
-                    )));
-                }
-                // 栈上自下而上为 字段名、字段值 交替，先整体弹出再恢复顺序。
-                let mut raw = self.pop_args(pair_count * 2)?;
-                let mut provided: HashMap<String, Object> = HashMap::new();
-                let mut i = 0;
-                while i < raw.len() {
-                    let value = raw[i + 1].clone();
-                    let name = match &raw[i] {
-                        Object::Str(s) => s.to_string(),
-                        other => {
-                            return Err(VmError::new(format!(
-                                "复合字面量字段名必须是字符串，实际是 {}",
-                                other.kind()
-                            )))
-                        }
-                    };
-                    provided.insert(name, value);
-                    i += 2;
-                }
-                let inst = self.new_zero_instance(&class)?;
-                // 按复合字面量给出的字段名写入：自身字段直接写，嵌入字段经
-                // set_field_value 沿嵌入链提升解析，嵌入实例则整体替换。
-                for (name, value) in provided.drain() {
-                    inst.set_field_value(&name, value).map_err(VmError::new)?;
-                }
-                let _ = raw.drain(..);
-                self.stack.push(Object::Instance(inst));
+                self.new_composite_instance(pair_count, Some(&class_name))?;
+            }
+            Opcode::NewInstanceDynamic(_) => {
+                let pair_count = self.read_u8(&chunk)? as usize;
+                self.new_composite_instance(pair_count, None)?;
             }
             Opcode::LoadModule(_) => {
                 let idx = self.read_u16(&chunk)? as usize;
@@ -3752,6 +3718,57 @@ impl<'m> Vm<'m> {
     /// 成员读取：字典按键（键优先）、实例按自身字段。
     ///
     /// M3 仅覆盖数据成员；方法分派、嵌入提升与命名类型方法在后续里程碑接入。
+    /// 从栈上的类对象与字段名/值对构造 Composite 实例。
+    /// `expected_name` 仅用于 Ident 模型的既有静态类名校验；成员模型传 None，
+    /// 因为成员名可能只是保存类值的字段名，不等于实际类名。
+    fn new_composite_instance(
+        &mut self,
+        pair_count: usize,
+        expected_name: Option<&str>,
+    ) -> VmResult<()> {
+        let class_obj = self.pop_operand()?;
+        let Object::Class(class) = class_obj else {
+            return Err(VmError::new(format!(
+                "复合字面量目标不是模型，实际是 {}",
+                class_obj.kind()
+            )));
+        };
+        if let Some(class_name) = expected_name {
+            if class.name != class_name {
+                return Err(VmError::new(format!(
+                    "复合字面量模型不匹配：期望 {class_name}，实际 {}",
+                    class.name
+                )));
+            }
+        }
+        // 栈上自下而上为 字段名、字段值 交替，先整体弹出再恢复顺序。
+        let raw = self.pop_args(pair_count * 2)?;
+        let mut provided: HashMap<String, Object> = HashMap::new();
+        let mut i = 0;
+        while i < raw.len() {
+            let value = raw[i + 1].clone();
+            let name = match &raw[i] {
+                Object::Str(s) => s.to_string(),
+                other => {
+                    return Err(VmError::new(format!(
+                        "复合字面量字段名必须是字符串，实际是 {}",
+                        other.kind()
+                    )))
+                }
+            };
+            provided.insert(name, value);
+            i += 2;
+        }
+        let inst = self.new_zero_instance(&class)?;
+        // 按复合字面量给出的字段名写入：自身字段直接写，嵌入字段经
+        // set_field_value 沿嵌入链提升解析，嵌入实例则整体替换。
+        for (name, value) in provided.drain() {
+            inst.set_field_value(&name, value).map_err(VmError::new)?;
+        }
+        self.stack.push(Object::Instance(inst));
+        Ok(())
+    }
+
     /// 构造模型的零值实例：自身字段置空，并为嵌入模型递归建立子实例（嵌入里程碑启用）。
     fn new_zero_instance(
         &self,

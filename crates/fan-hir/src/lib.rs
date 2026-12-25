@@ -24,11 +24,17 @@
 //! 三套版本号职责平行：语言契约版本管接口稳定性、[`HirVersion`] 管 HIR 结构、
 //! `BYTECODE_VERSION` 管字节码兼容，互不混用。
 
+pub mod binding;
 pub mod error;
 pub mod lower;
 pub mod node;
 pub mod version;
 
+pub use binding::{
+    analyze_bindings, Access, AnalysisModuleId, Binding, BindingAnalysis, BindingAnalysisError,
+    BindingId, BindingKind, Declaration, DeclarationId, NameReference, ReferenceId, Resolution,
+    ScopeId, ScopeRecord, SpecialCallKind,
+};
 pub use error::LowerError;
 pub use lower::{lower_program, LowerResult};
 pub use node::{
@@ -2176,6 +2182,25 @@ mod tests {
     }
 
     #[test]
+    fn composite保留成员模型的接收者与末端名字() {
+        let source = "变量 p = 图形.坐标{横向: 3}\n";
+        let hir = lower_src(source);
+        let HirStmt::Let { value, .. } = &hir.entry[0] else {
+            panic!("首条语句应为 Let");
+        };
+        let HirExpr::Composite { model, fields, .. } = value else {
+            panic!("值应为 Composite");
+        };
+        let HirExpr::Member { object, name, .. } = model.as_ref() else {
+            panic!("模型应为 Member");
+        };
+        assert!(matches!(object.as_ref(), HirExpr::Ident { name, .. } if name == "图形"));
+        assert_eq!(name, "坐标");
+        assert_eq!(fields[0].name, "横向");
+        assert!(matches!(fields[0].value, Some(HirExpr::Int(3, _))));
+    }
+
+    #[test]
     fn 模型嵌入保留顺序重复目标且不提前解析() {
         let source = "\
 公开 模型 整机
@@ -2232,19 +2257,53 @@ mod tests {
     }
 
     #[test]
-    fn 非标识符composite与块内模型显式报错() {
-        let cases = [
-            (
-                "定义 函数 构造()\n    变量 p = 模块.坐标{横向: 1}\n    返回 p\n结束\n",
-                "Expr::Composite.model",
-                "仅支持标识符模型",
-            ),
-            (
-                "定义 函数 内部声明()\n    模型 内部\n    结束\n结束\n",
-                "Stmt::Class",
-                "模型",
-            ),
-        ];
+    fn 调用与下标composite模型显式报错() {
+        use fan_ast::{Expr, Stmt};
+
+        for use_call in [true, false] {
+            let (mut program, errors) = parse_program("坐标{横向: 1}\n");
+            assert!(errors.is_empty(), "{errors:?}");
+            let Stmt::Expr(expr_stmt) = &mut program.statements[0] else {
+                panic!("首条语句应为表达式");
+            };
+            let Expr::Composite(lit) = &mut expr_stmt.expr else {
+                panic!("表达式应为 Composite");
+            };
+            let pos = lit.model.pos();
+            *lit.model = if use_call {
+                Expr::Call(fan_ast::CallExpr {
+                    pos,
+                    callee: Box::new(Expr::Ident(fan_ast::Ident {
+                        name: "取模型".to_string(),
+                        pos,
+                    })),
+                    args: Vec::new(),
+                    mixfix: None,
+                })
+            } else {
+                Expr::Index(fan_ast::IndexExpr {
+                    pos,
+                    target: Box::new(Expr::Ident(fan_ast::Ident {
+                        name: "模型表".to_string(),
+                        pos,
+                    })),
+                    index: Box::new(Expr::Integer(fan_ast::IntegerLit { value: 0, pos })),
+                })
+            };
+            let err = lower_program(&program).expect_err("非法模型表达式必须报错");
+            let LowerError::UnsupportedConstruct { what, reason, .. } = err;
+            assert_eq!(what, "Expr::Composite.model");
+            assert!(reason.contains("仅支持标识符或成员模型"));
+        }
+    }
+
+    #[test]
+    fn 块内模型声明显式报错() {
+        let cases = [(
+            "定义 函数 内部声明()\n    模型 内部\n    结束\n结束\n",
+            "Stmt::Class",
+            "模型",
+        )];
         for (source, expected_what, expected_reason) in cases {
             let (program, errors) = parse_program(source);
             assert!(errors.is_empty(), "源码应无解析错误：{source}\n{errors:?}");

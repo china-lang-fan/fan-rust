@@ -13,6 +13,7 @@ pub mod artifact;
 pub mod chunk;
 pub mod compile;
 pub mod compiler;
+pub(crate) mod composite;
 pub mod disasm;
 pub mod hir_lower;
 pub mod opcode;

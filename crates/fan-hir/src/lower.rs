@@ -21,8 +21,8 @@
 //! 通用标签按顺序保留参数表达式。
 //! 命中任何切片外构造（字段/下标目标的复合赋值或自增自减、函数体内导入/类/方法/
 //! 接口/类型声明、方法标签/native/分段形态、native 函数标签、非直接声明的函数
-//! 表达式标签、Defer 的非法目标或直接展开实参/标签、Expr::Tag、非标识符模型
-//! Composite、非 VarDecl/Class/MethodDef/Interface/TypeDef 的 Public 或非 Public
+//! 表达式标签、Defer 的非法目标或直接展开实参/标签、Expr::Tag、非 Ident/Member
+//! 模型 Composite、非 VarDecl/Class/MethodDef/Interface/TypeDef 的 Public 或非 Public
 //! 顶层可见性包裹等）
 //! 时返回 [`LowerError::UnsupportedConstruct`]，fail-fast、不静默跳过。
 
@@ -975,18 +975,23 @@ fn lower_expr(expr: &Expr) -> LowerResult<HirExpr> {
             value: Box::new(lower_expr(&sp.value)?),
             pos: sp.pos,
         }),
-        // 普通模型 Composite：本档仅接受标识符模型，字段值递归降级。
+        // 普通模型 Composite：接受标识符与成员模型，字段值递归降级。
         Expr::Composite(lit) => {
             let model = match &*lit.model {
                 Expr::Ident(id) => HirExpr::Ident {
                     name: id.name.clone(),
                     pos: id.pos,
                 },
+                Expr::Member(member) => HirExpr::Member {
+                    object: Box::new(lower_expr(&member.object)?),
+                    name: member.name.clone(),
+                    pos: member.pos,
+                },
                 other => {
                     return Err(LowerError::unsupported(
                         other.pos(),
                         "Expr::Composite.model",
-                        "复合字面量本档仅支持标识符模型，成员/调用等模型表达式暂不支持",
+                        "复合字面量本档仅支持标识符或成员模型，调用/下标等模型表达式暂不支持",
                     ));
                 }
             };

@@ -10,8 +10,8 @@ use crate::opcode::Opcode;
 pub const MAGIC: [u8; 4] = *b"FANC";
 /// 字节码格式版本。破坏性变更时 +1，旧产物将被拒绝并回退源码重编译。
 ///
-/// 版本 10：新增 `Spawn` 操作码（协程派生），仅追加在编号 55，旧版无法识别故升版。
-pub const BYTECODE_VERSION: u16 = 10;
+/// 版本 11：新增 `NewInstanceDynamic` 操作码（成员模型 Composite），仅追加在编号 56。
+pub const BYTECODE_VERSION: u16 = 11;
 /// 项目清单文件名，用于上溯定位项目根（与 fan-mod 的约定保持一致）。
 pub const MANIFEST_MARKER: &str = "fan.toml";
 
@@ -268,8 +268,9 @@ impl ChunkBuilder {
             Opcode::Jump(v) | Opcode::JumpIfFalse(v) | Opcode::JumpIfTrue(v) => {
                 self.chunk.code.extend_from_slice(&v.to_le_bytes())
             }
-            Opcode::Call(argc) => self.chunk.code.push(*argc),
-            Opcode::Spawn(argc) => self.chunk.code.push(*argc),
+            Opcode::Call(argc) | Opcode::Spawn(argc) | Opcode::NewInstanceDynamic(argc) => {
+                self.chunk.code.push(*argc)
+            }
             Opcode::CallNative(idx, argc)
             | Opcode::MixfixCall(idx, argc)
             | Opcode::InvokeMethod(idx, argc)

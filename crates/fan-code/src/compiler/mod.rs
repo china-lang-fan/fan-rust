@@ -19,6 +19,7 @@ use crate::chunk::{
     Arity, ChunkBuilder, ClassChunk, FunctionChunk, InterfaceChunk, InterfaceMethodChunk,
     MethodChunk, MixfixChunk, ModuleChunk, NamedTypeChunk, TagChunk, UpvalueDesc,
 };
+use crate::composite::allocate_model;
 use crate::opcode::Opcode;
 use crate::rmw::{allocate_new, allocate_old, AddressSlots};
 use crate::ConstValue;
@@ -1274,10 +1275,26 @@ impl<'p> Compiler<'p> {
         Ok(())
     }
 
-    /// 编译复合字面量 `模型{字段: 值, …}`：依次压入字段名常量与字段值，再压入类对象，
-    /// 由 NewInstance 在运行期构造零值实例并按名填字段（不调用 初始化，对齐 tree）。
+    /// 编译复合字面量 `模型{字段: 值, …}`：先保存模型值，再依次压入字段名常量与
+    /// 字段值，由 NewInstance 在运行期构造零值实例并按名填字段（不调用 初始化）。
     fn compile_composite(&mut self, lit: &fan_ast::expr::CompositeLit) -> CompileResult<()> {
         self.line(lit.pos.line as u32);
+        let class_name = match lit.model.as_ref() {
+            Expr::Ident(id) => Some(id.name.clone()),
+            Expr::Member(_) => None,
+            other => {
+                return Err(format!(
+                    "复合字面量暂仅支持标识符或成员模型，实际是 {}",
+                    expr_kind_name(other)
+                ))
+            }
+        };
+
+        self.scope.push();
+        let model_slot = allocate_model(&mut self.scope);
+        self.compile_expr(&lit.model)?;
+        self.builder.emit(Opcode::StoreLocal(model_slot));
+
         for field in &lit.fields {
             let name_idx = self.add_string_const(&field.name);
             self.builder.emit(Opcode::Const(name_idx));
@@ -1289,19 +1306,17 @@ impl<'p> Compiler<'p> {
                 }
             }
         }
-        self.compile_expr(&lit.model)?;
-        let class_name = match lit.model.as_ref() {
-            Expr::Ident(id) => id.name.clone(),
-            other => {
-                return Err(format!(
-                    "复合字面量暂仅支持标识符模型，实际是 {}",
-                    expr_kind_name(other)
-                ))
-            }
-        };
-        let name_idx = self.add_string_const(&class_name);
-        self.builder
-            .emit(Opcode::NewInstance(name_idx, lit.fields.len() as u8));
+        self.scope.pop();
+
+        self.builder.emit(Opcode::LoadLocal(model_slot));
+        let field_count = lit.fields.len() as u8;
+        if let Some(class_name) = class_name {
+            let name_idx = self.add_string_const(&class_name);
+            self.builder
+                .emit(Opcode::NewInstance(name_idx, field_count));
+        } else {
+            self.builder.emit(Opcode::NewInstanceDynamic(field_count));
+        }
         Ok(())
     }
 

@@ -783,9 +783,9 @@ pub enum HirExpr {
         /// 切片起始位置。
         pos: Position,
     },
-    /// 模型复合字面量 `模型{字段: 值, ...}`；本档 model 仅降级标识符表达式。
+    /// 模型复合字面量 `模型{字段: 值, ...}`；本档 model 仅降级标识符或成员表达式。
     Composite {
-        /// 模型表达式；保留表达式树，本档实际为 Ident。
+        /// 模型表达式；保留表达式树，当前降级边界为 Ident 或 Member。
         model: Box<HirExpr>,
         /// 按源码顺序排列的具名字段。
         fields: Vec<HirCompositeField>,

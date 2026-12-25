@@ -1601,6 +1601,99 @@ s.列表[s.下标] += 替换(s)
     }
 
     #[test]
+    fn hir成员模型composite跨模块执行对拍() {
+        let mut sources = std::collections::HashMap::new();
+        sources.insert(
+            "图形".to_string(),
+            "公开 定义 模型 矩形\n\
+             公开 属性 整数 宽\n\
+             公开 属性 整数 高\n\
+             结束\n"
+                .to_string(),
+        );
+        let main = "导入 \"图形\" 作为 图形\n\
+                    变量 r = 图形.矩形{宽: 3, 高: 4}\n\
+                    [r.宽, r.高, 图形.矩形{宽: 5, 高: 6}.宽]";
+        let result = run_hir_modules_execution_parity(main, sources).unwrap();
+        assert_eq!(
+            result,
+            Object::array(vec![Object::Int(3), Object::Int(4), Object::Int(5)])
+        );
+    }
+
+    #[test]
+    fn hir成员composite按源码字段顺序求值() {
+        let main = "变量 日志 = \"\"\n\
+                    模型 坐标\n\
+                        公开 属性 整数 横向\n\
+                        公开 属性 整数 纵向\n\
+                    结束\n\
+                    模型 模型盒\n\
+                        属性 任意 类型值\n\
+                    结束\n\
+                    变量 盒 = 模型盒()\n\
+                    盒.类型值 = 坐标\n\
+                    函数 记录(字符串 名字, 整数 数值) -> 整数\n\
+                        日志 = 日志 加 名字\n\
+                        返回 数值\n\
+                    结束\n\
+                    变量 p = 盒.类型值{横向: 记录(\"横向\", 3), 纵向: 记录(\"纵向\", 4)}\n\
+                    日志";
+        let result =
+            run_hir_modules_execution_parity(main, std::collections::HashMap::new()).unwrap();
+        assert_eq!(result, Object::string("横向纵向"));
+    }
+
+    #[test]
+    fn hir成员composite的非模型成员在运行期明确失败() {
+        let main = "模型 模型盒\n\
+                        属性 任意 类型值\n\
+                    结束\n\
+                    变量 盒 = 模型盒()\n\
+                    盒.类型值{横向: 3}";
+        let error = run_hir_modules_execution_parity(main, std::collections::HashMap::new())
+            .expect_err("空成员不是模型，应在 GetMember 后明确失败");
+        assert!(error.message.contains("复合字面量目标不是模型"));
+    }
+
+    #[test]
+    fn 绑定分析不改变字节码与跨模块闭包执行() {
+        let main = "导入 \"图形\" 作为 图形\n\
+                    变量 基数 = 2\n\
+                    函数 计算(整数 x)\n\
+                        变量 r = 图形.矩形{宽: x, 高: 基数}\n\
+                        变量 f = (整数 y) => r.宽 加 y 加 基数\n\
+                        返回 f(3)\n\
+                    结束\n\
+                    计算(5)";
+        let (program, errors) = parse_program(main);
+        assert!(errors.is_empty(), "{errors:?}");
+        let hir = fan_hir::lower_program(&program).expect("HIR 应降级成功");
+        let before = fan_code::hir_lower::lower_hir(&hir).expect("分析前编译应成功");
+        let analysis =
+            fan_hir::analyze_bindings(&hir, fan_hir::AnalysisModuleId(0)).expect("绑定分析应成功");
+        assert!(analysis.declarations.iter().any(|d| d.name == "基数"));
+        assert!(analysis
+            .references
+            .iter()
+            .any(|r| matches!(r.resolution, fan_hir::Resolution::DynamicMember { .. })));
+        let after = fan_code::hir_lower::lower_hir(&hir).expect("分析后编译应成功");
+        assert_eq!(before, after, "纯分析不得改变 ModuleChunk");
+
+        let mut sources = std::collections::HashMap::new();
+        sources.insert(
+            "图形".to_string(),
+            "公开 定义 模型 矩形\n\
+             公开 属性 整数 宽\n\
+             公开 属性 整数 高\n\
+             结束\n"
+                .to_string(),
+        );
+        let result = run_hir_modules_execution_parity(main, sources).unwrap();
+        assert_eq!(result, Object::Int(10));
+    }
+
+    #[test]
     fn hir_through跨模块值普通调用嵌套与分段执行对拍() {
         let mut sources = std::collections::HashMap::new();
         sources.insert(

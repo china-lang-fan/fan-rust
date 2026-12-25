@@ -20,6 +20,7 @@ use crate::chunk::{
     MethodChunk, MixfixChunk, ModuleChunk, NamedTypeChunk, TagChunk, UpvalueDesc,
 };
 use crate::compiler::scope::ScopeTracker;
+use crate::composite::allocate_model;
 use crate::opcode::{
     Opcode, FOR_NO_INDEX_SLOT, FOR_TAG_ARRAY, FOR_TAG_DICT, FOR_TAG_DYNAMIC, FOR_TAG_STRING,
 };
@@ -1965,15 +1966,21 @@ impl LowerCtx {
                 Ok(())
             }
             HirExpr::Composite { model, fields, .. } => {
-                // 与 AST 直降一致：字段名/值逐对入栈，随后模型值、类名和字段数。
+                // 与 AST 直降一致：先保存模型值，再按字段顺序生成名称/值，最后恢复模型。
                 let class_name = match model.as_ref() {
-                    HirExpr::Ident { name, .. } => name.clone(),
+                    HirExpr::Ident { name, .. } => Some(name.clone()),
+                    HirExpr::Member { .. } => None,
                     other => {
                         return Err(format!(
-                            "复合字面量本档仅支持标识符模型，实际 HIR 为 {other:?}"
+                            "复合字面量本档仅支持标识符或成员模型，实际 HIR 为 {other:?}"
                         ));
                     }
                 };
+                scope.push_block();
+                let model_slot = allocate_model(scope.current_scope_mut());
+                self.lower_expr(model, builder, scope)?;
+                builder.emit(Opcode::StoreLocal(model_slot));
+
                 for field in fields {
                     let name_idx = builder.add_constant(ConstValue::Str(field.name.clone()));
                     builder.emit(Opcode::Const(name_idx));
@@ -1985,9 +1992,16 @@ impl LowerCtx {
                         }
                     }
                 }
-                self.lower_expr(model, builder, scope)?;
-                let name_idx = builder.add_constant(ConstValue::Str(class_name));
-                builder.emit(Opcode::NewInstance(name_idx, fields.len() as u8));
+                scope.pop_block();
+
+                builder.emit(Opcode::LoadLocal(model_slot));
+                let field_count = fields.len() as u8;
+                if let Some(class_name) = class_name {
+                    let name_idx = builder.add_constant(ConstValue::Str(class_name));
+                    builder.emit(Opcode::NewInstance(name_idx, field_count));
+                } else {
+                    builder.emit(Opcode::NewInstanceDynamic(field_count));
+                }
                 Ok(())
             }
             HirExpr::TypeTest {
@@ -4381,6 +4395,61 @@ mod tests {
     }
 
     #[test]
+    fn composite成员模型与嵌套求值顺序精确一致() {
+        let source = "变量 p = 图形.坐标{横向: 3, 嵌套: 坐标{纵向: 4}}\n";
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+        assert_chunks_parity(ast_chunk.clone(), hir_chunk);
+        assert_eq!(ast_chunk.top_slots.len(), 1);
+        assert_eq!(ast_chunk.top_slots[0].0, "p");
+        assert!(
+            ast_chunk
+                .top_slots
+                .iter()
+                .all(|(name, _)| !name.starts_with('$')),
+            "合成模型槽不得进入模块根导出映射：{:?}",
+            ast_chunk.top_slots
+        );
+
+        let ops = op_texts(&ast_chunk.entry);
+        let position = |needle: &str| {
+            ops.iter()
+                .position(|text| text.contains(needle))
+                .unwrap_or_else(|| panic!("指令中找不到 {needle:?}：{ops:#?}"))
+        };
+        let outer_model = ops
+            .iter()
+            .position(|text| text.starts_with("GET_MEMBER") && text.contains("\"坐标\""))
+            .expect("应先完整求值 图形.坐标");
+        assert!(ops[outer_model + 1].starts_with("STORE_LOCAL"));
+        let outer_store = outer_model + 1;
+        let first_field = position("\"横向\"");
+        let inner_field_name = ops
+            .iter()
+            .position(|text| text.starts_with("CONST") && text.contains("\"嵌套\""))
+            .expect("应包含第二个字段名");
+        let inner_model = ops
+            .iter()
+            .position(|text| text.starts_with("LOAD_GLOBAL") && text.contains("\"坐标\""))
+            .expect("嵌套模型应在第二个字段名之后求值");
+        let inner_new = position("NEW_INSTANCE");
+        let outer_new = ops
+            .iter()
+            .rposition(|text| text.starts_with("NEW_INSTANCE_DYNAMIC"))
+            .expect("应有外层 NewInstanceDynamic");
+        assert!(outer_store < first_field);
+        assert!(first_field < inner_field_name);
+        assert!(inner_field_name < inner_model);
+        assert!(inner_model < inner_new);
+        assert!(inner_new < outer_new);
+        assert!(ops[outer_new - 1].starts_with("LOAD_LOCAL"));
+        assert!(ops[outer_new].contains("fields=2"));
+    }
+
+    #[test]
     fn 非法非标识符hir模型在后端明确报错() {
         use fan_ast::Position;
         let pos = Position::new(1, 1);
@@ -4394,7 +4463,7 @@ mod tests {
             ..Default::default()
         };
         let err = lower_hir(&program).expect_err("非标识符模型应被拒绝");
-        assert!(err.contains("仅支持标识符模型"), "实际错误：{err}");
+        assert!(err.contains("仅支持标识符或成员模型"), "实际错误：{err}");
     }
 
     #[test]
