@@ -149,6 +149,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fan-mir"
+version = "0.10.0"
+dependencies = [
+ "fan-ast",
+ "fan-hir",
+ "fan-parser",
+]
+
+[[package]]
 name = "fan-mod"
 version = "0.10.0"
 dependencies = [
