@@ -1,7 +1,7 @@
 //! 普通顶层函数的 HIR→MIR 降级。
 //!
-//! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While 及 Break/Continue，
-//! 不处理其他循环、调用、容器、闭包、Defer、Spawn 或类型检查。
+//! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat 及 Break/Continue，
+//! 不处理 Times/ForEach、调用、容器、闭包、Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
 use std::fmt;
@@ -435,12 +435,46 @@ impl FunctionLowering<'_> {
         Ok(())
     }
 
+    fn lower_repeat(
+        &mut self,
+        body: &[HirStmt],
+        until: &HirExpr,
+        pos: Position,
+    ) -> MirLowerResult<()> {
+        let body_block = self.create_block();
+        let condition_block = self.create_block();
+        let exit_block = self.create_block();
+        self.terminate_jump(body_block, pos);
+
+        self.switch_to(body_block);
+        self.loops.push(LoopTargets {
+            continue_target: condition_block,
+            break_target: exit_block,
+        });
+        let body_result = self.lower_body(body);
+        self.loops.pop();
+        body_result?;
+        self.terminate_jump(condition_block, pos);
+
+        self.switch_to(condition_block);
+        let condition_value = self.lower_expr(until)?;
+        self.blocks[self.current_block].terminator = Some(MirTerminator::Branch {
+            condition: condition_value,
+            then_block: exit_block,
+            else_block: body_block,
+            pos: until.pos(),
+        });
+
+        self.switch_to(exit_block);
+        Ok(())
+    }
+
     fn lower_loop_jump(&mut self, is_break: bool, pos: Position) -> MirLowerResult<()> {
         let targets = self.loops.last().ok_or_else(|| {
             let statement = if is_break { "跳出" } else { "继续" };
             self.error(
                 pos,
-                format!("{statement} 只能出现在 While 循环内；其他循环尚未支持"),
+                format!("{statement} 只能出现在 While/Repeat 循环内；其他循环尚未支持"),
             )
         })?;
         let target = if is_break {
@@ -564,6 +598,7 @@ impl FunctionLowering<'_> {
                 body,
                 pos,
             } => self.lower_while(condition, body, *pos),
+            HirStmt::Repeat { body, until, pos } => self.lower_repeat(body, until, *pos),
             HirStmt::Break(pos) => self.lower_loop_jump(true, *pos),
             HirStmt::Continue(pos) => self.lower_loop_jump(false, *pos),
             HirStmt::Return(_, pos) => Err(self.error(*pos, "Return 必须是末尾语句")),
@@ -1415,6 +1450,134 @@ b = 4
     }
 
     #[test]
+    fn repeat先进入body再按until条件退出或回边() {
+        let source = "\
+定义 函数 f(任意 x)
+重复
+x = x 减 1
+直到 x
+结束
+返回 x
+结束
+";
+        let (program, analysis) = fixture(source);
+        let first = lower_first(&program, &analysis).unwrap();
+        assert_eq!(first.blocks.len(), 4, "{first:#?}");
+        assert_jump(&first, 0, 1);
+        assert_jump(&first, 1, 2);
+        assert_branch(&first, 2, 3, 1);
+        assert_eq!(return_block(&first).id.index, 3);
+        assert_eq!(return_values(&first).len(), 1);
+        validate_module(&module_with(first.clone(), analysis.clone())).unwrap();
+        assert_eq!(lower_first(&program, &analysis).unwrap(), first);
+    }
+
+    #[test]
+    fn repeat的continue回到完整短路until且break前往exit() {
+        let source = "\
+定义 函数 f(任意 x, 任意 y)
+重复
+继续
+跳出
+直到 x 且 y
+结束
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        assert_eq!(function.blocks.len(), 9, "{function:#?}");
+        assert_jump(&function, 0, 1);
+        assert_jump(&function, 1, 2);
+        assert_jump(&function, 4, 3);
+        assert_jump(&function, 5, 2);
+        assert_branch(&function, 8, 3, 1);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn while和repeat混合嵌套使用最内层目标() {
+        let cases = [
+            (
+                "\
+定义 函数 f(任意 x)
+当 x 循环
+重复
+如果 x 那么
+跳出
+否则
+继续
+结束
+直到 x
+结束
+结束
+结束
+",
+                vec![(0, 1, 2), (3, 7, 8), (4, 5, 3)],
+                vec![(1, 3), (7, 5), (8, 4), (9, 6), (10, 6), (6, 4), (5, 0)],
+                2,
+            ),
+            (
+                "\
+定义 函数 f(任意 x)
+重复
+当 x 循环
+如果 x 那么
+跳出
+否则
+继续
+结束
+结束
+直到 x
+结束
+结束
+",
+                vec![(1, 4, 5), (4, 7, 8), (2, 3, 1)],
+                vec![(0, 1), (7, 5), (8, 1), (9, 6), (10, 6), (6, 1), (5, 2)],
+                3,
+            ),
+        ];
+
+        for (source, branches, jumps, return_id) in cases {
+            let (program, analysis) = fixture(source);
+            let function = lower_first(&program, &analysis).unwrap();
+            assert_eq!(function.blocks.len(), 11, "{source}: {function:#?}");
+            for (block, then, otherwise) in branches {
+                assert_branch(&function, block, then, otherwise);
+            }
+            for (block, target) in jumps {
+                assert_jump(&function, block, target);
+            }
+            assert_eq!(return_block(&function).id.index, return_id);
+            validate_module(&module_with(function, analysis)).unwrap();
+        }
+    }
+
+    #[test]
+    fn repeat中break后的赋值保留在续接块() {
+        let source = "\
+定义 函数 f(任意 x)
+重复
+跳出
+x = 1
+直到 x
+结束
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        assert_eq!(function.blocks.len(), 5, "{function:#?}");
+        assert_jump(&function, 1, 3);
+        assert_jump(&function, 4, 2);
+        assert!(function.blocks[1].instructions.is_empty());
+        assert!(function.blocks[4]
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction.kind, MirInstructionKind::Store { .. })));
+        assert_branch(&function, 2, 3, 1);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
     fn while生成条件分支回边和唯一退出块() {
         let source = "\
 定义 函数 f(任意 x)
@@ -1539,10 +1702,6 @@ x = 2
                 "尚未支持表达式：Index",
             ),
             (
-                "定义 函数 f(任意 x)\n重复\nx = 1\n直到 x\n结束\n结束\n",
-                "尚未支持语句：Repeat",
-            ),
-            (
                 "定义 函数 f(任意 x)\n重复 3 次\nx = 1\n结束\n结束\n",
                 "尚未支持语句：Times",
             ),
@@ -1558,13 +1717,20 @@ x = 2
                 "定义 函数 f(任意 x)\n如果 x 那么\n返回 x\n结束\n结束\n",
                 "Return 必须是末尾语句",
             ),
-            ("定义 函数 f(任意 x)\n跳出\n结束\n", "跳出 只能出现在 While"),
+            (
+                "定义 函数 f(任意 x)\n跳出\n结束\n",
+                "跳出 只能出现在 While/Repeat",
+            ),
             (
                 "定义 函数 f(任意 x)\n如果 x 那么\n继续\n结束\n结束\n",
-                "继续 只能出现在 While",
+                "继续 只能出现在 While/Repeat",
             ),
             (
                 "定义 函数 f(任意 x)\n当 x 循环\n返回 x\n结束\n结束\n",
+                "Return 必须是末尾语句",
+            ),
+            (
+                "定义 函数 f(任意 x)\n重复\n返回 x\n直到 x\n结束\n结束\n",
                 "Return 必须是末尾语句",
             ),
             ("定义 函数 f(任意 x)\n返回 1, 2\n结束\n", "多值 Return"),
