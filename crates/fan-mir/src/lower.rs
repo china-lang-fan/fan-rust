@@ -1,7 +1,7 @@
 //! 普通顶层函数的 HIR→MIR 降级。
 //!
-//! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat 及 Break/Continue，
-//! 不处理 Times/ForEach、调用、容器、闭包、Defer、Spawn 或类型检查。
+//! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat/Times 及
+//! Break/Continue，不处理 ForEach、Switch、调用、容器、闭包、Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
 use std::fmt;
@@ -469,12 +469,97 @@ impl FunctionLowering<'_> {
         Ok(())
     }
 
+    fn lower_times(
+        &mut self,
+        count: &HirExpr,
+        body: &[HirStmt],
+        pos: Position,
+    ) -> MirLowerResult<()> {
+        let initial_count = self.lower_expr(count)?;
+        let count_end = self.blocks[self.current_block].id;
+
+        let condition = self.create_block();
+        let body_block = self.create_block();
+        let decrement = self.create_block();
+        let exit_block = self.create_block();
+        self.terminate_jump(condition, count.pos());
+
+        self.switch_to(condition);
+        let counter = self.emit_result(
+            MirInstructionKind::Phi {
+                inputs: vec![MirPhiArg {
+                    block: count_end,
+                    value: initial_count,
+                }],
+            },
+            pos,
+        );
+
+        let zero = self.emit_result(MirInstructionKind::Constant(MirConstant::Int(0)), pos);
+        let exhausted = self.emit_result(
+            MirInstructionKind::Binary {
+                op: "小于等于".to_string(),
+                left: counter,
+                right: zero,
+            },
+            pos,
+        );
+        self.blocks[self.current_block].terminator = Some(MirTerminator::Branch {
+            condition: exhausted,
+            then_block: exit_block,
+            else_block: body_block,
+            pos,
+        });
+
+        self.switch_to(body_block);
+        self.loops.push(LoopTargets {
+            continue_target: decrement,
+            break_target: exit_block,
+        });
+        let body_result = self.lower_body(body);
+        self.loops.pop();
+        body_result?;
+        self.terminate_jump(decrement, pos);
+
+        self.switch_to(decrement);
+        let one = self.emit_result(MirInstructionKind::Constant(MirConstant::Int(1)), pos);
+        let next_count = self.emit_result(
+            MirInstructionKind::Binary {
+                op: "减".to_string(),
+                left: counter,
+                right: one,
+            },
+            pos,
+        );
+        self.terminate_jump(condition, pos);
+
+        let condition_index = self
+            .blocks
+            .iter()
+            .position(|block| block.id == condition)
+            .expect("刚创建的条件块应存在");
+        let phi = self.blocks[condition_index]
+            .instructions
+            .first_mut()
+            .expect("条件块首条指令应为计数 Phi");
+        let MirInstructionKind::Phi { inputs } = &mut phi.kind else {
+            panic!("条件块首条指令应为计数 Phi");
+        };
+        inputs.push(MirPhiArg {
+            block: decrement,
+            value: next_count,
+        });
+
+        self.switch_to(exit_block);
+        Ok(())
+    }
+
     fn lower_loop_jump(&mut self, is_break: bool, pos: Position) -> MirLowerResult<()> {
         let targets = self.loops.last().ok_or_else(|| {
             let statement = if is_break { "跳出" } else { "继续" };
             self.error(
                 pos,
-                format!("{statement} 只能出现在 While/Repeat 循环内；其他循环尚未支持"),
+                format!("{statement} 只能出现在 While/Repeat/Times 循环内；其他循环尚未支持"),
             )
         })?;
         let target = if is_break {
@@ -599,6 +684,7 @@ impl FunctionLowering<'_> {
                 pos,
             } => self.lower_while(condition, body, *pos),
             HirStmt::Repeat { body, until, pos } => self.lower_repeat(body, until, *pos),
+            HirStmt::Times { count, body, pos } => self.lower_times(count, body, *pos),
             HirStmt::Break(pos) => self.lower_loop_jump(true, *pos),
             HirStmt::Continue(pos) => self.lower_loop_jump(false, *pos),
             HirStmt::Return(_, pos) => Err(self.error(*pos, "Return 必须是末尾语句")),
@@ -1690,6 +1776,224 @@ x = 2
     }
 
     #[test]
+    fn times生成计数phi退出分支与递减回边并通过验证() {
+        let source = "\
+定义 函数 f(任意 上限)
+    变量 和 = 0
+    重复 上限 加 1 次
+        和 = 和 加 1
+    结束
+    返回 和
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+
+        assert_jump(&function, 0, 1);
+        assert_branch(&function, 1, 4, 2);
+        assert_jump(&function, 2, 3);
+        assert_jump(&function, 3, 1);
+
+        let MirInstructionKind::Phi { inputs } = &function.blocks[1].instructions[0].kind else {
+            panic!("条件块首条指令应为计数 Phi：{function:#?}");
+        };
+        let initial = function.blocks[0]
+            .instructions
+            .last()
+            .unwrap()
+            .result
+            .unwrap();
+        let next = function.blocks[3].instructions[1].result.unwrap();
+        assert_eq!(inputs.len(), 2, "{inputs:#?}");
+        assert_eq!(
+            (inputs[0].block.index, inputs[0].value.index),
+            (0, initial.index)
+        );
+        assert_eq!(
+            (inputs[1].block.index, inputs[1].value.index),
+            (3, next.index)
+        );
+        assert_eq!(
+            function.blocks[1].instructions[1].kind,
+            MirInstructionKind::Constant(MirConstant::Int(0))
+        );
+        let MirInstructionKind::Binary { op, left, right } =
+            &function.blocks[1].instructions[2].kind
+        else {
+            panic!("退出判断应为 Binary：{function:#?}");
+        };
+        assert_eq!(op, "小于等于");
+        assert_eq!(*left, function.blocks[1].instructions[0].result.unwrap());
+        assert_eq!(*right, function.blocks[1].instructions[1].result.unwrap());
+        let MirInstructionKind::Binary { op, left, right } =
+            &function.blocks[3].instructions[1].kind
+        else {
+            panic!("递减应为 Binary：{function:#?}");
+        };
+        assert_eq!(op, "减");
+        assert_eq!(*left, function.blocks[1].instructions[0].result.unwrap());
+        assert_eq!(*right, function.blocks[3].instructions[0].result.unwrap());
+
+        let return_block = return_block(&function).id;
+        assert_eq!(return_block.index, 4);
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn times的continue进入递减且break进入退出并保留后续语句() {
+        let source = "\
+定义 函数 f(任意 x)
+    重复 5 次
+        如果 x 等于 2 那么
+            继续
+            x = -1
+        结束
+        如果 x 大于 4 那么
+            跳出
+            x = -2
+        结束
+    结束
+    返回 x
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+
+        let mut continue_target = None;
+        let mut break_target = None;
+        let mut continuation_stores = 0;
+        for block in &function.blocks {
+            match block.terminator.as_ref().unwrap() {
+                MirTerminator::Jump { target, pos } if pos.line == 4 => {
+                    continue_target = Some(target.index);
+                }
+                MirTerminator::Jump { target, pos } if pos.line == 8 => {
+                    break_target = Some(target.index);
+                }
+                _ => {}
+            }
+            if block.instructions.iter().any(|instruction| {
+                matches!(instruction.kind, MirInstructionKind::Store { .. })
+                    && instruction.pos.line == 5
+            }) || block.instructions.iter().any(|instruction| {
+                matches!(instruction.kind, MirInstructionKind::Store { .. })
+                    && instruction.pos.line == 9
+            }) {
+                continuation_stores += 1;
+            }
+        }
+        assert_eq!(
+            continue_target,
+            Some(3),
+            "Continue 必须先到 decrement：{function:#?}"
+        );
+        assert_eq!(
+            break_target,
+            Some(4),
+            "Break 必须直接到 exit：{function:#?}"
+        );
+        assert_eq!(continuation_stores, 2, "跳转后的两条赋值都须保留");
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn times与while混合嵌套使用各自最内层目标() {
+        let source = "\
+定义 函数 f(任意 x)
+    重复 2 次
+        当 x 循环
+            如果 x 那么
+                继续
+            结束
+        结束
+        继续
+    结束
+    返回 x
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+
+        // 外层 Times：condition=1、body=2、decrement=3、exit=4。
+        // While 直接复用 body=2 作为条件起点，其 body=5、exit=6。
+        assert_branch(&function, 2, 5, 6);
+        assert_jump(&function, 7, 2);
+        assert_jump(&function, 6, 3);
+        assert_jump(&function, 3, 1);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn times保留零和非正次数表达式且短路初值来自实际结束块() {
+        for count in ["0", "x 减 100"] {
+            let source = format!(
+                "\
+定义 函数 f(任意 x)
+    重复 {count} 次
+        x = x 加 1
+    结束
+结束
+"
+            );
+            let (program, analysis) = fixture(&source);
+            let function = lower_first(&program, &analysis).unwrap();
+            let condition_phi = function
+                .blocks
+                .iter()
+                .find(|block| {
+                    matches!(
+                        block
+                            .instructions
+                            .first()
+                            .map(|instruction| &instruction.kind),
+                        Some(MirInstructionKind::Phi { .. })
+                    )
+                })
+                .unwrap();
+            let MirInstructionKind::Phi { inputs } = &condition_phi.instructions[0].kind else {
+                unreachable!();
+            };
+            assert_eq!(
+                inputs.len(),
+                2,
+                "次数 {count} 仍保留初值与回边：{function:#?}"
+            );
+            assert_eq!(condition_phi.terminator.as_ref().unwrap().pos().line, 2);
+            validate_module(&module_with(function, analysis)).unwrap();
+        }
+
+        let source = "\
+定义 函数 f(任意 x, 任意 y)
+    重复 x 且 y 次
+        如果 x 且 y 那么
+            x = 1
+        结束
+    结束
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let count_merge = function
+            .blocks
+            .iter()
+            .find(|block| {
+                block.instructions.iter().any(|instruction| {
+                matches!(instruction.kind, MirInstructionKind::Phi { .. })
+            }) && block.terminator.as_ref().is_some_and(|terminator| {
+                matches!(terminator, MirTerminator::Jump { target, .. } if target.index == 4)
+            })
+            })
+            .expect("次数短路汇合块应 Jump 到 Times condition");
+        let condition = &function.blocks[4];
+        let MirInstructionKind::Phi { inputs } = &condition.instructions[0].kind else {
+            panic!("块 4 应为 Times condition：{function:#?}");
+        };
+        assert_eq!(inputs[0].block, count_merge.id);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
     fn 不支持的类型运算调用控制流和返回形态均显式失败() {
         let cases = [
             ("定义 函数 f(整数 x)\n返回 x\n结束\n", "类型化参数"),
@@ -1700,10 +2004,6 @@ x = 2
             (
                 "定义 函数 f(任意 x)\n返回 x[0]\n结束\n",
                 "尚未支持表达式：Index",
-            ),
-            (
-                "定义 函数 f(任意 x)\n重复 3 次\nx = 1\n结束\n结束\n",
-                "尚未支持语句：Times",
             ),
             (
                 "定义 函数 f(任意 x)\n遍历 x 中的 项\nx = 1\n结束\n结束\n",
@@ -1731,6 +2031,10 @@ x = 2
             ),
             (
                 "定义 函数 f(任意 x)\n重复\n返回 x\n直到 x\n结束\n结束\n",
+                "Return 必须是末尾语句",
+            ),
+            (
+                "定义 函数 f(任意 x)\n重复 3 次\n返回 x\n结束\n结束\n",
                 "Return 必须是末尾语句",
             ),
             ("定义 函数 f(任意 x)\n返回 1, 2\n结束\n", "多值 Return"),

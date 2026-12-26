@@ -145,7 +145,7 @@ pub enum MirInstructionKind {
         callee: MirValueId,
         args: Vec<MirValueId>,
     },
-    /// 在控制流汇合块按直接前驱选择表达式值；不是源码变量的 SSA 重建。
+    /// 在控制流汇合块按直接前驱选择表达式值或合成循环状态；不是源码变量的 SSA 重建。
     Phi {
         inputs: Vec<MirPhiArg>,
     },
