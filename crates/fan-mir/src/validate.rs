@@ -186,6 +186,7 @@ fn validate_function(module: &MirModule, function: &MirFunction) -> MirValidatio
     // 先收集全部定义，再检查使用；当前不要求 SSA 支配或初始化顺序。
     for block in &function.blocks {
         for instruction in &block.instructions {
+            validate_phi_predecessors(function, block, instruction, &blocks)?;
             for used in instruction_values(instruction) {
                 ensure_defined(function, block, used, &values, instruction.pos)?;
             }
@@ -352,6 +353,72 @@ fn validate_terminator(
     }
 }
 
+fn validate_phi_predecessors(
+    function: &MirFunction,
+    current: &MirBlock,
+    instruction: &MirInstruction,
+    blocks: &BTreeSet<MirBlockId>,
+) -> MirValidationResult<()> {
+    let MirInstructionKind::Phi { inputs } = &instruction.kind else {
+        return Ok(());
+    };
+    let mut seen = BTreeSet::new();
+    for input in inputs {
+        ensure_block_in_function(function, input.block, instruction.pos)?;
+        if !seen.insert(input.block) {
+            return Err(MirValidationError::new(
+                format!("Phi 的来源块 {} 重复", input.block),
+                instruction.pos,
+            )
+            .in_function(function.id)
+            .in_block(current.id)
+            .with_value(input.value));
+        }
+        let source = blocks
+            .iter()
+            .find(|block_id| *block_id == &input.block)
+            .and_then(|id| function.blocks.iter().find(|block| block.id == *id))
+            .ok_or_else(|| {
+                MirValidationError::new(
+                    format!("Phi 来源块 {} 不存在", input.block),
+                    instruction.pos,
+                )
+                .in_function(function.id)
+                .in_block(current.id)
+            })?;
+        let reaches = source.terminator.as_ref().is_some_and(|terminator| {
+            terminator_targets(terminator)
+                .into_iter()
+                .any(|target| target == current.id)
+        });
+        if !reaches {
+            return Err(MirValidationError::new(
+                format!(
+                    "Phi 来源块 {} 没有直接到达当前块 {}",
+                    input.block, current.id
+                ),
+                instruction.pos,
+            )
+            .in_function(function.id)
+            .in_block(current.id)
+            .with_value(input.value));
+        }
+    }
+    Ok(())
+}
+
+fn terminator_targets(terminator: &MirTerminator) -> Vec<MirBlockId> {
+    match terminator {
+        MirTerminator::Jump { target, .. } => vec![*target],
+        MirTerminator::Branch {
+            then_block,
+            else_block,
+            ..
+        } => vec![*then_block, *else_block],
+        MirTerminator::Return { .. } => Vec::new(),
+    }
+}
+
 fn ensure_defined(
     function: &MirFunction,
     block: &MirBlock,
@@ -427,6 +494,7 @@ fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
             values.extend(args);
             values
         }
+        MirInstructionKind::Phi { inputs } => inputs.iter().map(|input| input.value).collect(),
         MirInstructionKind::Constant(_) | MirInstructionKind::Load { .. } => Vec::new(),
     }
 }
@@ -437,7 +505,7 @@ mod tests {
     use fan_hir::{analyze_bindings, Access, AnalysisModuleId, Resolution};
 
     use super::*;
-    use crate::{MirConstant, MirParam};
+    use crate::{MirConstant, MirParam, MirPhiArg};
 
     const MODULE: AnalysisModuleId = AnalysisModuleId(7);
     const POS: Position = Position::START;
@@ -918,6 +986,91 @@ mod tests {
             }),
         )]);
         assert_invalid(&module_with(vec![store_with_result]), "不得产生结果");
+    }
+
+    #[test]
+    fn phi检查真实前驱重复来源输入值和结果形态() {
+        let phi_function = |inputs: Vec<MirPhiArg>, result: Option<MirValueId>| {
+            function_with(vec![
+                block(
+                    0,
+                    vec![constant(0, 1)],
+                    Some(MirTerminator::Branch {
+                        condition: value_id(0),
+                        then_block: block_id(1),
+                        else_block: block_id(2),
+                        pos: POS,
+                    }),
+                ),
+                block(
+                    1,
+                    vec![constant(1, 2)],
+                    Some(MirTerminator::Jump {
+                        target: block_id(3),
+                        pos: POS,
+                    }),
+                ),
+                block(
+                    2,
+                    vec![constant(2, 3)],
+                    Some(MirTerminator::Jump {
+                        target: block_id(3),
+                        pos: POS,
+                    }),
+                ),
+                block(
+                    3,
+                    vec![instruction(result, MirInstructionKind::Phi { inputs })],
+                    Some(MirTerminator::Return {
+                        values: result.into_iter().collect(),
+                        pos: POS,
+                    }),
+                ),
+            ])
+        };
+        let input = |block, value| MirPhiArg {
+            block: block_id(block),
+            value: value_id(value),
+        };
+        let valid_inputs = vec![input(1, 1), input(2, 2)];
+        validate_module(&module_with(vec![phi_function(
+            valid_inputs.clone(),
+            Some(value_id(4)),
+        )]))
+        .unwrap();
+
+        let non_predecessor = vec![input(0, 0), input(2, 2)];
+        assert_invalid(
+            &module_with(vec![phi_function(non_predecessor, Some(value_id(4)))]),
+            "没有直接到达当前块",
+        );
+
+        let duplicate_source = vec![input(1, 1), input(1, 2)];
+        assert_invalid(
+            &module_with(vec![phi_function(duplicate_source, Some(value_id(4)))]),
+            "重复",
+        );
+
+        let undefined_value = vec![input(1, 8), input(2, 2)];
+        assert_invalid(
+            &module_with(vec![phi_function(undefined_value, Some(value_id(4)))]),
+            "未定义的值",
+        );
+
+        let mut foreign = input(1, 1);
+        foreign.block.function = 9;
+        assert_invalid(
+            &module_with(vec![phi_function(
+                vec![foreign, input(2, 2)],
+                Some(value_id(4)),
+            )]),
+            "不属于函数",
+        );
+
+        assert_invalid(
+            &module_with(vec![phi_function(valid_inputs, None)]),
+            "必须有结果",
+        );
     }
 
     #[test]

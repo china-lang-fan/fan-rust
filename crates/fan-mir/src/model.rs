@@ -145,6 +145,17 @@ pub enum MirInstructionKind {
         callee: MirValueId,
         args: Vec<MirValueId>,
     },
+    /// 在控制流汇合块按直接前驱选择表达式值；不是源码变量的 SSA 重建。
+    Phi {
+        inputs: Vec<MirPhiArg>,
+    },
+}
+
+/// Phi 的一个直接前驱及其提供的值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirPhiArg {
+    pub block: MirBlockId,
+    pub value: MirValueId,
 }
 
 /// 首版标量/空值常量；浮点保留原始位模式。

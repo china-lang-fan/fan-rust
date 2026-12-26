@@ -1,6 +1,7 @@
 //! 普通顶层函数直线体的 HIR→MIR 降级。
 //!
-//! 这是窄口子集：不处理控制流、调用、容器、闭包、Defer、Spawn 或类型检查。
+//! 这是窄口子集：支持直线语句和短路表达式 CFG，不处理其他控制流、调用、
+//! 容器、闭包、Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
 use std::fmt;
@@ -13,7 +14,7 @@ use fan_hir::{
 
 use crate::model::{
     MirBlock, MirBlockId, MirConstant, MirFunction, MirFunctionId, MirInstruction,
-    MirInstructionKind, MirParam, MirTerminator, MirValueId,
+    MirInstructionKind, MirParam, MirPhiArg, MirTerminator, MirValueId,
 };
 
 /// HIR→MIR 降级失败；不是运行时未定义名字或类型错误。
@@ -68,7 +69,7 @@ impl std::error::Error for MirLowerError {}
 
 pub type MirLowerResult<T> = Result<T, MirLowerError>;
 
-/// 将一个普通顶层函数降为单基本块 MIR；`function_id.index` 可由调用方另行分配。
+/// 将一个普通顶层函数及其直线语句、短路表达式降为 MIR；函数 ID 由调用方分配。
 pub fn lower_straight_line_function(
     program: &HirProgram,
     analysis: &BindingAnalysis,
@@ -128,8 +129,17 @@ pub fn lower_straight_line_function(
         function_index,
         function_id,
         next_value: 0,
-        instructions: Vec::new(),
-        return_terminator: None,
+        next_block: 1,
+        current_block: 0,
+        blocks: vec![MirBlock {
+            id: MirBlockId {
+                module: function_id.module,
+                function: function_id.index,
+                index: 0,
+            },
+            instructions: Vec::new(),
+            terminator: None,
+        }],
     };
     lower.run()
 }
@@ -140,8 +150,9 @@ struct FunctionLowering<'a> {
     function_index: usize,
     function_id: MirFunctionId,
     next_value: u32,
-    instructions: Vec<MirInstruction>,
-    return_terminator: Option<MirTerminator>,
+    next_block: u32,
+    current_block: usize,
+    blocks: Vec<MirBlock>,
 }
 
 impl FunctionLowering<'_> {
@@ -161,20 +172,24 @@ impl FunctionLowering<'_> {
 
     fn emit_result(&mut self, kind: MirInstructionKind, pos: Position) -> MirValueId {
         let value = self.value_id();
-        self.instructions.push(MirInstruction {
-            result: Some(value),
-            kind,
-            pos,
-        });
+        self.blocks[self.current_block]
+            .instructions
+            .push(MirInstruction {
+                result: Some(value),
+                kind,
+                pos,
+            });
         value
     }
 
     fn emit_void(&mut self, kind: MirInstructionKind, pos: Position) {
-        self.instructions.push(MirInstruction {
-            result: None,
-            kind,
-            pos,
-        });
+        self.blocks[self.current_block]
+            .instructions
+            .push(MirInstruction {
+                result: None,
+                kind,
+                pos,
+            });
     }
 
     fn run(&mut self) -> MirLowerResult<MirFunction> {
@@ -225,15 +240,7 @@ impl FunctionLowering<'_> {
             params,
             return_types: self.function.return_types.clone(),
             pos: self.function.pos,
-            blocks: vec![MirBlock {
-                id: self.block_id(0),
-                instructions: std::mem::take(&mut self.instructions),
-                terminator: Some(
-                    self.return_terminator
-                        .take()
-                        .expect("每个函数都有显式或隐式 Return"),
-                ),
-            }],
+            blocks: std::mem::take(&mut self.blocks),
         })
     }
 
@@ -246,7 +253,31 @@ impl FunctionLowering<'_> {
     }
 
     fn terminate_return(&mut self, values: Vec<MirValueId>, pos: Position) {
-        self.return_terminator = Some(MirTerminator::Return { values, pos });
+        self.blocks[self.current_block].terminator = Some(MirTerminator::Return { values, pos });
+    }
+
+    fn create_block(&mut self) -> MirBlockId {
+        let index = self.next_block;
+        self.next_block = self.next_block.checked_add(1).expect("BlockId 序号溢出");
+        let id = self.block_id(index);
+        self.blocks.push(MirBlock {
+            id,
+            instructions: Vec::new(),
+            terminator: None,
+        });
+        id
+    }
+
+    fn switch_to(&mut self, id: MirBlockId) {
+        self.current_block = self
+            .blocks
+            .iter()
+            .position(|block| block.id == id)
+            .expect("刚创建的块应存在");
+    }
+
+    fn terminate_jump(&mut self, target: MirBlockId, pos: Position) {
+        self.blocks[self.current_block].terminator = Some(MirTerminator::Jump { target, pos });
     }
 
     fn lower_return(&mut self, values: &[HirExpr], pos: Position) -> MirLowerResult<()> {
@@ -263,6 +294,62 @@ impl FunctionLowering<'_> {
             }
             _ => Err(self.error(pos, "多值 Return 尚未支持：多返回值约定仍待设计")),
         }
+    }
+
+    fn lower_short_circuit(
+        &mut self,
+        op: &str,
+        left_expr: &HirExpr,
+        right_expr: &HirExpr,
+        pos: Position,
+    ) -> MirLowerResult<MirValueId> {
+        let left = self.lower_expr(left_expr)?;
+
+        let right_block = self.create_block();
+        let short_block = self.create_block();
+        let merge_block = self.create_block();
+
+        let (then_block, else_block) = if matches!(op, "且" | "&&") {
+            (right_block, short_block)
+        } else {
+            (short_block, right_block)
+        };
+        self.blocks[self.current_block].terminator = Some(MirTerminator::Branch {
+            condition: left,
+            then_block,
+            else_block,
+            pos,
+        });
+
+        self.switch_to(right_block);
+        let right = self.lower_expr(right_expr)?;
+        let right_end = self.blocks[self.current_block].id;
+        self.terminate_jump(merge_block, pos);
+
+        self.switch_to(short_block);
+        self.terminate_jump(merge_block, pos);
+
+        self.switch_to(merge_block);
+        let result = self.value_id();
+        self.blocks[self.current_block]
+            .instructions
+            .push(MirInstruction {
+                result: Some(result),
+                kind: MirInstructionKind::Phi {
+                    inputs: vec![
+                        MirPhiArg {
+                            block: short_block,
+                            value: left,
+                        },
+                        MirPhiArg {
+                            block: right_end,
+                            value: right,
+                        },
+                    ],
+                },
+                pos,
+            });
+        Ok(result)
     }
 
     fn lower_stmt(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
@@ -359,7 +446,7 @@ impl FunctionLowering<'_> {
             HirStmt::Return(_, pos) => Err(self.error(*pos, "Return 必须是末尾语句")),
             other => Err(self.error(
                 statement_position(other),
-                format!("直线 MIR 尚未支持语句：{}", stmt_kind(other)),
+                format!("当前 MIR 降级尚未支持语句：{}", stmt_kind(other)),
             )),
         }
     }
@@ -410,7 +497,7 @@ impl FunctionLowering<'_> {
                 op, left, right, ..
             } => {
                 if matches!(op.as_str(), "且" | "或" | "&&" | "||") {
-                    return Err(self.error(pos, format!("短路运算 {op} 需要控制流规范化")));
+                    return self.lower_short_circuit(op, left, right, pos);
                 }
                 let left = self.lower_expr(left)?;
                 let right = self.lower_expr(right)?;
@@ -425,7 +512,7 @@ impl FunctionLowering<'_> {
             }
             other => Err(self.error(
                 pos,
-                format!("直线 MIR 尚未支持表达式：{}", expr_kind(other)),
+                format!("当前 MIR 降级尚未支持表达式：{}", expr_kind(other)),
             )),
         }
     }
@@ -759,13 +846,32 @@ mod tests {
                     ),
                     MirInstructionKind::Call { .. } => "call".to_string(),
                     MirInstructionKind::IndirectCall { .. } => "indirect-call".to_string(),
+                    MirInstructionKind::Phi { inputs } => format!(
+                        "phi -> v{} [{}]",
+                        result.unwrap(),
+                        inputs
+                            .iter()
+                            .map(|input| format!("b{}:v{}", input.block.index, input.value.index))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
                 }
             })
             .collect()
     }
 
+    fn return_block(function: &MirFunction) -> &MirBlock {
+        let returns: Vec<_> = function
+            .blocks
+            .iter()
+            .filter(|block| matches!(block.terminator, Some(MirTerminator::Return { .. })))
+            .collect();
+        assert_eq!(returns.len(), 1, "应恰有一个 Return：{function:#?}");
+        returns[0]
+    }
+
     fn return_values(function: &MirFunction) -> Vec<u32> {
-        match function.blocks[0].terminator.as_ref().unwrap() {
+        match return_block(function).terminator.as_ref().unwrap() {
             MirTerminator::Return { values, .. } => {
                 values.iter().map(|value| value.index).collect()
             }
@@ -931,10 +1037,142 @@ x = 5
     }
 
     #[test]
+    fn 且或生成显式分支和phi且保留左右值() {
+        for op in ["且", "&&", "或", "||"] {
+            let source = format!("定义 函数 f(任意 x, 任意 y)\n返回 x {op} y\n结束\n");
+            let (program, analysis) = fixture(&source);
+            let function = lower_first(&program, &analysis).unwrap();
+            assert_eq!(function.blocks.len(), 4, "{op}: {function:#?}");
+            let loads = function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .filter(|instruction| matches!(instruction.kind, MirInstructionKind::Load { .. }))
+                .count();
+            assert_eq!(loads, 2, "x/y 各只求值一次：{function:#?}");
+            let branch = function.blocks[0].terminator.as_ref().unwrap();
+            let expected = match op {
+                "且" | "&&" => (1, 2),
+                _ => (2, 1),
+            };
+            match branch {
+                MirTerminator::Branch {
+                    condition,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    assert_eq!(condition.index, 2);
+                    assert_eq!(then_block.index, expected.0, "{op}");
+                    assert_eq!(else_block.index, expected.1, "{op}");
+                }
+                other => panic!("{op} 应为 Branch：{other:?}"),
+            }
+            assert!(matches!(
+                function.blocks[1].terminator,
+                Some(MirTerminator::Jump { target, .. }) if target.index == 3
+            ));
+            assert!(matches!(
+                function.blocks[2].terminator,
+                Some(MirTerminator::Jump { target, .. }) if target.index == 3
+            ));
+            let MirInstructionKind::Phi { inputs } = &function.blocks[3].instructions[0].kind
+            else {
+                panic!("汇合块首条应为 Phi：{function:#?}");
+            };
+            assert_eq!(inputs.len(), 2);
+            assert_eq!((inputs[0].block.index, inputs[0].value.index), (2, 2));
+            assert_eq!((inputs[1].block.index, inputs[1].value.index), (1, 3));
+            assert_eq!(function.blocks[3].instructions[0].result.unwrap().index, 4);
+            assert_eq!(return_values(&function), vec![4]);
+            validate_module(&module_with(function, analysis)).unwrap();
+        }
+    }
+
+    #[test]
+    fn 嵌套左右短路使用实际结束块并可确定性重复() {
+        for (source, expected_inputs) in [
+            (
+                "定义 函数 f(任意 x, 任意 y, 任意 z)\n返回 (x 或 y) 且 z\n结束\n",
+                [(5, 5), (4, 6)],
+            ),
+            (
+                "定义 函数 f(任意 x, 任意 y, 任意 z)\n返回 x 且 (y 或 z)\n结束\n",
+                [(2, 3), (6, 6)],
+            ),
+        ] {
+            let (program, analysis) = fixture(source);
+            let first = lower_first(&program, &analysis).unwrap();
+            let second = lower_first(&program, &analysis).unwrap();
+            assert_eq!(first, second);
+            validate_module(&module_with(first.clone(), analysis.clone())).unwrap();
+            let outer_merge = return_block(&first);
+            let MirInstructionKind::Phi { inputs } = &outer_merge.instructions[0].kind else {
+                panic!("最外层最后块应以 Phi 开始：{first:#?}");
+            };
+            let actual_inputs: Vec<_> = inputs
+                .iter()
+                .map(|input| (input.block.index, input.value.index))
+                .collect();
+            assert_eq!(actual_inputs, expected_inputs, "{source}");
+            for input in inputs {
+                let source_block = first
+                    .blocks
+                    .iter()
+                    .find(|block| block.id == input.block)
+                    .unwrap();
+                let reaches = source_block.terminator.as_ref().is_some_and(|term| {
+                    terminator_targets_for_test(term).contains(&outer_merge.id)
+                });
+                assert!(reaches, "{source}: {input:#?}");
+            }
+        }
+    }
+
+    fn terminator_targets_for_test(terminator: &MirTerminator) -> Vec<MirBlockId> {
+        match terminator {
+            MirTerminator::Jump { target, .. } => vec![*target],
+            MirTerminator::Branch {
+                then_block,
+                else_block,
+                ..
+            } => vec![*then_block, *else_block],
+            MirTerminator::Return { .. } => vec![],
+        }
+    }
+
+    #[test]
+    fn 短路可出现在声明赋值表达式语句和隐式返回中() {
+        let source = "\
+定义 函数 f(任意 x, 任意 y)
+变量 a = x 且 y
+a = x 或 y
+(a 且 x)
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        assert!(function.blocks.len() >= 10, "{function:#?}");
+        let returned = return_block(&function);
+        let Some(last) = returned.instructions.last() else {
+            panic!("隐式返回前应生成 Nil：{function:#?}");
+        };
+        assert!(matches!(
+            last.kind,
+            MirInstructionKind::Constant(MirConstant::Nil)
+        ));
+        let nil = last.result.unwrap();
+        match returned.terminator.as_ref().unwrap() {
+            MirTerminator::Return { values, .. } => assert_eq!(values, &[nil]),
+            other => panic!("最终应为 Return：{other:?}"),
+        }
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
     fn 不支持的类型运算调用控制流和返回形态均显式失败() {
         let cases = [
             ("定义 函数 f(整数 x)\n返回 x\n结束\n", "类型化参数"),
-            ("定义 函数 f(任意 x)\n返回 x 且 真\n结束\n", "短路"),
             (
                 "定义 函数 f(任意 x)\n返回 打印(x)\n结束\n",
                 "尚未支持表达式：Call",
@@ -946,6 +1184,10 @@ x = 5
             (
                 "定义 函数 f(任意 x)\n如果 真 那么\n返回 x\n结束\n结束\n",
                 "尚未支持语句：If",
+            ),
+            (
+                "定义 函数 f(任意 x)\n当 x 循环\nx = 1\n结束\n结束\n",
+                "尚未支持语句：While",
             ),
             ("定义 函数 f(任意 x)\n返回 1, 2\n结束\n", "多值 Return"),
             (
