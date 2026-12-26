@@ -218,23 +218,11 @@ impl FunctionLowering<'_> {
             });
         }
 
-        for (index, stmt) in self.function.body.iter().enumerate() {
-            if let HirStmt::Return(values, pos) = stmt {
-                if index + 1 != self.function.body.len() {
-                    return Err(self.error(*pos, "Return 只能位于当前直线函数体末尾，其后仍有语句"));
-                }
-                self.lower_return(values, *pos)?;
-                break;
-            }
+        for stmt in &self.function.body {
             self.lower_stmt(stmt)?;
         }
 
-        let has_return = self
-            .function
-            .body
-            .last()
-            .is_some_and(|stmt| matches!(stmt, HirStmt::Return(..)));
-        if !has_return {
+        if !self.current_block_terminated() {
             let pos = self.function.pos;
             let nil = self.emit_result(MirInstructionKind::Constant(MirConstant::Nil), pos);
             self.terminate_return(vec![nil], pos);
@@ -285,6 +273,16 @@ impl FunctionLowering<'_> {
 
     fn terminate_jump(&mut self, target: MirBlockId, pos: Position) {
         self.blocks[self.current_block].terminator = Some(MirTerminator::Jump { target, pos });
+    }
+
+    fn current_block_terminated(&self) -> bool {
+        self.blocks[self.current_block].terminator.is_some()
+    }
+
+    fn terminate_jump_if_open(&mut self, target: MirBlockId, pos: Position) {
+        if !self.current_block_terminated() {
+            self.terminate_jump(target, pos);
+        }
     }
 
     fn lower_return(&mut self, values: &[HirExpr], pos: Position) -> MirLowerResult<()> {
@@ -389,14 +387,14 @@ impl FunctionLowering<'_> {
 
             self.switch_to(body_block);
             self.lower_body(&branch.body)?;
-            self.terminate_jump(merge, pos);
+            self.terminate_jump_if_open(merge, pos);
 
             if next_is_else_if {
                 self.switch_to(false_block);
             } else if let Some(otherwise) = else_ {
                 self.switch_to(false_block);
                 self.lower_body(otherwise)?;
-                self.terminate_jump(merge, pos);
+                self.terminate_jump_if_open(merge, pos);
             }
         }
 
@@ -429,7 +427,7 @@ impl FunctionLowering<'_> {
         let body_result = self.lower_body(body);
         self.loops.pop();
         body_result?;
-        self.terminate_jump(condition_start, pos);
+        self.terminate_jump_if_open(condition_start, pos);
 
         self.switch_to(exit_block);
         Ok(())
@@ -454,7 +452,7 @@ impl FunctionLowering<'_> {
         let body_result = self.lower_body(body);
         self.loops.pop();
         body_result?;
-        self.terminate_jump(condition_block, pos);
+        self.terminate_jump_if_open(condition_block, pos);
 
         self.switch_to(condition_block);
         let condition_value = self.lower_expr(until)?;
@@ -519,7 +517,7 @@ impl FunctionLowering<'_> {
         let body_result = self.lower_body(body);
         self.loops.pop();
         body_result?;
-        self.terminate_jump(decrement, pos);
+        self.terminate_jump_if_open(decrement, pos);
 
         self.switch_to(decrement);
         let one = self.emit_result(MirInstructionKind::Constant(MirConstant::Int(1)), pos);
@@ -583,6 +581,11 @@ impl FunctionLowering<'_> {
     }
 
     fn lower_stmt(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
+        if self.current_block_terminated() {
+            let continuation = self.create_block();
+            self.switch_to(continuation);
+        }
+
         match stmt {
             HirStmt::Let { name, value, pos } => {
                 let initial = self.lower_expr(value)?;
@@ -687,7 +690,7 @@ impl FunctionLowering<'_> {
             HirStmt::Times { count, body, pos } => self.lower_times(count, body, *pos),
             HirStmt::Break(pos) => self.lower_loop_jump(true, *pos),
             HirStmt::Continue(pos) => self.lower_loop_jump(false, *pos),
-            HirStmt::Return(_, pos) => Err(self.error(*pos, "Return 必须是末尾语句")),
+            HirStmt::Return(values, pos) => self.lower_return(values, *pos),
             other => Err(self.error(
                 statement_position(other),
                 format!("当前 MIR 降级尚未支持语句：{}", stmt_kind(other)),
@@ -1104,12 +1107,16 @@ mod tests {
             .collect()
     }
 
-    fn return_block(function: &MirFunction) -> &MirBlock {
-        let returns: Vec<_> = function
+    fn return_blocks(function: &MirFunction) -> Vec<&MirBlock> {
+        function
             .blocks
             .iter()
             .filter(|block| matches!(block.terminator, Some(MirTerminator::Return { .. })))
-            .collect();
+            .collect()
+    }
+
+    fn return_block(function: &MirFunction) -> &MirBlock {
+        let returns = return_blocks(function);
         assert_eq!(returns.len(), 1, "应恰有一个 Return：{function:#?}");
         returns[0]
     }
@@ -1994,6 +2001,164 @@ x = 2
     }
 
     #[test]
+    fn 分支返回保留各返回值且开放汇合块只补隐式nil() {
+        let source = "\
+定义 函数 f(任意 x)
+    如果 x 那么
+        返回
+    否则如果 x 那么
+        返回 2
+    否则
+        返回 3
+    结束
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let returns = return_blocks(&function);
+        assert_eq!(
+            returns.len(),
+            4,
+            "三个显式 Return 加一个隐式 Nil：{function:#?}"
+        );
+
+        let mut ints = Vec::new();
+        let mut nils = 0;
+        for block in returns {
+            let MirTerminator::Return { values, .. } = block.terminator.as_ref().unwrap() else {
+                unreachable!();
+            };
+            assert_eq!(values.len(), 1);
+            let value = values[0];
+            let instruction = block
+                .instructions
+                .iter()
+                .find(|instruction| instruction.result == Some(value))
+                .expect("返回值应在同块定义");
+            match instruction.kind {
+                MirInstructionKind::Constant(MirConstant::Int(number)) => ints.push(number),
+                MirInstructionKind::Constant(MirConstant::Nil) => nils += 1,
+                ref other => panic!("预期 Int/Nil，实际 {other:?}"),
+            }
+        }
+        ints.sort_unstable();
+        assert_eq!(ints, vec![2, 3]);
+        assert_eq!(nils, 2, "空 Return 与汇合块隐式 Return 均为 Nil");
+        assert_eq!(function.blocks[1].id.index, 1);
+        assert!(matches!(
+            function.blocks[1].terminator,
+            Some(MirTerminator::Return { .. })
+        ));
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn 顶层return后的语句进入新块且不覆盖原返回() {
+        let source = "\
+定义 函数 f(任意 x)
+    返回 1
+    x = 2
+    返回 x
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let returns = return_blocks(&function);
+        assert_eq!(returns.len(), 2, "{function:#?}");
+        assert_eq!(returns[0].id.index, 0);
+        assert_eq!(returns[1].id.index, 1);
+        assert!(returns[1]
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction.kind, MirInstructionKind::Store { .. })));
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn 三种循环中的return不被正常回边覆盖() {
+        let cases = [
+            (
+                "定义 函数 f(任意 x)\n当 x 循环\n返回 x\n结束\n返回 0\n结束\n",
+                1,
+                0,
+            ),
+            (
+                "定义 函数 f(任意 x)\n重复\n返回 x\n直到 x\n结束\n返回 0\n结束\n",
+                1,
+                1,
+            ),
+            (
+                "定义 函数 f(任意 x)\n重复 3 次\n返回 x\n结束\n返回 0\n结束\n",
+                2,
+                2,
+            ),
+            (
+                "定义 函数 f(任意 x)\n重复 2 次\n当 x 循环\n返回 x\n结束\n结束\n返回 0\n结束\n",
+                5,
+                3,
+            ),
+        ];
+        for (source, return_block_index, jump_count) in cases {
+            let (program, analysis) = fixture(source);
+            let function = lower_first(&program, &analysis).unwrap();
+            let returns = return_blocks(&function);
+            assert_eq!(returns.len(), 2, "{source}\n{function:#?}");
+            assert!(
+                returns
+                    .iter()
+                    .any(|block| block.id.index == return_block_index),
+                "缺少位于块 {return_block_index} 的循环 Return：{function:#?}"
+            );
+            assert!(matches!(
+                returns[0].terminator,
+                Some(MirTerminator::Return { .. })
+            ));
+
+            let jumps = function
+                .blocks
+                .iter()
+                .filter(|block| matches!(block.terminator, Some(MirTerminator::Jump { .. })))
+                .count();
+            assert_eq!(jumps, jump_count, "{function:#?}");
+            assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+            validate_module(&module_with(function, analysis)).unwrap();
+        }
+    }
+
+    #[test]
+    fn 循环return后的赋值保留在continuation并生成正常边() {
+        let source = "\
+定义 函数 f(任意 x)
+    重复 3 次
+        返回 x
+        x = x 加 1
+    结束
+    返回 x
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let returns = return_blocks(&function);
+        assert_eq!(returns.len(), 2, "{function:#?}");
+        let block = function
+            .blocks
+            .iter()
+            .find(|block| {
+                block
+                    .instructions
+                    .iter()
+                    .any(|instruction| matches!(instruction.kind, MirInstructionKind::Store { .. }))
+            })
+            .expect("Return 后的赋值应位于独立 continuation");
+        let MirTerminator::Jump { target, .. } = block.terminator.as_ref().unwrap() else {
+            panic!("continuation 应正常前往 decrement：{function:#?}");
+        };
+        assert_eq!(target.index, 3);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
     fn 不支持的类型运算调用控制流和返回形态均显式失败() {
         let cases = [
             ("定义 函数 f(整数 x)\n返回 x\n结束\n", "类型化参数"),
@@ -2014,10 +2179,6 @@ x = 2
                 "尚未支持语句：Switch",
             ),
             (
-                "定义 函数 f(任意 x)\n如果 x 那么\n返回 x\n结束\n结束\n",
-                "Return 必须是末尾语句",
-            ),
-            (
                 "定义 函数 f(任意 x)\n跳出\n结束\n",
                 "跳出 只能出现在 While/Repeat",
             ),
@@ -2025,22 +2186,22 @@ x = 2
                 "定义 函数 f(任意 x)\n如果 x 那么\n继续\n结束\n结束\n",
                 "继续 只能出现在 While/Repeat",
             ),
-            (
-                "定义 函数 f(任意 x)\n当 x 循环\n返回 x\n结束\n结束\n",
-                "Return 必须是末尾语句",
-            ),
-            (
-                "定义 函数 f(任意 x)\n重复\n返回 x\n直到 x\n结束\n结束\n",
-                "Return 必须是末尾语句",
-            ),
-            (
-                "定义 函数 f(任意 x)\n重复 3 次\n返回 x\n结束\n结束\n",
-                "Return 必须是末尾语句",
-            ),
             ("定义 函数 f(任意 x)\n返回 1, 2\n结束\n", "多值 Return"),
             (
-                "定义 函数 f(任意 x)\n返回 x\nx = 1\n结束\n",
-                "Return 只能位于",
+                "定义 函数 f(任意 x)\n如果 x 那么\n返回 1, 2\n结束\n结束\n",
+                "多值 Return",
+            ),
+            (
+                "定义 函数 f(任意 x)\n当 x 循环\n返回 1, 2\n结束\n结束\n",
+                "多值 Return",
+            ),
+            (
+                "定义 函数 f(任意 x)\n遍历 x 中的 项\n返回 1\n结束\n结束\n",
+                "尚未支持语句：ForEach",
+            ),
+            (
+                "定义 函数 f(任意 x)\n判断 x\n为 1 则\n返回 1\n结束\n结束\n",
+                "尚未支持语句：Switch",
             ),
         ];
         for (source, fragment) in cases {
