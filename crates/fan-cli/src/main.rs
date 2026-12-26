@@ -688,6 +688,14 @@ mod tests {
 
     /// 用独立内存输出缓冲跑一个引擎，返回捕获到的 stdout 文本。
     fn run_engine_captured(source: &str, engine: Engine) -> Result<String, String> {
+        run_engine_captured_with_codegen(source, engine, VmCodegen::default())
+    }
+
+    fn run_engine_captured_with_codegen(
+        source: &str,
+        engine: Engine,
+        codegen: VmCodegen,
+    ) -> Result<String, String> {
         use std::io::Cursor;
         let (program, errors) = parse_program(source);
         assert!(errors.is_empty(), "测试源码不应有解析错误：{:?}", errors.0);
@@ -700,7 +708,7 @@ mod tests {
             }
             Engine::Vm => {
                 fan_eval::register_builtins(&mut rt.borrow_mut());
-                let module = fan_code::compile_program_for_vm(&program, VmCodegen::default())?;
+                let module = fan_code::compile_program_for_vm(&program, codegen)?;
                 let mut vm = fan_vm::Vm::new(&module, rt);
                 vm.run().map_err(|e| e.to_string())?;
             }
@@ -737,6 +745,19 @@ mod tests {
         let src = "变量 和 = 0\n变量 序号 = 1\n当 序号 小于等于 5 循环\n  和 = 和 加 序号\n  序号 = 序号 加 1\n结束\n打印行(和)\n\
                    变量 计数 = 0\n重复 4 次\n  计数 = 计数 加 1\n结束\n打印行(计数)\n";
         assert_engines_agree(src);
+    }
+
+    #[test]
+    fn times继续消耗本轮且跳过剩余语句() {
+        let source = "变量 轮 = 0\n变量 合计 = 0\n重复 5 次\n    轮 = 轮 加 1\n    如果 轮 等于 2 那么\n        继续\n    结束\n    合计 = 合计 加 轮\n结束\n打印行(轮)\n打印行(合计)\n";
+        let expected = "5\n13\n";
+        let tree = run_engine_captured(source, Engine::Tree).expect("tree 应执行成功");
+        assert_eq!(tree, expected);
+        for codegen in [VmCodegen::Ast, VmCodegen::Hir] {
+            let vm = run_engine_captured_with_codegen(source, Engine::Vm, codegen)
+                .unwrap_or_else(|error| panic!("{codegen:?} VM 应执行成功：{error}"));
+            assert_eq!(vm, expected, "{codegen:?} VM 结果不一致");
+        }
     }
 
     #[test]

@@ -1146,6 +1146,8 @@ impl LowerCtx {
 
         self.lower_block(body, builder, scope)?;
 
+        // Continue 跳过 body 剩余语句，但仍须消耗本轮计数。
+        let continue_target = builder.code_len();
         // 递减：counter = counter - 1。
         builder.emit(Opcode::LoadLocal(counter));
         let one = builder.add_constant(ConstValue::Int(1));
@@ -1160,7 +1162,7 @@ impl LowerCtx {
         let after_pop = builder.code_len();
         let ctx = self.loops.pop().expect("循环上下文存在");
         for jump in ctx.continues {
-            builder.patch_jump_to(jump, loop_start);
+            builder.patch_jump_to(jump, continue_target);
         }
         for jump in ctx.breaks {
             builder.patch_jump_to(jump, after_pop);
@@ -2887,6 +2889,54 @@ mod tests {
 结束
 ";
         assert_parity(source);
+        assert_times_continue_target(source);
+    }
+
+    /// Continue 的 Jump 必须落到计数器递减，而不是绕过它回到条件起点。
+    /// 循环末尾正常回跳也指向条件，因此这里只检查目标为递减序列的那个 Jump。
+    fn assert_times_continue_target(source: &str) {
+        let (program, errors) = parse_program(source);
+        assert!(errors.is_empty(), "{errors:?}");
+        let ast_chunk = compile_program(&program).expect("AST 直降应成功");
+        let hir = lower_program(&program).expect("AST→HIR 应成功");
+        let hir_chunk = lower_hir(&hir).expect("HIR→字节码应成功");
+
+        for module in [ast_chunk, hir_chunk] {
+            let function = module
+                .functions
+                .iter()
+                .find(|function| function.name == "跳次")
+                .expect("缺少跳次函数");
+            let texts = op_texts(&function.body);
+            let mut checked = 0;
+            for text in &texts {
+                let Some(target) = text
+                    .strip_prefix("JUMP => 标号#")
+                    .and_then(|target| target.parse::<usize>().ok())
+                else {
+                    continue;
+                };
+                if texts[target].starts_with("LOAD_LOCAL")
+                    && texts[target + 1].contains("Int(1)")
+                    && texts[target + 2].contains("减")
+                {
+                    checked += 1;
+                    assert!(texts[target + 3].starts_with("STORE_LOCAL"), "{texts:?}");
+                    let condition = texts[target + 4]
+                        .strip_prefix("JUMP => 标号#")
+                        .and_then(|target| target.parse::<usize>().ok())
+                        .unwrap_or_else(|| panic!("递减后应回跳条件：{texts:?}"));
+                    assert!(texts[condition].starts_with("LOAD_LOCAL"), "{texts:?}");
+                    assert!(texts[condition + 1].contains("Int(0)"), "{texts:?}");
+                    assert!(texts[condition + 2].contains("小于等于"), "{texts:?}");
+                    assert!(
+                        texts[condition + 3].starts_with("JUMP_IF_TRUE"),
+                        "{texts:?}"
+                    );
+                }
+            }
+            assert_eq!(checked, 1, "Continue 应恰好回填到一次递减：{texts:?}");
+        }
     }
 
     #[test]

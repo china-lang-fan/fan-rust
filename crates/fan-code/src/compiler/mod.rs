@@ -685,6 +685,8 @@ impl<'p> Compiler<'p> {
 
         self.compile_block(&t.body.statements)?;
 
+        // Continue 跳过 body 剩余语句，但仍须消耗本轮计数。
+        let continue_target = self.builder.code_len();
         // counter = counter - 1
         self.builder.emit(Opcode::LoadLocal(counter));
         let one = self.builder.add_constant(ConstValue::Int(1));
@@ -699,7 +701,7 @@ impl<'p> Compiler<'p> {
         let after_pop = self.builder.code_len();
         let ctx = self.loops.pop().expect("循环上下文存在");
         for jump in ctx.continues {
-            self.builder.patch_jump_to(jump, loop_start);
+            self.builder.patch_jump_to(jump, continue_target);
         }
         for jump in ctx.breaks {
             self.builder.patch_jump_to(jump, after_pop);
