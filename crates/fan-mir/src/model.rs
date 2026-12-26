@@ -4,7 +4,9 @@
 //! 的单次结果，不是 SSA、物理寄存器、栈槽或 upvalue 索引。
 
 use fan_ast::Position;
-use fan_hir::{AnalysisModuleId, BindingAnalysis, BindingId, ReferenceId};
+use fan_hir::{
+    AnalysisModuleId, BindingAnalysis, BindingId, DeclarationId, HirVisibility, ReferenceId,
+};
 
 /// 模块内函数序号；与调用方提供的逻辑模块共同构成函数身份。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -68,6 +70,7 @@ pub struct MirModule {
 pub struct MirFunction {
     pub id: MirFunctionId,
     pub name: String,
+    pub visibility: HirVisibility,
     pub params: Vec<MirParam>,
     pub return_types: Vec<String>,
     /// 函数声明在源码中的起始位置。
@@ -124,6 +127,12 @@ pub enum MirInstructionKind {
     /// 按 E1.1 引用写入名字；不声称 imported/native 一定可写。
     Store {
         reference: ReferenceId,
+        value: MirValueId,
+    },
+    /// 一次源码声明的初始化；声明与实际逻辑绑定分别保留身份。
+    Declare {
+        declaration: DeclarationId,
+        binding: BindingId,
         value: MirValueId,
     },
     /// 普通命名、native、特殊、导入成员或动态分派调用，由 reference 区分。

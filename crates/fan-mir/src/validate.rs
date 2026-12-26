@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use fan_ast::Position;
-use fan_hir::{BindingId, ReferenceId};
+use fan_hir::{BindingId, DeclarationId, ReferenceId};
 
 use crate::model::{
     MirBlock, MirBlockId, MirFunction, MirFunctionId, MirInstruction, MirInstructionKind,
@@ -162,6 +162,21 @@ fn validate_function(module: &MirModule, function: &MirFunction) -> MirValidatio
                     .with_value(value));
                 }
             }
+            if let MirInstructionKind::Declare {
+                declaration,
+                binding,
+                ..
+            } = &instruction.kind
+            {
+                validate_declaration_binding(
+                    module,
+                    function,
+                    instruction.pos,
+                    *declaration,
+                    *binding,
+                    "声明",
+                )?;
+            }
             if let Some(reference) = instruction_reference(instruction) {
                 validate_reference(module, function, block, instruction.pos, reference)?;
             }
@@ -186,38 +201,57 @@ fn validate_param_binding(
     function: &MirFunction,
     binding_id: BindingId,
 ) -> MirValidationResult<()> {
-    let error = |message: String| {
-        MirValidationError::new(message, Position::default()).in_function(function.id)
-    };
-    if binding_id.module != module.module {
+    let binding = module
+        .bindings
+        .binding(binding_id)
+        .filter(|binding| binding.id == binding_id)
+        .ok_or_else(|| {
+            MirValidationError::new(
+                format!("参数绑定 {binding_id:?} 不存在或模块不匹配"),
+                Position::default(),
+            )
+            .in_function(function.id)
+        })?;
+    validate_declaration_binding(
+        module,
+        function,
+        Position::default(),
+        binding.declaration,
+        binding_id,
+        "参数绑定",
+    )
+}
+
+fn validate_declaration_binding(
+    module: &MirModule,
+    function: &MirFunction,
+    pos: Position,
+    declaration_id: DeclarationId,
+    binding_id: BindingId,
+    label: &str,
+) -> MirValidationResult<()> {
+    let error = |message: String| MirValidationError::new(message, pos).in_function(function.id);
+    if declaration_id.module != module.module || binding_id.module != module.module {
         return Err(error(format!(
-            "参数绑定 {binding_id:?} 不属于模块 {:?}",
+            "{label}的声明 {declaration_id:?} 或绑定 {binding_id:?} 不属于模块 {:?}",
             module.module
         )));
     }
-    let binding = module
-        .bindings
-        .bindings
-        .get(binding_id.index as usize)
-        .filter(|binding| binding.id == binding_id)
-        .ok_or_else(|| error(format!("参数绑定 {binding_id:?} 不存在")))?;
-    let declaration_id = binding.declaration;
     let declaration = module
         .bindings
-        .declarations
-        .get(declaration_id.index as usize)
+        .declaration(declaration_id)
         .filter(|declaration| declaration.id == declaration_id)
-        .ok_or_else(|| {
-            error(format!(
-                "参数绑定 {binding_id:?} 的声明 {declaration_id:?} 不存在"
-            ))
-        })?;
+        .ok_or_else(|| error(format!("{label}声明 {declaration_id:?} 不存在")))?;
     if declaration.binding != Some(binding_id) {
         return Err(error(format!(
-            "参数声明 {:?} 未指回绑定 {binding_id:?}",
-            declaration.id
+            "{label}声明 {declaration_id:?} 未指向绑定 {binding_id:?}"
         )));
     }
+    module
+        .bindings
+        .binding(binding_id)
+        .filter(|binding| binding.id == binding_id)
+        .ok_or_else(|| error(format!("{label}绑定 {binding_id:?} 不存在")))?;
     Ok(())
 }
 
@@ -226,7 +260,10 @@ fn validate_result_shape(
     block: &MirBlock,
     instruction: &MirInstruction,
 ) -> MirValidationResult<()> {
-    let expects_result = !matches!(instruction.kind, MirInstructionKind::Store { .. });
+    let expects_result = !matches!(
+        instruction.kind,
+        MirInstructionKind::Store { .. } | MirInstructionKind::Declare { .. }
+    );
     let has_result = instruction.result.is_some();
     if expects_result == has_result {
         return Ok(());
@@ -234,7 +271,7 @@ fn validate_result_shape(
     let message = if expects_result {
         "该指令必须有结果 ValueId"
     } else {
-        "Store 不得产生结果 ValueId"
+        "Store/Declare 不得产生结果 ValueId"
     };
     Err(MirValidationError::new(message, instruction.pos)
         .in_function(function.id)
@@ -380,7 +417,9 @@ fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
     match &instruction.kind {
         MirInstructionKind::Unary { operand, .. } => vec![*operand],
         MirInstructionKind::Binary { left, right, .. } => vec![*left, *right],
-        MirInstructionKind::Store { value, .. } => vec![*value],
+        MirInstructionKind::Store { value, .. } | MirInstructionKind::Declare { value, .. } => {
+            vec![*value]
+        }
         MirInstructionKind::Call { args, .. } => args.clone(),
         MirInstructionKind::IndirectCall { callee, args } => {
             let mut values = Vec::with_capacity(args.len() + 1);
@@ -476,6 +515,7 @@ mod tests {
         MirFunction {
             id: function_id(),
             name: "测试".to_string(),
+            visibility: fan_hir::HirVisibility::File,
             params: Vec::new(),
             return_types: Vec::new(),
             pos: POS,
@@ -641,6 +681,74 @@ mod tests {
             ),
         ];
         validate_module(&module).unwrap();
+    }
+
+    #[test]
+    fn declare校验声明绑定结果和初值() {
+        let source = "定义 函数 f(任意 x)\n变量 y = x\n返回 y\n结束\n";
+        let mut module = analyzed_module(source);
+        let declaration = module
+            .bindings
+            .declarations
+            .iter()
+            .find(|declaration| declaration.name == "y")
+            .unwrap()
+            .id;
+        let binding = module
+            .bindings
+            .declaration(declaration)
+            .unwrap()
+            .binding
+            .unwrap();
+        let declare = |result, value, declaration, binding| MirInstruction {
+            result,
+            kind: MirInstructionKind::Declare {
+                declaration,
+                binding,
+                value,
+            },
+            pos: POS,
+        };
+        module.functions[0].blocks[0].instructions = vec![
+            constant(0, 1),
+            declare(None, value_id(0), declaration, binding),
+        ];
+        validate_module(&module).unwrap();
+
+        let mut invalid = module.clone();
+        invalid.functions[0].blocks[0].instructions[1] = declare(
+            None,
+            value_id(0),
+            fan_hir::DeclarationId {
+                module: MODULE,
+                index: 999,
+            },
+            binding,
+        );
+        assert_invalid(&invalid, "声明");
+
+        let mut wrong_binding = module.clone();
+        let other_binding = module
+            .bindings
+            .declarations
+            .iter()
+            .find(|candidate| candidate.name == "x")
+            .unwrap()
+            .binding
+            .unwrap();
+        wrong_binding.functions[0].blocks[0].instructions[1] =
+            declare(None, value_id(0), declaration, other_binding);
+        assert_invalid(&wrong_binding, "未指向绑定");
+
+        let mut with_result = module.clone();
+        with_result.functions[0].blocks[0].instructions[1] =
+            declare(Some(value_id(1)), value_id(0), declaration, binding);
+        assert_invalid(&with_result, "不得产生结果");
+
+        let mut undefined_initial = module;
+        undefined_initial.functions[0].blocks[0].instructions[1] =
+            declare(None, value_id(8), declaration, binding);
+        assert_invalid(&undefined_initial, "未定义的值");
     }
 
     #[test]
