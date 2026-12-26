@@ -16,3 +16,5 @@ fan-hir = { workspace = true }
 
 [dev-dependencies]
 fan-parser = { workspace = true }
+fan-object = { workspace = true }
+fan-eval = { workspace = true }

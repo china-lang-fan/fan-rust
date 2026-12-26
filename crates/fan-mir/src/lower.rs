@@ -408,7 +408,15 @@ impl FunctionLowering<'_> {
         body: &[HirStmt],
         pos: Position,
     ) -> MirLowerResult<()> {
-        let condition_start = self.blocks[self.current_block].id;
+        let current = &self.blocks[self.current_block];
+        let condition_start = if current.instructions.is_empty() && current.terminator.is_none() {
+            current.id
+        } else {
+            let condition_start = self.create_block();
+            self.terminate_jump(condition_start, condition.pos());
+            self.switch_to(condition_start);
+            condition_start
+        };
         let condition_value = self.lower_expr(condition)?;
         let body_block = self.create_block();
         let exit_block = self.create_block();

@@ -153,7 +153,9 @@ name = "fan-mir"
 version = "0.10.0"
 dependencies = [
  "fan-ast",
+ "fan-eval",
  "fan-hir",
+ "fan-object",
  "fan-parser",
 ]
 
