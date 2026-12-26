@@ -1,6 +1,6 @@
 //! 普通顶层函数直线体的 HIR→MIR 降级。
 //!
-//! 这是窄口子集：支持直线语句和短路表达式 CFG，不处理其他控制流、调用、
+//! 这是窄口子集：支持直线语句、短路表达式和 If 条件 CFG，不处理循环、调用、
 //! 容器、闭包、Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
@@ -8,8 +8,8 @@ use std::fmt;
 
 use fan_ast::Position;
 use fan_hir::{
-    Access, BindingAnalysis, BindingId, BindingKind, DeclarationId, HirExpr, HirFunction,
-    HirProgram, HirStmt, NameReference, Resolution,
+    Access, BindingAnalysis, BindingId, BindingKind, DeclarationId, HirBranch, HirExpr,
+    HirFunction, HirProgram, HirStmt, NameReference, Resolution,
 };
 
 use crate::model::{
@@ -352,6 +352,58 @@ impl FunctionLowering<'_> {
         Ok(result)
     }
 
+    fn lower_if(
+        &mut self,
+        branches: &[HirBranch],
+        else_: Option<&[HirStmt]>,
+        pos: Position,
+    ) -> MirLowerResult<()> {
+        if branches.is_empty() {
+            return Err(self.error(pos, "If 至少需要一个条件分支"));
+        }
+        let merge = self.create_block();
+        let branch_count = branches.len();
+
+        for (index, branch) in branches.iter().enumerate() {
+            let condition = self.lower_expr(&branch.condition)?;
+            let body_block = self.create_block();
+            let next_is_else_if = index + 1 < branch_count;
+            let false_block = if next_is_else_if || else_.is_some() {
+                self.create_block()
+            } else {
+                merge
+            };
+            self.blocks[self.current_block].terminator = Some(MirTerminator::Branch {
+                condition,
+                then_block: body_block,
+                else_block: false_block,
+                pos: branch.condition.pos(),
+            });
+
+            self.switch_to(body_block);
+            self.lower_body(&branch.body)?;
+            self.terminate_jump(merge, pos);
+
+            if next_is_else_if {
+                self.switch_to(false_block);
+            } else if let Some(otherwise) = else_ {
+                self.switch_to(false_block);
+                self.lower_body(otherwise)?;
+                self.terminate_jump(merge, pos);
+            }
+        }
+
+        self.switch_to(merge);
+        Ok(())
+    }
+
+    fn lower_body(&mut self, statements: &[HirStmt]) -> MirLowerResult<()> {
+        for statement in statements {
+            self.lower_stmt(statement)?;
+        }
+        Ok(())
+    }
+
     fn lower_stmt(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
         match stmt {
             HirStmt::Let { name, value, pos } => {
@@ -443,6 +495,11 @@ impl FunctionLowering<'_> {
                 let _ = self.lower_expr(expr)?;
                 Ok(())
             }
+            HirStmt::If {
+                branches,
+                else_,
+                pos,
+            } => self.lower_if(branches, else_.as_deref(), *pos),
             HirStmt::Return(_, pos) => Err(self.error(*pos, "Return 必须是末尾语句")),
             other => Err(self.error(
                 statement_position(other),
@@ -1129,6 +1186,29 @@ x = 5
         }
     }
 
+    fn assert_branch(function: &MirFunction, block: u32, then: u32, otherwise: u32) {
+        match function.blocks[block as usize].terminator.as_ref().unwrap() {
+            MirTerminator::Branch {
+                then_block,
+                else_block,
+                ..
+            } => {
+                assert_eq!(then_block.index, then, "{function:#?}");
+                assert_eq!(else_block.index, otherwise, "{function:#?}");
+            }
+            other => panic!("块 {block} 应为 Branch：{other:?}"),
+        }
+    }
+
+    fn assert_jump(function: &MirFunction, block: u32, target: u32) {
+        match function.blocks[block as usize].terminator.as_ref().unwrap() {
+            MirTerminator::Jump { target: actual, .. } => {
+                assert_eq!(actual.index, target, "{function:#?}");
+            }
+            other => panic!("块 {block} 应为 Jump：{other:?}"),
+        }
+    }
+
     fn terminator_targets_for_test(terminator: &MirTerminator) -> Vec<MirBlockId> {
         match terminator {
             MirTerminator::Jump { target, .. } => vec![*target],
@@ -1170,6 +1250,105 @@ a = x 或 y
     }
 
     #[test]
+    fn 如果否则和否则如果生成顺序条件与同一汇合块() {
+        let cases = [
+            (
+                "定义 函数 f(任意 x)\n如果 x 那么\nx = 1\n结束\n返回 x\n结束\n",
+                3,
+                vec![(0, 2, 1)],
+                vec![(2, 1)],
+            ),
+            (
+                "定义 函数 f(任意 x)\n如果 x 那么\nx = 1\n否则\nx = 2\n结束\n返回 x\n结束\n",
+                4,
+                vec![(0, 2, 3)],
+                vec![(2, 1), (3, 1)],
+            ),
+            (
+                "定义 函数 f(任意 x)\n如果 x 那么\nx = 1\n否则如果 x 那么\nx = 2\n否则\nx = 3\n结束\n返回 x\n结束\n",
+                6,
+                vec![(0, 2, 3), (3, 4, 5)],
+                vec![(2, 1), (4, 1), (5, 1)],
+            ),
+        ];
+        for (source, block_count, branches, jumps) in cases {
+            let (program, analysis) = fixture(source);
+            let function = lower_first(&program, &analysis).unwrap();
+            assert_eq!(function.blocks.len(), block_count, "{function:#?}");
+            for (block, then, otherwise) in branches {
+                assert_branch(&function, block, then, otherwise);
+            }
+            for (block, target) in jumps {
+                assert_jump(&function, block, target);
+            }
+            assert_eq!(return_values(&function).len(), 1);
+            validate_module(&module_with(function.clone(), analysis.clone())).unwrap();
+            assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        }
+    }
+
+    #[test]
+    fn 嵌套if短路和分支声明使用实际结束块与独立绑定() {
+        let source = "\
+定义 函数 f(任意 x, 任意 y)
+如果 x 且 y 那么
+变量 a = 1
+如果 a 那么
+a = 2
+否则
+a = 3
+结束
+否则如果 y 那么
+变量 b = x
+b = 4
+结束
+返回 x
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        validate_module(&module_with(function.clone(), analysis.clone())).unwrap();
+        assert_branch(&function, 0, 2, 3);
+        assert_jump(&function, 2, 4);
+        assert_jump(&function, 3, 4);
+        assert_branch(&function, 4, 5, 6);
+        assert_branch(&function, 5, 8, 9);
+        assert_jump(&function, 8, 7);
+        assert_jump(&function, 9, 7);
+        assert_jump(&function, 7, 1);
+        assert_branch(&function, 6, 10, 1);
+        assert_jump(&function, 10, 1);
+
+        let declarations: Vec<_> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(|instruction| match instruction.kind {
+                MirInstructionKind::Declare { binding, .. } => Some(binding),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(declarations.len(), 2, "{function:#?}");
+        assert_ne!(declarations[0], declarations[1]);
+        assert_eq!(return_values(&function).len(), 1);
+    }
+
+    #[test]
+    fn 无返回时从if汇合块补nil且重复降级一致() {
+        let source = "定义 函数 f(任意 x)\n如果 x 那么\n(x 或 x)\n结束\n结束\n";
+        let (program, analysis) = fixture(source);
+        let first = lower_first(&program, &analysis).unwrap();
+        let second = lower_first(&program, &analysis).unwrap();
+        assert_eq!(first, second);
+        let returned = return_block(&first);
+        assert!(matches!(
+            returned.instructions.last().map(|i| &i.kind),
+            Some(MirInstructionKind::Constant(MirConstant::Nil))
+        ));
+        validate_module(&module_with(first, analysis)).unwrap();
+    }
+
+    #[test]
     fn 不支持的类型运算调用控制流和返回形态均显式失败() {
         let cases = [
             ("定义 函数 f(整数 x)\n返回 x\n结束\n", "类型化参数"),
@@ -1182,12 +1361,32 @@ a = x 或 y
                 "尚未支持表达式：Index",
             ),
             (
-                "定义 函数 f(任意 x)\n如果 真 那么\n返回 x\n结束\n结束\n",
-                "尚未支持语句：If",
-            ),
-            (
                 "定义 函数 f(任意 x)\n当 x 循环\nx = 1\n结束\n结束\n",
                 "尚未支持语句：While",
+            ),
+            (
+                "定义 函数 f(任意 x)\n重复 3 次\nx = 1\n结束\n结束\n",
+                "尚未支持语句：Times",
+            ),
+            (
+                "定义 函数 f(任意 x)\n遍历 x 中的 项\nx = 1\n结束\n结束\n",
+                "尚未支持语句：ForEach",
+            ),
+            (
+                "定义 函数 f(任意 x)\n判断 x\n为 1 则\nx = 2\n结束\n结束\n",
+                "尚未支持语句：Switch",
+            ),
+            (
+                "定义 函数 f(任意 x)\n如果 x 那么\n返回 x\n结束\n结束\n",
+                "Return 必须是末尾语句",
+            ),
+            (
+                "定义 函数 f(任意 x)\n如果 x 那么\n跳出\n结束\n结束\n",
+                "尚未支持语句：Break",
+            ),
+            (
+                "定义 函数 f(任意 x)\n如果 x 那么\n继续\n结束\n结束\n",
+                "尚未支持语句：Continue",
             ),
             ("定义 函数 f(任意 x)\n返回 1, 2\n结束\n", "多值 Return"),
             (
@@ -1198,6 +1397,15 @@ a = x 或 y
         for (source, fragment) in cases {
             assert_rejected(source, fragment);
         }
+    }
+
+    #[test]
+    fn 独立块仍明确拒绝() {
+        let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n变量 y = 1\n返回 x\n结束\n");
+        let declaration = program.functions[0].body[0].clone();
+        program.functions[0].body[0] = HirStmt::Block(vec![declaration]);
+        let error = lower_first(&program, &analysis).unwrap_err();
+        assert!(error.to_string().contains("Block"), "{error}");
     }
 
     #[test]
