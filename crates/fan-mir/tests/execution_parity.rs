@@ -627,6 +627,160 @@ fn 读改写在直接递归各帧独立计算() {
 }
 
 #[test]
+fn 下标读改写复用一次地址并保持数组字典和嵌套顺序() {
+    let source = "\
+定义 函数 f()
+    变量 a = [10, 20]
+    变量 计数 = [0]
+    a[取位置(计数, 1)] += 5
+    变量 旧值 = a[取位置(计数, 0)]++
+    变量 新值 = ++a[取位置(计数, 1)]
+    变量 m = [[1, 2], [3, 4]]
+    m[0][1] += 10
+    m[1][0]++
+    变量 d = {\"a\": 1}
+    d[\"a\"] += 6
+    d[\"b\"] = 2
+    d[\"b\"]++
+    返回 [a, 计数, 旧值, 新值, m, d]
+结束
+定义 函数 取位置(任意 计数, 任意 位置)
+    计数[0]++
+    返回 位置
+结束
+";
+    let result = assert_object_parity(source, &[]);
+    let expected = result.clone();
+    let Object::Array(parts) = result else {
+        unreachable!()
+    };
+    let parts = parts.elements();
+    assert_eq!(parts.len(), 6);
+    assert_eq!(
+        parts[0],
+        Object::Array(fan_object::FanArray::new(vec![
+            Object::Int(11),
+            Object::Int(26)
+        ]))
+    );
+    assert_eq!(
+        parts[1],
+        Object::Array(fan_object::FanArray::new(vec![Object::Int(3)]))
+    );
+    assert_eq!(parts[2], Object::Int(10));
+    assert_eq!(parts[3], Object::Int(26));
+    assert_eq!(
+        parts[4],
+        Object::Array(fan_object::FanArray::new(vec![
+            Object::Array(fan_object::FanArray::new(vec![
+                Object::Int(1),
+                Object::Int(12)
+            ])),
+            Object::Array(fan_object::FanArray::new(vec![
+                Object::Int(4),
+                Object::Int(4)
+            ]))
+        ]))
+    );
+    let Object::Dict(d) = &parts[5] else {
+        panic!("d 应为字典：{:?}", parts[5]);
+    };
+    assert_eq!(d.get(&Object::string("a")), Some(Object::Int(7)));
+    assert_eq!(d.get(&Object::string("b")), Some(Object::Int(3)));
+
+    let repeated = lower_source(source);
+    for _ in 0..2 {
+        assert_eq!(execute(&repeated, vec![]).unwrap(), expected);
+    }
+}
+
+#[test]
+fn 下标读改写先取旧值再执行右值并在最后写回() {
+    let source = "\
+定义 函数 f(任意 n)
+    变量 a = [n]
+    a[0] += a[0]++
+    变量 b = [n]
+    b[0] += 修改(b)
+    返回 [a[0], b[0]]
+结束
+定义 函数 修改(任意 a)
+    a[0] = 100
+    返回 1
+结束
+";
+    for n in [0, 1, 10, -3] {
+        let result = assert_object_parity(source, &[Object::Int(n)]);
+        let Object::Array(parts) = result else {
+            unreachable!()
+        };
+        let parts = parts.elements();
+        assert_eq!(parts[0], Object::Int(n.wrapping_add(n)));
+        assert_eq!(parts[1], Object::Int(n.wrapping_add(1)));
+    }
+
+    let source = "\
+定义 函数 f(任意 n)
+    变量 a = [0]
+    当 n 大于 0 循环
+        a[0] += n
+        a[0]++
+        n--
+    结束
+    如果 a[0] 大于 20 那么
+        a[0] -= 1
+    否则
+        a[0] *= 2
+    结束
+    返回 a[0]
+结束
+";
+    assert_eq!(assert_i64_parity(source, &[3]), 18);
+    assert_eq!(assert_i64_parity(source, &[1]), 4);
+    assert_eq!(assert_i64_parity(source, &[0]), 0);
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        返回 0
+    结束
+    变量 a = [n]
+    a[0]++
+    返回 a[0] 加 f(n 减 1)
+结束
+";
+    for (n, expected) in [(0, 0), (1, 2), (4, 14), (6, 27)] {
+        assert_eq!(assert_i64_parity(recursive, &[n]), expected);
+    }
+}
+
+#[test]
+fn 下标读改写运行时失败明确报错() {
+    for (source, expected) in [
+        (
+            "定义 函数 f()\n变量 a = [1]\na[2]++\n返回 a\n结束\n",
+            "越界",
+        ),
+        (
+            "定义 函数 f()\n变量 a = [1]\na[\"x\"] += 1\n返回 a\n结束\n",
+            "整数",
+        ),
+        (
+            "定义 函数 f()\n变量 d = {}\nd[[1]] += 1\n返回 d\n结束\n",
+            "字典键",
+        ),
+        (
+            "定义 函数 f()\n变量 s = \"凡\"\ns[0]++\n返回 s\n结束\n",
+            "字符串",
+        ),
+    ] {
+        let module = lower_source(source);
+        let error = execute(&module, vec![]).unwrap_err();
+        assert!(error.contains(expected), "应包含 {expected:?}：{error}");
+    }
+}
+
+#[test]
 fn 显式native调用在递归帧和重复执行中与参考引擎一致() {
     let source = "\
 定义 原生(\"trunc\") 函数 截断(任意 值)

@@ -148,6 +148,15 @@ pub fn lower_straight_line_function(
     lower.run()
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RmwAddress {
+    Local(fan_hir::ReferenceId),
+    Index {
+        target: MirValueId,
+        index: MirValueId,
+    },
+}
+
 struct FunctionLowering<'a> {
     program: &'a HirProgram,
     analysis: &'a BindingAnalysis,
@@ -904,14 +913,8 @@ impl FunctionLowering<'_> {
                 if !matches!(op.as_str(), "加" | "减" | "乘" | "除") {
                     return Err(self.error(*pos, format!("未知复合赋值运算符：{op}")));
                 }
-                let reference = self.local_rmw_reference(target, *pos)?;
-                let reference_id = reference.id;
-                let old = self.emit_result(
-                    MirInstructionKind::Load {
-                        reference: reference_id,
-                    },
-                    *pos,
-                );
+                let address = self.lower_rmw_address(target, *pos)?;
+                let old = self.emit_rmw_old(address, *pos);
                 let right = self.lower_expr(value)?;
                 let computed = self.emit_result(
                     MirInstructionKind::Binary {
@@ -921,13 +924,7 @@ impl FunctionLowering<'_> {
                     },
                     *pos,
                 );
-                self.emit_void(
-                    MirInstructionKind::Store {
-                        reference: reference_id,
-                        value: computed,
-                    },
-                    *pos,
-                );
+                self.emit_rmw_write(address, computed, *pos);
                 Ok(())
             }
             HirStmt::ImplicitAssign { name, value, pos } => {
@@ -1211,14 +1208,8 @@ impl FunctionLowering<'_> {
                 if !matches!(op.as_str(), "加" | "减") {
                     return Err(self.error(pos, format!("未知自增自减运算符：{op}")));
                 }
-                let reference = self.local_rmw_reference(target, pos)?;
-                let reference_id = reference.id;
-                let old = self.emit_result(
-                    MirInstructionKind::Load {
-                        reference: reference_id,
-                    },
-                    pos,
-                );
+                let address = self.lower_rmw_address(target, pos)?;
+                let old = self.emit_rmw_old(address, pos);
                 let one = self.emit_result(MirInstructionKind::Constant(MirConstant::Int(1)), pos);
                 let new = self.emit_result(
                     MirInstructionKind::Binary {
@@ -1228,13 +1219,7 @@ impl FunctionLowering<'_> {
                     },
                     pos,
                 );
-                self.emit_void(
-                    MirInstructionKind::Store {
-                        reference: reference_id,
-                        value: new,
-                    },
-                    pos,
-                );
+                self.emit_rmw_write(address, new, pos);
                 Ok(if *prefix { new } else { old })
             }
             HirExpr::Binary {
@@ -1261,6 +1246,52 @@ impl FunctionLowering<'_> {
         }
     }
 
+    fn lower_rmw_address(&mut self, target: &HirExpr, pos: Position) -> MirLowerResult<RmwAddress> {
+        if let HirExpr::Index {
+            target: container,
+            index,
+            ..
+        } = target
+        {
+            let container = self.lower_expr(container)?;
+            let index = self.lower_expr(index)?;
+            return Ok(RmwAddress::Index {
+                target: container,
+                index,
+            });
+        }
+        Ok(RmwAddress::Local(self.local_rmw_reference(target, pos)?.id))
+    }
+
+    fn emit_rmw_old(&mut self, address: RmwAddress, pos: Position) -> MirValueId {
+        match address {
+            RmwAddress::Local(reference) => {
+                self.emit_result(MirInstructionKind::Load { reference }, pos)
+            }
+            RmwAddress::Index { target, index } => {
+                self.emit_result(MirInstructionKind::IndexGet { target, index }, pos)
+            }
+        }
+    }
+
+    fn emit_rmw_write(&mut self, address: RmwAddress, value: MirValueId, pos: Position) {
+        match address {
+            RmwAddress::Local(reference) => {
+                self.emit_void(MirInstructionKind::Store { reference, value }, pos);
+            }
+            RmwAddress::Index { target, index } => {
+                self.emit_void(
+                    MirInstructionKind::IndexSet {
+                        target,
+                        index,
+                        value,
+                    },
+                    pos,
+                );
+            }
+        }
+    }
+
     fn local_rmw_reference(
         &self,
         target: &HirExpr,
@@ -1269,7 +1300,7 @@ impl FunctionLowering<'_> {
         let HirExpr::Ident { name, .. } = target else {
             return Err(self.error(
                 target.pos(),
-                "读改写目前只支持当前函数内的参数或局部标识符，不支持成员、下标或其他目标",
+                "读改写只支持当前函数内的参数/局部标识符或 Index 目标，不支持成员、调用或其他目标",
             ));
         };
         let reference = self.find_reference(name, pos, Access::ReadWrite)?;
@@ -3468,7 +3499,7 @@ x = 2
     }
 
     #[test]
-    fn 数组spread按序合并且下标读改写明确拒绝() {
+    fn 数组spread按序合并() {
         let (program, analysis) = fixture("定义 函数 f(任意 x)\n返回 [1, ...x, 2]\n结束\n");
         let function = lower_first(&program, &analysis).unwrap();
         let kinds: Vec<_> = function
@@ -3487,15 +3518,6 @@ x = 2
             MirInstructionKind::ArrayLiteral { elements } if elements.len() == 1
         )));
         validate_module(&module_with(function, analysis)).unwrap();
-
-        for source in [
-            "定义 函数 f(任意 x)\n返回 x[0]++\n结束\n",
-            "定义 函数 f(任意 x)\nx[0] += 1\n返回 x\n结束\n",
-        ] {
-            let (program, analysis) = fixture(source);
-            let error = lower_first(&program, &analysis).unwrap_err().to_string();
-            assert!(error.contains("读改写目前只支持"), "{error}");
-        }
     }
 
     #[test]
@@ -4113,14 +4135,137 @@ x = 2
     }
 
     #[test]
+    fn 下标读改写复用地址并保持右值和前后缀顺序() {
+        let source = "\
+定义 函数 f(任意 a, 任意 i)
+    a[i] += i
+    变量 旧值 = a[i]++
+    变量 新值 = ++a[i]
+    返回 旧值 加 新值
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let instructions = &function.blocks[0].instructions;
+        let by_value: std::collections::HashMap<_, _> = instructions
+            .iter()
+            .filter_map(|instruction| instruction.result.map(|value| (value, instruction)))
+            .collect();
+        let positions: std::collections::HashMap<_, _> = instructions
+            .iter()
+            .enumerate()
+            .filter_map(|(position, instruction)| instruction.result.map(|value| (value, position)))
+            .collect();
+        let sets: Vec<_> = instructions
+            .iter()
+            .filter(|instruction| matches!(instruction.kind, MirInstructionKind::IndexSet { .. }))
+            .collect();
+        assert_eq!(sets.len(), 3, "{function:#?}");
+
+        let mut old_gets = Vec::new();
+        for set in &sets {
+            let MirInstructionKind::IndexSet {
+                target: set_target,
+                index: set_index,
+                value,
+            } = &set.kind
+            else {
+                unreachable!()
+            };
+            let MirInstructionKind::Binary { left, right, .. } = &by_value[value].kind else {
+                panic!("IndexSet 应写入 Binary 新值：{function:#?}");
+            };
+            let MirInstructionKind::IndexGet { target, index } = &by_value[left].kind else {
+                panic!("Binary 左值应来自旧 IndexGet：{function:#?}");
+            };
+            assert_eq!((target, index), (set_target, set_index));
+            assert!(positions[target] < positions[left]);
+            assert!(positions[index] < positions[left]);
+            assert!(positions[left] < positions[right]);
+            assert!(positions[right] < positions[value]);
+            old_gets.push(*left);
+        }
+
+        let declaration_initial = |name: &str| {
+            let declaration = analysis
+                .declarations
+                .iter()
+                .find(|declaration| declaration.name == name)
+                .unwrap();
+            instructions
+                .iter()
+                .find_map(|instruction| match &instruction.kind {
+                    MirInstructionKind::Declare {
+                        declaration: id,
+                        value,
+                        ..
+                    } if id == &declaration.id => Some(*value),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(declaration_initial("旧值"), old_gets[1]);
+        let new = declaration_initial("新值");
+        let MirInstructionKind::Binary { left, .. } = &by_value[&new].kind else {
+            panic!("前缀结果应直接使用新值 Binary：{function:#?}");
+        };
+        assert_eq!(*left, old_gets[2]);
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn 嵌套下标读改写只求值内层容器一次() {
+        let source = "定义 函数 f(任意 m, 任意 i, 任意 j)\n返回 m[i][j]++\n结束\n";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let instructions = &function.blocks[0].instructions;
+        let gets: Vec<_> = instructions
+            .iter()
+            .filter(|instruction| matches!(instruction.kind, MirInstructionKind::IndexGet { .. }))
+            .collect();
+        assert_eq!(gets.len(), 2, "{function:#?}");
+        let inner = gets[0].result.unwrap();
+        let outer_old = gets[1].result.unwrap();
+        let MirInstructionKind::IndexGet {
+            target: outer_target,
+            index: outer_index,
+        } = &gets[1].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(*outer_target, inner);
+
+        let set = instructions
+            .iter()
+            .find(|instruction| matches!(instruction.kind, MirInstructionKind::IndexSet { .. }))
+            .unwrap();
+        let MirInstructionKind::IndexSet {
+            target,
+            index,
+            value,
+        } = &set.kind
+        else {
+            unreachable!()
+        };
+        assert_eq!((*target, *index), (*outer_target, *outer_index));
+        let MirInstructionKind::Binary { left, .. } = &instructions
+            .iter()
+            .find(|instruction| instruction.result == Some(*value))
+            .unwrap()
+            .kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(*left, outer_old);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
     fn 读改写拒绝非法目标运算符和非局部引用() {
         assert_rejected(
             "定义 函数 f(任意 x)\n对象.x += 1\n返回 x\n结束\n",
-            "读改写目前只支持",
-        );
-        assert_rejected(
-            "定义 函数 f(任意 x)\n返回 x[0]++\n结束\n",
-            "读改写目前只支持",
+            "读改写只支持",
         );
         assert_rejected(
             "定义 变量 g = 1\n定义 函数 f()\ng += 1\n返回 g\n结束\n",
