@@ -790,6 +790,7 @@ mod tests {
             visibility: fan_hir::HirVisibility::File,
             params: Vec::new(),
             return_types: Vec::new(),
+            tags: Vec::new(),
             pos: POS,
             blocks,
         }

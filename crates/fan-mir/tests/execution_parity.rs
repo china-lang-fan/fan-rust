@@ -765,6 +765,25 @@ fn 一致范围内数组切片与参考引擎一致() {
 }
 
 #[test]
+fn 带标签函数只执行函数体且与参考引擎一致() {
+    let source = "\
+@测试(1, 说明 = \"示例\")
+定义 函数 f(任意 x)
+    返回 x 加 1
+结束
+";
+    let module = lower_source(source);
+    assert_eq!(module.functions[0].tags.len(), 1);
+    for x in [0, 4] {
+        let args = vec![Object::Int(x)];
+        let expected = assert_object_parity(source, &args);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, args.clone()).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn 未类型化variadic收集剩余参数并与参考引擎一致() {
     let source = "\
 定义 函数 f(任意 n)

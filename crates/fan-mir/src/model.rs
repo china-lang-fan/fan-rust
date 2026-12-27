@@ -5,7 +5,7 @@
 
 use fan_ast::Position;
 use fan_hir::{
-    AnalysisModuleId, BindingAnalysis, BindingId, DeclarationId, HirVisibility, ReferenceId,
+    AnalysisModuleId, BindingAnalysis, BindingId, DeclarationId, HirTag, HirVisibility, ReferenceId,
 };
 
 /// 模块内函数序号；与调用方提供的逻辑模块共同构成函数身份。
@@ -75,6 +75,8 @@ pub struct MirFunction {
     pub visibility: HirVisibility,
     pub params: Vec<MirParam>,
     pub return_types: Vec<String>,
+    /// 原样保留的声明标签；当前不包含标签处理器或求值语义。
+    pub tags: Vec<HirTag>,
     /// 函数声明在源码中的起始位置。
     pub pos: Position,
     /// 第一个块是入口块。

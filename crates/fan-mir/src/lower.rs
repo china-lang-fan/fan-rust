@@ -127,9 +127,6 @@ pub fn lower_straight_line_function(
     if function.mixfix.is_some() {
         return reject("分段函数尚未支持");
     }
-    if !function.tags.is_empty() {
-        return reject("带标签函数尚未支持");
-    }
 
     let mut lower = FunctionLowering {
         program,
@@ -262,6 +259,7 @@ impl FunctionLowering<'_> {
             visibility: self.function.visibility,
             params,
             return_types: self.function.return_types.clone(),
+            tags: self.function.tags.clone(),
             pos: self.function.pos,
             blocks: std::mem::take(&mut self.blocks),
         })
@@ -5336,18 +5334,26 @@ x = 2
             .unwrap_err()
             .to_string()
             .contains("分段函数"));
+    }
 
-        program.functions[0] = original;
-        program.functions[0].tags.push(fan_hir::HirTag {
-            type_name: "测试".to_string(),
-            positional: vec![],
-            named: vec![],
-            pos: Position::START,
-        });
-        assert!(lower_first(&program, &analysis)
-            .unwrap_err()
-            .to_string()
-            .contains("标签"));
+    #[test]
+    fn 函数标签完整保留且不生成体指令() {
+        let (mut program, analysis) = fixture(
+            "@测试(1, 说明 = \"示例\")\n@另一个(未知名字)\n定义 函数 f(任意 x)\n返回 x\n结束\n",
+        );
+        let tagged = lower_first(&program, &analysis).unwrap();
+        assert_eq!(tagged.tags, program.functions[0].tags);
+        assert_eq!(tagged.tags.len(), 2);
+        assert_eq!(tagged.tags[0].type_name, "测试");
+        assert_eq!(tagged.tags[0].positional.len(), 1);
+        assert_eq!(tagged.tags[0].named.len(), 1);
+        assert_eq!(tagged.tags[1].type_name, "另一个");
+        assert_eq!(lower_first(&program, &analysis).unwrap(), tagged);
+
+        program.functions[0].tags.clear();
+        let untagged = lower_first(&program, &analysis).unwrap();
+        assert_eq!(tagged.blocks, untagged.blocks);
+        validate_module(&module_with(tagged, analysis)).unwrap();
     }
 
     #[test]
