@@ -854,6 +854,64 @@ impl FunctionLowering<'_> {
         Ok(())
     }
 
+    fn lower_multi_decl(
+        &mut self,
+        names: &[String],
+        value: &HirExpr,
+        pos: Position,
+    ) -> MirLowerResult<()> {
+        if names.is_empty() {
+            return Err(self.error(pos, "多目标声明至少需要一个名字"));
+        }
+        let mut targets = Vec::with_capacity(names.len());
+        for name in names {
+            let declaration = self.find_declaration(name, pos, BindingKind::Local)?;
+            let binding = self.declaration_binding(declaration.id, name, pos)?;
+            targets.push((declaration.id, binding));
+        }
+
+        let values = match value {
+            HirExpr::Tuple { elements, .. } if elements.is_empty() => targets
+                .iter()
+                .map(|_| self.emit_result(MirInstructionKind::Constant(MirConstant::Nil), pos))
+                .collect::<Vec<_>>(),
+            HirExpr::Tuple { elements, .. } => {
+                if elements.len() != names.len() {
+                    return Err(self.error(
+                        pos,
+                        format!(
+                            "多目标声明左侧 {} 个名字与右侧 {} 个值数量不等",
+                            names.len(),
+                            elements.len()
+                        ),
+                    ));
+                }
+                elements
+                    .iter()
+                    .map(|element| self.lower_expr(element))
+                    .collect::<MirLowerResult<Vec<_>>>()?
+            }
+            _ => {
+                return Err(self.error(
+                    pos,
+                    "MultiDecl 目前仅支持无初值空 Tuple 或等长显式 Tuple 列表，不支持多值调用/变量解构",
+                ));
+            }
+        };
+
+        for ((declaration, binding), value) in targets.into_iter().zip(values) {
+            self.emit_void(
+                MirInstructionKind::Declare {
+                    declaration,
+                    binding,
+                    value,
+                },
+                pos,
+            );
+        }
+        Ok(())
+    }
+
     fn lower_stmt(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
         if self.current_block_terminated() {
             let continuation = self.create_block();
@@ -888,6 +946,10 @@ impl FunctionLowering<'_> {
                     },
                     *pos,
                 );
+                Ok(())
+            }
+            HirStmt::MultiDecl { names, value, pos } => {
+                self.lower_multi_decl(names, value, *pos)?;
                 Ok(())
             }
             HirStmt::Assign { name, value, pos } => {
@@ -4463,6 +4525,134 @@ x = 2
     }
 
     #[test]
+    fn 显式列表和无初值多声明先求值再按真实身份声明() {
+        for (source, expected_values) in [
+            ("定义 函数 f()\n变量 a、b = 1, 2\n返回 a\n结束\n", 2),
+            ("定义 函数 f()\n变量 a, b\n返回 a\n结束\n", 2),
+        ] {
+            let (program, analysis) = fixture(source);
+            let function = lower_first(&program, &analysis).unwrap();
+            let instructions = &function.blocks[0].instructions;
+            let declares: Vec<_> = instructions
+                .iter()
+                .filter(|instruction| {
+                    matches!(instruction.kind, MirInstructionKind::Declare { .. })
+                })
+                .collect();
+            assert_eq!(declares.len(), 2, "{function:#?}");
+            let first_declare = instructions
+                .iter()
+                .position(|instruction| {
+                    matches!(instruction.kind, MirInstructionKind::Declare { .. })
+                })
+                .unwrap();
+            let by_value: std::collections::HashMap<_, _> = instructions
+                .iter()
+                .filter_map(|instruction| instruction.result.map(|value| (value, instruction)))
+                .collect();
+            for declare in &declares {
+                let MirInstructionKind::Declare {
+                    declaration,
+                    binding,
+                    value,
+                } = &declare.kind
+                else {
+                    unreachable!()
+                };
+                let record = analysis
+                    .declarations
+                    .iter()
+                    .find(|candidate| candidate.id == *declaration)
+                    .unwrap();
+                assert!(matches!(record.kind, BindingKind::Local));
+                assert_eq!(record.binding, Some(*binding));
+                let producer = by_value[value];
+                let producer_position = instructions
+                    .iter()
+                    .position(|candidate| std::ptr::eq(candidate, producer))
+                    .unwrap();
+                assert!(producer_position < first_declare);
+                if expected_values == 0 {
+                    assert!(matches!(
+                        producer.kind,
+                        MirInstructionKind::Constant(MirConstant::Nil)
+                    ));
+                }
+            }
+            assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+            validate_module(&module_with(function, analysis)).unwrap();
+        }
+    }
+
+    #[test]
+    fn 多声明数量结构和身份异常明确拒绝() {
+        assert_rejected(
+            "定义 函数 f()\n变量 a、b = 1, 2, 3\n返回 a\n结束\n",
+            "数量不等",
+        );
+        assert_rejected(
+            "定义 函数 f()\n变量 a、b = f()\n返回 a\n结束\n",
+            "不支持多值调用/变量解构",
+        );
+        assert_rejected(
+            "定义 函数 f()\n变量 a = 0\n变量 b = 0\na、b = 1, 2\n返回 a\n结束\n",
+            "尚未支持语句：MultiAssign",
+        );
+
+        let source = "定义 函数 f()\n变量 a、b = 1, 2\n返回 a\n结束\n";
+        let (mut program, mut analysis) = fixture(source);
+        let HirStmt::MultiDecl { names, .. } = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        names[1] = "a".to_string();
+        analysis
+            .declarations
+            .iter_mut()
+            .find(|declaration| declaration.name == "b")
+            .unwrap()
+            .name = "a".to_string();
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("多个 Local 声明"), "{error}");
+
+        let (mut program, analysis) = fixture(source);
+        let HirStmt::MultiDecl { names, .. } = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        names[1] = "缺失".to_string();
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("找不到 缺失"), "{error}");
+
+        let (program, mut analysis) = fixture(source);
+        analysis
+            .declarations
+            .iter_mut()
+            .find(|declaration| declaration.name == "b")
+            .unwrap()
+            .binding = None;
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("没有 BindingId"), "{error}");
+
+        let (mut program, analysis) = fixture(source);
+        let HirStmt::MultiDecl { names, .. } = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        names.clear();
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("至少需要一个名字"), "{error}");
+
+        let (mut program, analysis) = fixture("定义 函数 f()\n返回 1\n结束\n");
+        let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        values[0] = HirExpr::Tuple {
+            elements: vec![HirExpr::Int(1, Position::START)],
+            pos: Position::START,
+        };
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("尚未支持表达式：Tuple"), "{error}");
+    }
+
+    #[test]
     fn 不支持的类型运算调用和控制流均显式失败() {
         let cases = [
             ("定义 函数 f(整数 x)\n返回 x\n结束\n", "类型化参数"),
@@ -4475,8 +4665,8 @@ x = 2
                 "尚未支持表达式：Slice",
             ),
             (
-                "定义 函数 f()\n变量 a、b = 1, 2\n返回 a\n结束\n",
-                "MultiDecl",
+                "定义 函数 f()\n变量 a、b = 1\n返回 a\n结束\n",
+                "不支持多值调用/变量解构",
             ),
             (
                 "定义 函数 f(任意 x)\n跳出\n结束\n",

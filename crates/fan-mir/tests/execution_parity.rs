@@ -627,6 +627,86 @@ fn 读改写在直接递归各帧独立计算() {
 }
 
 #[test]
+fn 显式列表和无初值多声明与参考引擎一致() {
+    let source = "\
+定义 函数 f(任意 n)
+    变量 a, b = n, n 加 1
+    变量 c、d
+    c = a 加 b
+    d = [n]
+    变量 x、y = [a], {\"n\": b}
+    x[0]++
+    y[\"n\"] += 2
+    返回 [a, b, c, d, x, y]
+结束
+";
+    for n in [0, 1, 4, -3] {
+        let result = assert_object_parity(source, &[Object::Int(n)]);
+        let Object::Array(parts) = result else {
+            unreachable!()
+        };
+        let parts = parts.elements();
+        assert_eq!(parts[0], Object::Int(n));
+        assert_eq!(parts[1], Object::Int(n + 1));
+        assert_eq!(parts[2], Object::Int(2 * n + 1));
+        assert_eq!(
+            parts[3],
+            Object::Array(fan_object::FanArray::new(vec![Object::Int(n)]))
+        );
+    }
+
+    let calls = "\
+定义 函数 f(任意 n)
+    变量 a、b = 配对(n), n 加 2
+    返回 [a, b]
+结束
+定义 函数 配对(任意 n)
+    返回 n 乘 10
+结束
+";
+    for n in [1, 3] {
+        assert_object_parity(calls, &[Object::Int(n)]);
+    }
+
+    let control = "\
+定义 函数 f(任意 n)
+    变量 合计 = 0
+    当 n 大于 0 循环
+        变量 a、b = n, n 加 1
+        合计 += a 加 b
+        n--
+    结束
+    如果 合计 大于 10 那么
+        变量 x、y = 合计, 1
+        返回 x 减 y
+    否则
+        变量 x、y = 0, 0
+        返回 x 加 y
+    结束
+结束
+";
+    assert_eq!(assert_i64_parity(control, &[3]), 14);
+    assert_eq!(assert_i64_parity(control, &[1]), 0);
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        返回 0
+    结束
+    变量 a、b = n, n 加 1
+    返回 a 加 b 加 f(n 减 1)
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 4, 6] {
+        let expected = assert_object_parity(recursive, &[Object::Int(n)]);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn 多值return按顺序收束为tuple并与参考引擎一致() {
     let source = "定义 函数 f()\n返回 1, \"二\", [3]\n结束\n";
     let result = assert_object_parity(source, &[]);
