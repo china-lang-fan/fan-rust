@@ -1,10 +1,13 @@
-//! 仅用于集成测试的单函数 MIR 执行与 tree 参考辅助。
+//! 仅用于集成测试的单函数 MIR 执行与 tree/VM 参考辅助。
 //!
 //! 这里不是生产 VM：只支持参数和当前调用帧内的局部 BindingId，不支持调用、
 //! 捕获、模块全局或运行时链接。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
+use fan_code::{compile_program_for_vm, VmCodegen};
 use fan_eval::operators;
 use fan_hir::{analyze_bindings, Resolution};
 use fan_mir::{
@@ -118,36 +121,77 @@ pub fn execute(module: &MirModule, args: Vec<Object>) -> Result<Object, String> 
     }
 }
 
-pub fn execute_i64(source: &str, args: &[i64]) -> Result<i64, String> {
-    let module = lower_source(source);
-    let args = args.iter().copied().map(Object::Int).collect();
-    match execute(&module, args)? {
-        Object::Int(value) => Ok(value),
-        other => Err(format!("预期 Int 返回值，实际 {}", other.kind())),
-    }
-}
-
-pub fn tree_return(source: &str, args: &[i64]) -> Object {
-    let args: Vec<String> = args.iter().map(|value| value.to_string()).collect();
-    tree_return_with_args(source, &args)
-}
-
-pub fn tree_return_with_args(source: &str, args: &[String]) -> Object {
-    let args = args.join(", ");
-    let source = format!("{source}\nf({args})\n");
-    let (program, errors) = fan_parser::parse_program(&source);
-    assert!(errors.is_empty(), "参考源码解析失败：{errors:?}");
-    fan_eval::run_program(&program).expect("tree 参考执行应成功")
-}
-
 pub fn assert_i64_parity(source: &str, args: &[i64]) -> i64 {
-    let mir = execute_i64(source, args).expect("MIR 执行应成功");
-    let tree = tree_return(source, args);
-    let Object::Int(tree) = tree else {
-        panic!("tree 应返回 Int，实际 {tree:?}");
+    let values: Vec<Object> = args.iter().copied().map(Object::Int).collect();
+    let result = assert_object_parity(source, &values);
+    let Object::Int(value) = result else {
+        panic!("四方对拍应返回 Int，实际 {result:?}");
     };
-    assert_eq!(mir, tree, "MIR 与 tree 返回值不一致\n源码：{source}");
+    value
+}
+
+/// 对同一源码和参数比较 MIR、tree、AST VM 与 HIR VM 的成功返回值。
+/// 参数以源码字面量形式传给参考程序，因此当前只用于测试支持的标量。
+pub fn assert_object_parity(source: &str, args: &[Object]) -> Object {
+    let module = lower_source(source);
+    let mir = execute(&module, args.to_vec())
+        .unwrap_or_else(|error| panic!("MIR 执行失败：{error}\n源码：{source}"));
+    let arg_source = args
+        .iter()
+        .map(object_source_literal)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reference_source = format!("{source}\nf({arg_source})\n");
+
+    let tree = tree_return(&reference_source);
+    let ast_vm = vm_return(&reference_source, VmCodegen::Ast);
+    let hir_vm = vm_return(&reference_source, VmCodegen::Hir);
+
+    for (engine, other) in [("tree", &tree), ("AST VM", &ast_vm), ("HIR VM", &hir_vm)] {
+        assert_eq!(
+            &mir, other,
+            "MIR 与 {engine} 返回值不一致\n源码：{source}\n参数：{args:?}"
+        );
+    }
     mir
+}
+
+fn tree_return(reference_source: &str) -> Object {
+    let (program, errors) = fan_parser::parse_program(reference_source);
+    assert!(
+        errors.is_empty(),
+        "tree 参考源码解析失败：{errors:?}\n源码：{reference_source}"
+    );
+    fan_eval::run_program(&program)
+        .unwrap_or_else(|error| panic!("tree 参考执行失败：{error}\n源码：{reference_source}"))
+}
+
+fn vm_return(reference_source: &str, codegen: VmCodegen) -> Object {
+    let (program, errors) = fan_parser::parse_program(reference_source);
+    assert!(
+        errors.is_empty(),
+        "{codegen:?} VM 参考源码解析失败：{errors:?}\n源码：{reference_source}"
+    );
+    let chunk = compile_program_for_vm(&program, codegen).unwrap_or_else(|error| {
+        panic!("{codegen:?} VM 编译失败：{error}\n源码：{reference_source}")
+    });
+    let runtime = Rc::new(RefCell::new(fan_object::Runtime::new()));
+    fan_eval::register_builtins(&mut runtime.borrow_mut());
+    let mut vm = fan_vm::Vm::new(&chunk, runtime);
+    vm.run().unwrap_or_else(|error| {
+        panic!("{codegen:?} VM 执行失败：{error}\n源码：{reference_source}")
+    })
+}
+
+fn object_source_literal(value: &Object) -> String {
+    match value {
+        Object::Int(value) => value.to_string(),
+        Object::Float(value) => value.to_string(),
+        Object::Bool(true) => "真".to_string(),
+        Object::Bool(false) => "假".to_string(),
+        Object::Nil => "空".to_string(),
+        other => panic!("参考调用暂不支持将 {other:?} 转为源码字面量"),
+    }
 }
 
 fn tick(steps: &mut usize, block: MirBlockId) -> Result<(), String> {

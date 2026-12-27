@@ -18,3 +18,5 @@ fan-hir = { workspace = true }
 fan-parser = { workspace = true }
 fan-object = { workspace = true }
 fan-eval = { workspace = true }
+fan-code = { workspace = true }
+fan-vm = { workspace = true }

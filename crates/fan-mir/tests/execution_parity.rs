@@ -5,7 +5,7 @@ use fan_mir::MirInstructionKind;
 use support::*;
 
 #[test]
-fn 算术声明赋值和短路值与tree一致() {
+fn 算术声明赋值和短路值与三种参考引擎一致() {
     let source = "\
 定义 函数 f(任意 x)
     变量 y = x 加 2 乘 3
@@ -25,14 +25,8 @@ fn 算术声明赋值和短路值与tree一致() {
 结束
 ";
     for (x, y, expected) in [(true, true, 1), (true, false, 0), (false, true, 0)] {
-        let module = lower_source(source);
-        let args = vec![Object::Bool(x), Object::Bool(y)];
-        let mir = execute(&module, args).unwrap();
-        let fan_bool = |value| if value { "真" } else { "假" };
-        let tree =
-            tree_return_with_args(source, &[fan_bool(x).to_string(), fan_bool(y).to_string()]);
-        assert_eq!(mir, tree);
-        assert_eq!(mir, Object::Int(expected));
+        let result = assert_object_parity(source, &[Object::Bool(x), Object::Bool(y)]);
+        assert_eq!(result, Object::Int(expected));
     }
 }
 
@@ -75,14 +69,15 @@ fn 条件分支和提前返回不执行后续continuation() {
     返回 0
 结束
 ";
-    let module = lower_source(empty_return);
-    assert_eq!(execute(&module, vec![Object::Int(1)]).unwrap(), Object::Nil);
-    assert_eq!(tree_return(empty_return, &[1]), Object::Nil);
+    assert_eq!(
+        assert_object_parity(empty_return, &[Object::Int(1)]),
+        Object::Nil
+    );
     assert_eq!(assert_i64_parity(empty_return, &[0]), 0);
 }
 
 #[test]
-fn while和repeat的实际循环结果与tree一致() {
+fn while和repeat的实际循环结果与三种参考引擎一致() {
     let while_source = "\
 定义 函数 f(任意 n)
     变量 合计 = 0
@@ -147,7 +142,7 @@ fn times继续先递减且break直接退出() {
 }
 
 #[test]
-fn times内提前返回和混合嵌套结果与tree一致() {
+fn times内提前返回和混合嵌套结果与三种参考引擎一致() {
     let source = "\
 定义 函数 f(任意 n)
     重复 n 次
@@ -190,9 +185,8 @@ fn 重复执行不共享状态且外部名字和调用明确失败() {
     返回 y
 结束
 ";
-    let module = lower_source(source);
-    let first = execute(&module, vec![Object::Int(4)]).unwrap();
-    let second = execute(&module, vec![Object::Int(4)]).unwrap();
+    let first = assert_object_parity(source, &[Object::Int(4)]);
+    let second = assert_object_parity(source, &[Object::Int(4)]);
     assert_eq!(first, second);
     assert_eq!(first, Object::Int(5));
 
