@@ -1,8 +1,8 @@
 //! 普通顶层函数的 HIR→MIR 降级。
 //!
 //! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat/Times、
-//! Break/Continue、Switch、局部读改写、无 Spread 数组与下标读写、不可重写的同模块根函数直接调用，
-//! 以及身份已验证的显式 NativeAlias 调用；不处理一般动态/外部调用、ForEach、字典/对象、闭包、
+//! Break/Continue、Switch、局部读改写、无 Spread 数组/字典与下标读写、不可重写的同模块根函数直接调用，
+//! 以及身份已验证的显式 NativeAlias 调用；不处理一般动态/外部调用、ForEach、字典 Spread、对象、闭包、
 //! Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
@@ -15,7 +15,7 @@ use fan_hir::{
 };
 
 use crate::model::{
-    MirBlock, MirBlockId, MirConstant, MirFunction, MirFunctionId, MirInstruction,
+    MirBlock, MirBlockId, MirConstant, MirDictEntry, MirFunction, MirFunctionId, MirInstruction,
     MirInstructionKind, MirParam, MirPhiArg, MirTerminator, MirValueId,
 };
 
@@ -965,6 +965,21 @@ impl FunctionLowering<'_> {
                 }
                 Ok(self.emit_result(MirInstructionKind::ArrayLiteral { elements: values }, pos))
             }
+            HirExpr::Dict { pairs, .. } => {
+                let mut entries = Vec::with_capacity(pairs.len());
+                for pair in pairs {
+                    if pair.spread {
+                        return Err(self.error(pos, "含 Spread 的字典字面量尚未支持"));
+                    }
+                    let Some(key) = &pair.key else {
+                        return Err(self.error(pos, "非展开字典对缺少 key 表达式"));
+                    };
+                    let key = self.lower_expr(key)?;
+                    let value = self.lower_expr(&pair.value)?;
+                    entries.push(MirDictEntry { key, value });
+                }
+                Ok(self.emit_result(MirInstructionKind::DictLiteral { entries }, pos))
+            }
             HirExpr::Index { target, index, .. } => {
                 let target = self.lower_expr(target)?;
                 let index = self.lower_expr(index)?;
@@ -1623,6 +1638,15 @@ mod tests {
                         elements
                             .iter()
                             .map(|value| format!("v{}", value.index))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        result.unwrap()
+                    ),
+                    MirInstructionKind::DictLiteral { entries } => format!(
+                        "dict [{}] -> v{}",
+                        entries
+                            .iter()
+                            .map(|entry| format!("v{}:v{}", entry.key.index, entry.value.index))
                             .collect::<Vec<_>>()
                             .join(", "),
                         result.unwrap()
@@ -2863,6 +2887,82 @@ x = 2
     }
 
     #[test]
+    fn 字典按每对key_value顺序降级并验证() {
+        let source = "定义 函数 f(任意 k)\n返回 {\"a\": 1, k: 2 加 3, 真: [4]}\n结束\n";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let block = &function.blocks[0];
+        let dict_position = block
+            .instructions
+            .iter()
+            .position(|instruction| {
+                matches!(instruction.kind, MirInstructionKind::DictLiteral { .. })
+            })
+            .unwrap();
+        let dict = &block.instructions[dict_position];
+        let MirInstructionKind::DictLiteral { entries } = &dict.kind else {
+            unreachable!()
+        };
+        assert_eq!(entries.len(), 3);
+        assert!(dict.result.is_some());
+        let mut previous = None;
+        for entry in entries {
+            for value in [entry.key, entry.value] {
+                let position = block
+                    .instructions
+                    .iter()
+                    .position(|instruction| instruction.result == Some(value))
+                    .unwrap();
+                assert!(position < dict_position);
+                if let Some(previous) = previous {
+                    assert!(previous < position, "key/value 必须按源码顺序定义");
+                }
+                previous = Some(position);
+            }
+        }
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+
+        let source = "定义 函数 f()\n返回 {}\n结束\n";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        assert!(function.blocks[0].instructions.iter().any(|instruction| {
+            matches!(
+                &instruction.kind,
+                MirInstructionKind::DictLiteral { entries } if entries.is_empty()
+            )
+        }));
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn 字典spread和缺失key明确拒绝() {
+        let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n返回 {\"a\": 1}\n结束\n");
+        {
+            let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
+                unreachable!()
+            };
+            let HirExpr::Dict { pairs, .. } = &mut values[0] else {
+                unreachable!()
+            };
+            pairs[0].key = None;
+            pairs[0].spread = true;
+        }
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("Spread"), "{error}");
+
+        let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        let HirExpr::Dict { pairs, .. } = &mut values[0] else {
+            unreachable!()
+        };
+        pairs[0].spread = false;
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("缺少 key"), "{error}");
+    }
+
+    #[test]
     fn 数组spread和下标读改写明确拒绝() {
         let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n返回 [1, 2]\n结束\n");
         let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
@@ -3658,8 +3758,8 @@ x = 2
                 "调用分类为 RuntimeFallback",
             ),
             (
-                "定义 函数 f(任意 x)\n返回 {\"a\": 1}\n结束\n",
-                "尚未支持表达式：Dict",
+                "定义 函数 f(任意 x)\n返回 x[0:1]\n结束\n",
+                "尚未支持表达式：Slice",
             ),
             (
                 "定义 函数 f(任意 x)\n遍历 x 中的 项\nx = 1\n结束\n结束\n",

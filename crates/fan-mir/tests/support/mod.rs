@@ -465,15 +465,35 @@ fn execute_instruction(
                 .collect::<Result<Vec<_>, _>>()?;
             values.insert(result, Object::Array(fan_object::FanArray::new(elements)));
         }
+        MirInstructionKind::DictLiteral { entries } => {
+            let result = instruction.result.unwrap();
+            let mut dict = fan_object::FanDict::new();
+            for entry in entries {
+                let key = read_value(values, entry.key)?;
+                if !key.is_dict_key() {
+                    return Err(format!("不支持的字典键类型 {}：{pos:?}", key.kind()));
+                }
+                let value = read_value(values, entry.value)?;
+                dict.set(key, value);
+            }
+            values.insert(result, Object::Dict(dict));
+        }
         MirInstructionKind::IndexGet { target, index } => {
             let result = instruction.result.unwrap();
             let target = read_value(values, *target)?;
             let index = read_value(values, *index)?;
-            let (array, index) = array_index(&target, &index, pos, "读取")?;
-            let value = array
-                .get(index)
-                .ok_or_else(|| format!("数组下标 {index} 的元素不存在：{pos:?}"))?;
-            values.insert(result, value);
+            match index_container(&target, &index, pos, "读取")? {
+                IndexedContainer::Array { array, index } => {
+                    let value = array
+                        .get(index)
+                        .ok_or_else(|| format!("数组下标 {index} 的元素不存在：{pos:?}"))?;
+                    values.insert(result, value);
+                }
+                IndexedContainer::Dict(dict) => {
+                    let value = dict.get(&index).unwrap_or(Object::Nil);
+                    values.insert(result, value);
+                }
+            }
         }
         MirInstructionKind::IndexSet {
             target,
@@ -483,8 +503,10 @@ fn execute_instruction(
             let target = read_value(values, *target)?;
             let index = read_value(values, *index)?;
             let value = read_value(values, *value)?;
-            let (array, index) = array_index(&target, &index, pos, "写入")?;
-            array.set(index, value);
+            match index_container(&target, &index, pos, "写入")? {
+                IndexedContainer::Array { array, index } => array.set(index, value),
+                IndexedContainer::Dict(mut dict) => dict.set(index, value),
+            }
         }
         MirInstructionKind::Phi { inputs } => {
             let result = instruction.result.unwrap();
@@ -507,32 +529,54 @@ fn execute_instruction(
     Ok(())
 }
 
-fn array_index(
+enum IndexedContainer {
+    Array {
+        array: fan_object::FanArray,
+        index: usize,
+    },
+    Dict(fan_object::FanDict),
+}
+
+fn index_container(
     target: &Object,
     index: &Object,
     pos: fan_ast::Position,
     operation: &str,
-) -> Result<(fan_object::FanArray, usize), String> {
+) -> Result<IndexedContainer, String> {
     let target = target.unwrap_named();
-    let Object::Array(array) = target else {
-        return Err(format!(
-            "当前测试 MIR 下标{operation}仅支持数组，实际目标为 {}：{pos:?}",
-            target.kind()
-        ));
-    };
-    let Some(index) = index.as_int() else {
-        return Err(format!(
-            "数组下标必须是整数，实际为 {}：{pos:?}",
-            index.kind()
-        ));
-    };
-    let len = array.len();
-    if index < 0 || index as usize >= len {
-        return Err(format!(
-            "数组下标越界：长度 {len}，下标 {index}，{operation}位置 {pos:?}"
-        ));
+    match target {
+        Object::Array(array) => {
+            let Some(index) = index.as_int() else {
+                return Err(format!(
+                    "数组下标必须是整数，实际为 {}：{pos:?}",
+                    index.kind()
+                ));
+            };
+            let len = array.len();
+            if index < 0 || index as usize >= len {
+                return Err(format!(
+                    "数组下标越界：长度 {len}，下标 {index}，{operation}位置 {pos:?}"
+                ));
+            }
+            Ok(IndexedContainer::Array {
+                array: array.clone(),
+                index: index as usize,
+            })
+        }
+        Object::Dict(dict) => {
+            if !index.is_dict_key() {
+                return Err(format!(
+                    "不支持的字典键类型 {}：{operation}位置 {pos:?}",
+                    index.kind()
+                ));
+            }
+            Ok(IndexedContainer::Dict(dict.clone()))
+        }
+        other => Err(format!(
+            "当前测试 MIR 下标{operation}仅支持数组和字典，实际目标为 {}：{pos:?}",
+            other.kind()
+        )),
     }
-    Ok((array.clone(), index as usize))
 }
 
 fn resolved_binding(

@@ -623,6 +623,10 @@ fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
             values
         }
         MirInstructionKind::ArrayLiteral { elements } => elements.clone(),
+        MirInstructionKind::DictLiteral { entries } => entries
+            .iter()
+            .flat_map(|entry| [entry.key, entry.value])
+            .collect(),
         MirInstructionKind::IndexGet { target, index } => vec![*target, *index],
         MirInstructionKind::IndexSet {
             target,
@@ -640,7 +644,7 @@ mod tests {
     use fan_hir::{analyze_bindings, Access, AnalysisModuleId, Resolution};
 
     use super::*;
-    use crate::{MirConstant, MirParam, MirPhiArg};
+    use crate::{MirConstant, MirDictEntry, MirParam, MirPhiArg};
 
     const MODULE: AnalysisModuleId = AnalysisModuleId(7);
     const POS: Position = Position::START;
@@ -1480,6 +1484,113 @@ mod tests {
                     constant(1, 1),
                     constant(2, 20),
                     instruction,
+                ],
+                Some(MirTerminator::Return {
+                    values: vec![value_id(0)],
+                    pos: POS,
+                }),
+            )])]);
+            assert_invalid(&module, "结果 ValueId");
+        }
+    }
+
+    #[test]
+    fn 字典字面量检查每个键值和结果形态() {
+        let valid = instruction(
+            Some(value_id(3)),
+            MirInstructionKind::DictLiteral {
+                entries: vec![
+                    MirDictEntry {
+                        key: value_id(0),
+                        value: value_id(2),
+                    },
+                    MirDictEntry {
+                        key: value_id(1),
+                        value: value_id(0),
+                    },
+                ],
+            },
+        );
+        let module = module_with(vec![function_with(vec![block(
+            0,
+            vec![constant(0, 10), constant(1, 1), constant(2, 20), valid],
+            Some(MirTerminator::Return {
+                values: vec![value_id(3)],
+                pos: POS,
+            }),
+        )])]);
+        validate_module(&module).unwrap();
+
+        let empty = instruction(
+            Some(value_id(3)),
+            MirInstructionKind::DictLiteral { entries: vec![] },
+        );
+        let module = module_with(vec![function_with(vec![block(
+            0,
+            vec![constant(0, 10), empty],
+            Some(MirTerminator::Return {
+                values: vec![value_id(3)],
+                pos: POS,
+            }),
+        )])]);
+        validate_module(&module).unwrap();
+
+        for entries in [
+            vec![MirDictEntry {
+                key: value_id(99),
+                value: value_id(2),
+            }],
+            vec![MirDictEntry {
+                key: value_id(0),
+                value: value_id(99),
+            }],
+            vec![
+                MirDictEntry {
+                    key: value_id(0),
+                    value: value_id(1),
+                },
+                MirDictEntry {
+                    key: value_id(99),
+                    value: value_id(2),
+                },
+            ],
+        ] {
+            let module = module_with(vec![function_with(vec![block(
+                0,
+                vec![
+                    constant(0, 10),
+                    constant(1, 1),
+                    constant(2, 20),
+                    instruction(
+                        Some(value_id(3)),
+                        MirInstructionKind::DictLiteral { entries },
+                    ),
+                ],
+                Some(MirTerminator::Return {
+                    values: vec![value_id(0)],
+                    pos: POS,
+                }),
+            )])]);
+            assert_invalid(&module, "未定义");
+        }
+
+        {
+            let result = None;
+            let module = module_with(vec![function_with(vec![block(
+                0,
+                vec![
+                    constant(0, 10),
+                    constant(1, 1),
+                    constant(2, 20),
+                    instruction(
+                        result,
+                        MirInstructionKind::DictLiteral {
+                            entries: vec![MirDictEntry {
+                                key: value_id(0),
+                                value: value_id(1),
+                            }],
+                        },
+                    ),
                 ],
                 Some(MirTerminator::Return {
                     values: vec![value_id(0)],

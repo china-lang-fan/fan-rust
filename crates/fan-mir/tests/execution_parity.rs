@@ -890,7 +890,7 @@ fn 数组越界非整数下标和非数组目标明确失败() {
         let error = execute(&module, vec![array(), Object::Int(index)]).unwrap_err();
         assert!(error.contains("数组下标越界"), "{error}");
     }
-    let error = execute(&module, vec![array(), Object::Str("0".to_string().into())]).unwrap_err();
+    let error = execute(&module, vec![array(), Object::string("0")]).unwrap_err();
     assert!(error.contains("下标必须是整数"), "{error}");
     let error = execute(&module, vec![Object::Int(1), Object::Int(0)]).unwrap_err();
     assert!(error.contains("仅支持数组"), "{error}");
@@ -908,6 +908,180 @@ fn 数组越界非整数下标和非数组目标明确失败() {
         unreachable!()
     };
     assert_eq!(after.elements()[1], Object::Int(9));
+}
+
+#[test]
+fn 字典字面量重复键缺失键和嵌套结果与参考引擎一致() {
+    let source = "\
+定义 函数 f(任意 k)
+    变量 d = {\"a\": 1, 2: \"二\", 真: 3, \"a\": 4, k: [5]}
+    变量 缺失 = d[\"不存在\"]
+    d[\"缺失\"] = 缺失
+    d[2] = 7
+    d[k] = {\"嵌套\": k}
+    返回 d
+结束
+";
+    for k in [4, 5] {
+        let result = assert_object_parity(source, &[Object::Int(k)]);
+        let Object::Dict(dict) = result else {
+            panic!("应返回字典：{result:?}");
+        };
+        assert_eq!(dict.get(&Object::string("a")), Some(Object::Int(4)));
+        assert_eq!(dict.get(&Object::Int(2)), Some(Object::Int(7)));
+        assert_eq!(dict.get(&Object::Bool(true)), Some(Object::Int(3)));
+        assert_eq!(dict.get(&Object::string("不存在")), None);
+        assert_eq!(dict.get(&Object::string("缺失")), Some(Object::Nil));
+        assert!(matches!(dict.get(&Object::Int(k)), Some(Object::Dict(_))));
+    }
+
+    let empty = "定义 函数 f()\n返回 {}\n结束\n";
+    let Object::Dict(dict) = assert_object_parity(empty, &[]) else {
+        panic!("空字面量应返回字典");
+    };
+    assert!(dict.is_empty());
+
+    let missing = "\
+定义 函数 f()
+    变量 d = {}
+    返回 d[\"无此键\"]
+结束
+";
+    assert_eq!(assert_object_parity(missing, &[]), Object::Nil);
+
+    let nested = "\
+定义 函数 f()
+    变量 d = {\"数组\": [1, 2], \"字典\": {\"内层\": 3}}
+    d[\"数组\"][0] = 10
+    d[\"字典\"][\"内层\"] = 20
+    返回 d
+结束
+";
+    let Object::Dict(dict) = assert_object_parity(nested, &[]) else {
+        panic!("应返回嵌套字典");
+    };
+    let Some(Object::Array(array)) = dict.get(&Object::string("数组")) else {
+        panic!("数组键应存在");
+    };
+    assert_eq!(array.get(0), Some(Object::Int(10)));
+    let Some(Object::Dict(inner)) = dict.get(&Object::string("字典")) else {
+        panic!("字典键应存在");
+    };
+    assert_eq!(inner.get(&Object::string("内层")), Some(Object::Int(20)));
+}
+
+#[test]
+fn 字典别名函数参数循环和重复执行共享写入() {
+    let alias = "\
+定义 函数 f(任意 n)
+    变量 d = {0: 0, 1: 1}
+    变量 e = d
+    修改(e, n, 40 加 n)
+    返回 d[n] 加 e[n]
+结束
+定义 函数 修改(任意 d, 任意 k, 任意 v)
+    d[k] = v
+    返回 d[k]
+结束
+";
+    for n in [0, 1] {
+        assert_eq!(assert_i64_parity(alias, &[n]), 80 + n * 2);
+    }
+
+    let loop_source = "\
+定义 函数 f(任意 n)
+    变量 d = {}
+    变量 i = 0
+    当 i 小于 n 循环
+        d[i] = i 乘 i
+        如果 i 等于 1 那么
+            d[\"one\"] = d[i] 加 10
+        结束
+        i++
+    结束
+    返回 d
+结束
+";
+    let module = lower_source(loop_source);
+    for n in [0, 2, 4] {
+        let result = assert_object_parity(loop_source, &[Object::Int(n)]);
+        let Object::Dict(dict) = &result else {
+            panic!("应返回字典：{result:?}");
+        };
+        for i in 0..n {
+            assert_eq!(dict.get(&Object::Int(i)), Some(Object::Int(i * i)));
+        }
+        if n > 1 {
+            assert_eq!(dict.get(&Object::string("one")), Some(Object::Int(11)));
+        }
+        for _ in 0..2 {
+            assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), result);
+        }
+    }
+}
+
+#[test]
+fn 字典跨递归帧共享且每帧新字面量互不混淆() {
+    let source = "\
+定义 函数 f(任意 n)
+    变量 d = {}
+    变量 合计 = 递归(n, d)
+    返回 合计 加 d[n] 乘 100
+结束
+定义 函数 递归(任意 n, 任意 d)
+    变量 本层 = {\"n\": n}
+    本层[\"n\"] = 本层[\"n\"] 加 1
+    d[n] = n 乘 10
+    如果 n 小于等于 0 那么
+        返回 本层[\"n\"]
+    结束
+    返回 递归(n 减 1, d) 加 本层[\"n\"]
+结束
+";
+    for n in [0, 1, 3, 4] {
+        assert_i64_parity(source, &[n]);
+    }
+}
+
+#[test]
+fn 字典非法键和未支持target明确失败() {
+    let literal = "\
+定义 函数 f()
+    返回 {[1]: 2}
+结束
+";
+    let module = lower_source(literal);
+    let error = execute(&module, vec![]).unwrap_err();
+    assert!(error.contains("不支持的字典键类型"), "{error}");
+
+    let get = "\
+定义 函数 f()
+    变量 d = {}
+    变量 k = [1]
+    返回 d[k]
+结束
+";
+    let error = execute(&lower_source(get), vec![]).unwrap_err();
+    assert!(error.contains("不支持的字典键类型"), "{error}");
+
+    let set = "\
+定义 函数 f()
+    变量 d = {}
+    变量 k = {\"bad\": 1}
+    d[k] = 2
+    返回 d
+结束
+";
+    let error = execute(&lower_source(set), vec![]).unwrap_err();
+    assert!(error.contains("不支持的字典键类型"), "{error}");
+
+    let string_get = "\
+定义 函数 f()
+    返回 \"abc\"[0]
+结束
+";
+    let error = execute(&lower_source(string_get), vec![]).unwrap_err();
+    assert!(error.contains("仅支持数组和字典"), "{error}");
 }
 
 #[test]

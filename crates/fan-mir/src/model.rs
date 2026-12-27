@@ -153,7 +153,11 @@ pub enum MirInstructionKind {
     ArrayLiteral {
         elements: Vec<MirValueId>,
     },
-    /// 从 target 容器读取 index；本项测试执行仅实现数组。
+    /// 按源码顺序构造字典；每个 entry 的键和值均已求值。
+    DictLiteral {
+        entries: Vec<MirDictEntry>,
+    },
+    /// 从 target 容器读取 index；测试执行支持数组和字典。
     IndexGet {
         target: MirValueId,
         index: MirValueId,
@@ -168,6 +172,13 @@ pub enum MirInstructionKind {
     Phi {
         inputs: Vec<MirPhiArg>,
     },
+}
+
+/// 字典字面量中的一对逻辑键值；不保存宿主哈希或键编码。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirDictEntry {
+    pub key: MirValueId,
+    pub value: MirValueId,
 }
 
 /// Phi 的一个直接前驱及其提供的值。
