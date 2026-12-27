@@ -523,6 +523,110 @@ fn switch递归调用保持各帧subject和局部状态隔离() {
 }
 
 #[test]
+fn 局部复合赋值和前后缀update与参考引擎一致() {
+    let compound = "\
+定义 函数 f(任意 x)
+    x += 8
+    x -= 3
+    x *= 2
+    x /= 5
+    返回 x
+结束
+";
+    for (x, expected) in [(0, 2), (4, 3), (17, 8), (-7, 0)] {
+        assert_eq!(assert_i64_parity(compound, &[x]), expected);
+    }
+
+    let updates = "\
+定义 函数 f(任意 x)
+    变量 后缀旧值 = x++
+    变量 前缀新值 = ++x
+    x--
+    --x
+    返回 后缀旧值 乘 1000000 加 前缀新值 乘 10000 加 x
+结束
+";
+    assert_eq!(assert_i64_parity(updates, &[10]), 10_000_000 + 120_000 + 10);
+    assert_eq!(
+        assert_i64_parity(updates, &[-3]),
+        -3_000_000 + (-10_000) - 3
+    );
+
+    let nested = "\
+定义 函数 f(任意 x)
+    x += x++
+    返回 x
+结束
+";
+    for (x, expected) in [(1, 2), (10, 20), (-4, -8), (0, 0)] {
+        assert_eq!(assert_i64_parity(nested, &[x]), expected);
+    }
+
+    let binary = "\
+定义 函数 f(任意 x)
+    变量 旧值 = x++
+    变量 合计 = 旧值 乘 100 加 ++x
+    返回 合计 乘 100 加 x
+结束
+";
+    assert_eq!(assert_i64_parity(binary, &[5]), 50_707);
+    assert_eq!(assert_i64_parity(binary, &[8]), 81_010);
+}
+
+#[test]
+fn 读改写在分支循环和重复执行中保持状态() {
+    let source = "\
+定义 函数 f(任意 n)
+    变量 合计 = 0
+    当 n 大于 0 循环
+        n--
+        判断 n
+        为 3、1 则
+            合计 += 10
+        为 2 则
+            合计 -= 1
+        其他
+            合计++
+        结束
+    结束
+    返回 合计
+结束
+";
+    assert_eq!(assert_i64_parity(source, &[5]), 21);
+    assert_eq!(assert_i64_parity(source, &[1]), 1);
+    assert_eq!(assert_i64_parity(source, &[0]), 0);
+
+    let module = lower_source(source);
+    for _ in 0..2 {
+        assert_eq!(
+            execute(&module, vec![Object::Int(5)]).unwrap(),
+            Object::Int(21)
+        );
+        assert_eq!(
+            execute(&module, vec![Object::Int(1)]).unwrap(),
+            Object::Int(1)
+        );
+    }
+}
+
+#[test]
+fn 读改写在直接递归各帧独立计算() {
+    let source = "\
+定义 函数 f(任意 n)
+    如果 n 小于等于 1 那么
+        返回 n
+    结束
+    变量 本层 = n
+    本层++
+    返回 本层 加 f(n 减 1)
+结束
+";
+    for (n, expected) in [(0, 0), (1, 1), (4, 13), (6, 26)] {
+        assert_eq!(assert_i64_parity(source, &[n]), expected);
+    }
+}
+
+#[test]
 fn 非布尔branch和参数数量错误不panic() {
     let module = lower_source("定义 函数 f(任意 x)\n如果 x 那么\n返回 1\n结束\n返回 0\n结束\n");
     let error = execute(&module, vec![Object::Int(1)]).unwrap_err();

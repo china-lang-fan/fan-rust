@@ -1,7 +1,7 @@
 //! 普通顶层函数的 HIR→MIR 降级。
 //!
 //! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat/Times、
-//! Break/Continue、Switch，以及不可重写的同模块根函数直接调用；不处理动态/外部调用、
+//! Break/Continue、Switch、局部读改写，以及不可重写的同模块根函数直接调用；不处理动态/外部调用、
 //! ForEach、容器、闭包、Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
@@ -754,6 +754,41 @@ impl FunctionLowering<'_> {
                 );
                 Ok(())
             }
+            HirStmt::CompoundAssign {
+                target,
+                op,
+                value,
+                pos,
+            } => {
+                if !matches!(op.as_str(), "加" | "减" | "乘" | "除") {
+                    return Err(self.error(*pos, format!("未知复合赋值运算符：{op}")));
+                }
+                let reference = self.local_rmw_reference(target, *pos)?;
+                let reference_id = reference.id;
+                let old = self.emit_result(
+                    MirInstructionKind::Load {
+                        reference: reference_id,
+                    },
+                    *pos,
+                );
+                let right = self.lower_expr(value)?;
+                let computed = self.emit_result(
+                    MirInstructionKind::Binary {
+                        op: op.clone(),
+                        left: old,
+                        right,
+                    },
+                    *pos,
+                );
+                self.emit_void(
+                    MirInstructionKind::Store {
+                        reference: reference_id,
+                        value: computed,
+                    },
+                    *pos,
+                );
+                Ok(())
+            }
             HirStmt::ImplicitAssign { name, value, pos } => {
                 let initial = self.lower_expr(value)?;
                 let reference = self.find_reference(name, *pos, Access::Write)?;
@@ -901,6 +936,38 @@ impl FunctionLowering<'_> {
                     pos,
                 ))
             }
+            HirExpr::Update {
+                target, op, prefix, ..
+            } => {
+                if !matches!(op.as_str(), "加" | "减") {
+                    return Err(self.error(pos, format!("未知自增自减运算符：{op}")));
+                }
+                let reference = self.local_rmw_reference(target, pos)?;
+                let reference_id = reference.id;
+                let old = self.emit_result(
+                    MirInstructionKind::Load {
+                        reference: reference_id,
+                    },
+                    pos,
+                );
+                let one = self.emit_result(MirInstructionKind::Constant(MirConstant::Int(1)), pos);
+                let new = self.emit_result(
+                    MirInstructionKind::Binary {
+                        op: op.clone(),
+                        left: old,
+                        right: one,
+                    },
+                    pos,
+                );
+                self.emit_void(
+                    MirInstructionKind::Store {
+                        reference: reference_id,
+                        value: new,
+                    },
+                    pos,
+                );
+                Ok(if *prefix { new } else { old })
+            }
             HirExpr::Binary {
                 op, left, right, ..
             } => {
@@ -923,6 +990,51 @@ impl FunctionLowering<'_> {
                 format!("当前 MIR 降级尚未支持表达式：{}", expr_kind(other)),
             )),
         }
+    }
+
+    fn local_rmw_reference(
+        &self,
+        target: &HirExpr,
+        pos: Position,
+    ) -> MirLowerResult<&NameReference> {
+        let HirExpr::Ident { name, .. } = target else {
+            return Err(self.error(
+                target.pos(),
+                "读改写目前只支持当前函数内的参数或局部标识符，不支持成员、下标或其他目标",
+            ));
+        };
+        let reference = self.find_reference(name, pos, Access::ReadWrite)?;
+        let Resolution::Resolved {
+            binding,
+            captured: false,
+            ..
+        } = &reference.resolution
+        else {
+            return Err(self.error(
+                pos,
+                format!("{name} 的读改写不是当前函数内的普通局部绑定，拒绝降级"),
+            ));
+        };
+        let binding_record = self
+            .analysis
+            .binding(*binding)
+            .ok_or_else(|| self.error(pos, format!("{name} 的读改写绑定 {binding:?} 不存在")))?;
+        if binding_record.root
+            || !matches!(
+                binding_record.kind,
+                BindingKind::Parameter | BindingKind::Local
+            )
+        {
+            return Err(self.error(
+                pos,
+                format!(
+                    "{name} 的绑定种类为 {:?}，读改写仅支持 Parameter/Local",
+                    binding_record.kind
+                ),
+            ));
+        }
+        self.reference_resolution(reference)?;
+        Ok(reference)
     }
 
     fn find_call_reference(&self, name: &str, pos: Position) -> MirLowerResult<&NameReference> {
@@ -2785,6 +2897,276 @@ x = 2
         branches.swap(0, 1);
         let error = lower_first(&program, &analysis).unwrap_err().to_string();
         assert!(error.contains("Default 必须唯一"), "{error}");
+    }
+
+    #[test]
+    fn 局部复合赋值和update复用引用并区分前缀后缀值() {
+        let source = "\
+定义 函数 f(任意 x)
+    变量 a = x
+    a += 2
+    a -= 1
+    a *= 3
+    a /= 2
+    变量 旧值 = a++
+    变量 新值 = ++a
+    返回 旧值 加 新值
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let instructions: Vec<_> = function.blocks[0].instructions.iter().collect();
+        let by_value: std::collections::HashMap<_, _> = instructions
+            .iter()
+            .filter_map(|instruction| instruction.result.map(|value| (value, instruction)))
+            .collect();
+
+        let mut operations = Vec::new();
+        for instruction in &instructions {
+            let MirInstructionKind::Store { reference, value } = &instruction.kind else {
+                continue;
+            };
+            let MirInstructionKind::Binary { op, left, .. } = &by_value[value].kind else {
+                panic!("Store 的值应来自 Binary：{function:#?}");
+            };
+            let MirInstructionKind::Load {
+                reference: load_reference,
+            } = &by_value[left].kind
+            else {
+                panic!("Binary 左值应来自旧值 Load：{function:#?}");
+            };
+            assert_eq!(reference, load_reference, "读写必须使用同一 ReferenceId");
+            operations.push(op.as_str());
+        }
+        assert_eq!(operations, vec!["加", "减", "乘", "除", "加", "加"]);
+
+        let declaration_initial = |name: &str| {
+            let declaration = analysis
+                .declarations
+                .iter()
+                .find(|declaration| declaration.name == name)
+                .unwrap();
+            let declare = instructions
+                .iter()
+                .find(|instruction| {
+                    matches!(
+                        &instruction.kind,
+                        MirInstructionKind::Declare { declaration: id, .. }
+                            if id == &declaration.id
+                    )
+                })
+                .unwrap();
+            let MirInstructionKind::Declare { value, .. } = &declare.kind else {
+                unreachable!()
+            };
+            *value
+        };
+
+        let old = declaration_initial("旧值");
+        let MirInstructionKind::Load { .. } = &by_value[&old].kind else {
+            panic!("后缀结果必须直接使用旧值 Load：{function:#?}");
+        };
+        let new = declaration_initial("新值");
+        let MirInstructionKind::Binary { left, right, .. } = &by_value[&new].kind else {
+            panic!("前缀结果必须使用新值 Binary：{function:#?}");
+        };
+        let MirInstructionKind::Load { .. } = &by_value[left].kind else {
+            panic!("前缀 Update 应读取执行前的当前值：{function:#?}");
+        };
+        let MirInstructionKind::Constant(MirConstant::Int(1)) = &by_value[right].kind else {
+            panic!("Update 右操作数应为 1：{function:#?}");
+        };
+
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn 嵌套update保持外层旧值和内层写回顺序() {
+        let source = "\
+定义 函数 f(任意 x)
+    x += x++
+    返回 x
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let instructions = &function.blocks[0].instructions;
+        assert_eq!(
+            instructions.len(),
+            8,
+            "外层 Load/内层 Load/Const/Binary/Store/外层 Binary/Store/Return Load：{function:#?}"
+        );
+
+        let MirInstructionKind::Load {
+            reference: outer_reference,
+        } = &instructions[0].kind
+        else {
+            panic!("第一条应读取外层旧值：{function:#?}");
+        };
+        let outer_old = instructions[0].result.unwrap();
+        let MirInstructionKind::Load {
+            reference: inner_load_reference,
+        } = &instructions[1].kind
+        else {
+            panic!("右值 Update 应在外部旧值 Load 后再次读取：{function:#?}");
+        };
+        let inner_load_reference = *inner_load_reference;
+        let inner_old = instructions[1].result.unwrap();
+        let one = instructions[2].result.unwrap();
+        assert!(matches!(
+            instructions[2].kind,
+            MirInstructionKind::Constant(MirConstant::Int(1))
+        ));
+        let inner_new = instructions[3].result.unwrap();
+        let MirInstructionKind::Binary {
+            op: inner_op,
+            left: inner_left,
+            right: inner_right,
+        } = &instructions[3].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(inner_op, "加");
+        assert_eq!((*inner_left, *inner_right), (inner_old, one));
+        let MirInstructionKind::Store {
+            reference: inner_reference,
+            value: stored,
+        } = &instructions[4].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(inner_reference, &inner_load_reference);
+        assert_eq!(*stored, inner_new);
+
+        let outer_new = instructions[5].result.unwrap();
+        let MirInstructionKind::Binary {
+            op: outer_op,
+            left: outer_left,
+            right: outer_right,
+        } = &instructions[5].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(outer_op, "加");
+        assert_eq!((*outer_left, *outer_right), (outer_old, inner_old));
+        let MirInstructionKind::Store {
+            reference: final_reference,
+            value: final_value,
+        } = &instructions[6].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(final_reference, outer_reference);
+        assert_eq!(*final_value, outer_new);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn 读改写拒绝非法目标运算符和非局部引用() {
+        assert_rejected(
+            "定义 函数 f(任意 x)\n对象.x += 1\n返回 x\n结束\n",
+            "读改写目前只支持",
+        );
+        assert_rejected(
+            "定义 函数 f(任意 x)\n返回 x[0]++\n结束\n",
+            "读改写目前只支持",
+        );
+        assert_rejected(
+            "定义 变量 g = 1\n定义 函数 f()\ng += 1\n返回 g\n结束\n",
+            "g 的读改写",
+        );
+
+        let source = "定义 函数 f(任意 x)\nx += 1\n返回 x\n结束\n";
+        let (mut program, analysis) = fixture(source);
+        let HirStmt::CompoundAssign { op, .. } = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        *op = "模".to_string();
+        assert!(lower_first(&program, &analysis)
+            .unwrap_err()
+            .to_string()
+            .contains("未知复合赋值运算符"));
+
+        let source = "定义 函数 f(任意 x)\n变量 y = x++\n返回 y\n结束\n";
+        let (mut program, analysis) = fixture(source);
+        let HirStmt::Let { value, .. } = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        let HirExpr::Update { op, .. } = value else {
+            unreachable!()
+        };
+        *op = "乘".to_string();
+        assert!(lower_first(&program, &analysis)
+            .unwrap_err()
+            .to_string()
+            .contains("未知自增自减运算符"));
+
+        let mutate_reference = |source: &str, mutate: fn(&mut NameReference)| {
+            let (program, mut analysis) = fixture(source);
+            let reference = analysis
+                .references
+                .iter_mut()
+                .find(|reference| {
+                    matches!(
+                        reference.resolution,
+                        Resolution::Resolved {
+                            access: Access::ReadWrite,
+                            ..
+                        }
+                    )
+                })
+                .expect("应有 ReadWrite 引用");
+            mutate(reference);
+            lower_first(&program, &analysis).unwrap_err().to_string()
+        };
+
+        let error = mutate_reference(source, |reference| {
+            let Resolution::Resolved { captured, .. } = &mut reference.resolution else {
+                unreachable!()
+            };
+            *captured = true;
+        });
+        assert!(error.contains("普通局部绑定"), "{error}");
+
+        let error = mutate_reference(source, |reference| {
+            reference.resolution = Resolution::RuntimeFallback {
+                access: Access::ReadWrite,
+            };
+        });
+        assert!(error.contains("普通局部绑定"), "{error}");
+
+        let (program, mut analysis) = fixture(source);
+        analysis.references.retain(|reference| {
+            !matches!(
+                reference.resolution,
+                Resolution::Resolved {
+                    access: Access::ReadWrite,
+                    ..
+                }
+            )
+        });
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("找不到 x 的 ReadWrite"), "{error}");
+
+        let (program, mut analysis) = fixture(source);
+        let duplicate = analysis
+            .references
+            .iter()
+            .find(|reference| {
+                matches!(
+                    reference.resolution,
+                    Resolution::Resolved {
+                        access: Access::ReadWrite,
+                        ..
+                    }
+                )
+            })
+            .cloned()
+            .unwrap();
+        analysis.references.push(duplicate);
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("匹配多个 ReadWrite"), "{error}");
     }
 
     #[test]
