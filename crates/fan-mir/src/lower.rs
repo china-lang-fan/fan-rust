@@ -1,7 +1,8 @@
 //! 普通顶层函数的 HIR→MIR 降级。
 //!
-//! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat/Times 及
-//! Break/Continue，不处理 ForEach、Switch、调用、容器、闭包、Defer、Spawn 或类型检查。
+//! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat/Times、
+//! Break/Continue，以及不可重写的同模块根函数直接调用；不处理动态/外部调用、
+//! ForEach、Switch、容器、闭包、Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
 use std::fmt;
@@ -124,6 +125,7 @@ pub fn lower_straight_line_function(
     }
 
     let mut lower = FunctionLowering {
+        program,
         analysis,
         function,
         function_index,
@@ -146,6 +148,7 @@ pub fn lower_straight_line_function(
 }
 
 struct FunctionLowering<'a> {
+    program: &'a HirProgram,
     analysis: &'a BindingAnalysis,
     function: &'a HirFunction,
     function_index: usize,
@@ -200,6 +203,14 @@ impl FunctionLowering<'_> {
     }
 
     fn run(&mut self) -> MirLowerResult<MirFunction> {
+        let declaration = self.find_declaration(
+            &self.function.name,
+            self.function.pos,
+            BindingKind::RootFunction,
+        )?;
+        let declaration_id = declaration.id;
+        self.declaration_binding(declaration_id, &self.function.name, self.function.pos)?;
+
         let mut params = Vec::with_capacity(self.function.params.len());
         for param in &self.function.params {
             let declaration =
@@ -230,6 +241,7 @@ impl FunctionLowering<'_> {
 
         Ok(MirFunction {
             id: self.function_id,
+            declaration: declaration_id,
             name: self.function.name.clone(),
             visibility: self.function.visibility,
             params,
@@ -731,9 +743,39 @@ impl FunctionLowering<'_> {
             }
             HirExpr::Ident { name, .. } => {
                 let reference = self.find_reference(name, pos, Access::Read)?;
+                self.reject_root_function_value(reference)?;
                 Ok(self.emit_result(
                     MirInstructionKind::Load {
                         reference: reference.id,
+                    },
+                    pos,
+                ))
+            }
+            HirExpr::Call {
+                name, args, mixfix, ..
+            } => {
+                if mixfix.is_some() {
+                    return Err(self.error(pos, "mixfix 分段调用尚未支持"));
+                }
+                if args.iter().any(|arg| matches!(arg, HirExpr::Spread { .. })) {
+                    return Err(self.error(pos, "展开实参的普通调用尚未支持"));
+                }
+                let reference_id = self.find_call_reference(name, pos)?.id;
+                let reference = self
+                    .analysis
+                    .references
+                    .get(reference_id.index as usize)
+                    .expect("刚验证的 Call 引用应存在");
+                let target = self.direct_call_target(reference)?;
+                let mut call_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    call_args.push(self.lower_expr(arg)?);
+                }
+                Ok(self.emit_result(
+                    MirInstructionKind::Call {
+                        reference: reference_id,
+                        target: Some(target),
+                        args: call_args,
                     },
                     pos,
                 ))
@@ -770,6 +812,155 @@ impl FunctionLowering<'_> {
                 format!("当前 MIR 降级尚未支持表达式：{}", expr_kind(other)),
             )),
         }
+    }
+
+    fn find_call_reference(&self, name: &str, pos: Position) -> MirLowerResult<&NameReference> {
+        let mut candidates = self.analysis.references.iter().filter(|reference| {
+            reference.name == name
+                && reference.pos == pos
+                && matches!(
+                    reference.resolution,
+                    Resolution::Resolved {
+                        access: Access::Call,
+                        ..
+                    } | Resolution::RuntimeFallback {
+                        access: Access::Call
+                    } | Resolution::NativeAlias { .. }
+                        | Resolution::SpecialCall { .. }
+                        | Resolution::ImportedMember { .. }
+                        | Resolution::DynamicMember { .. }
+                )
+        });
+        let reference = candidates.next().ok_or_else(|| {
+            self.error(
+                pos,
+                format!("找不到 {name} 的 Call 名字引用（名字与位置必须唯一匹配）"),
+            )
+        })?;
+        if candidates.next().is_some() {
+            return Err(self.error(
+                pos,
+                format!("{name} 在同一位置匹配多个 Call 引用，拒绝猜测身份"),
+            ));
+        }
+        if reference.id.module != self.analysis.module
+            || self
+                .analysis
+                .references
+                .get(reference.id.index as usize)
+                .filter(|record| record.id == reference.id)
+                .is_none()
+        {
+            return Err(self.error(
+                pos,
+                format!("{name} 的引用 {:?} 与当前分析表不一致", reference.id),
+            ));
+        }
+        Ok(reference)
+    }
+
+    fn reject_root_function_value(&self, reference: &NameReference) -> MirLowerResult<()> {
+        let Resolution::Resolved { binding, .. } = &reference.resolution else {
+            return Ok(());
+        };
+        let Some(declaration) = self.analysis.declaration(
+            self.analysis
+                .binding(*binding)
+                .ok_or_else(|| {
+                    self.error(
+                        reference.pos,
+                        format!("名字引用 {reference:?} 的绑定不存在"),
+                    )
+                })?
+                .declaration,
+        ) else {
+            return Ok(());
+        };
+        if declaration.kind == BindingKind::RootFunction {
+            return Err(self.error(
+                reference.pos,
+                format!(
+                    "{} 是顶层函数；当前只支持直接 Call，不支持把根函数作为普通函数值读取",
+                    reference.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn direct_call_target(&self, reference: &NameReference) -> MirLowerResult<DeclarationId> {
+        let pos = reference.pos;
+        let name = &reference.name;
+        let Resolution::Resolved { binding, .. } = &reference.resolution else {
+            return Err(self.error(
+                pos,
+                format!(
+                    "仅支持同模块根函数直接调用；{name} 的调用分类为 {:?}",
+                    reference.resolution
+                ),
+            ));
+        };
+        self.reference_resolution(reference)?;
+        if binding.module != self.analysis.module {
+            return Err(self.error(pos, format!("{name} 的调用目标属于其他模块")));
+        }
+        let binding_record = self
+            .analysis
+            .binding(*binding)
+            .ok_or_else(|| self.error(pos, format!("{name} 的调用绑定 {binding:?} 不存在")))?;
+        if !binding_record.root {
+            return Err(self.error(
+                pos,
+                format!("{name} 是局部或非根词法捕获的函数值，不能静态绑定到根函数"),
+            ));
+        }
+
+        let declarations: Vec<_> = self
+            .analysis
+            .declarations
+            .iter()
+            .filter(|declaration| declaration.binding == Some(*binding))
+            .collect();
+        if declarations.len() != 1
+            || declarations[0].kind != BindingKind::RootFunction
+            || declarations[0].native_spec.is_some()
+        {
+            return Err(self.error(
+                pos,
+                format!("{name} 的调用绑定不是唯一的非 native 普通根函数声明，拒绝静态绑定"),
+            ));
+        }
+        let target = declarations[0];
+        let function_matches = self
+            .program
+            .functions
+            .iter()
+            .filter(|function| function.name == target.name && function.pos == target.pos)
+            .count();
+        if function_matches != 1 {
+            return Err(self.error(
+                pos,
+                format!("{name} 的目标声明不能唯一对应 HIR 顶层函数，拒绝猜测函数下标"),
+            ));
+        }
+
+        let rewritten = self.analysis.references.iter().any(|candidate| {
+            matches!(
+                &candidate.resolution,
+                Resolution::Resolved {
+                    binding: rewritten,
+                    access: Access::Write | Access::ReadWrite,
+                    ..
+                } if rewritten == binding
+            )
+        });
+        if rewritten {
+            return Err(self.error(
+                pos,
+                format!("{name} 的根函数绑定存在 Write/ReadWrite 引用，可能已被重写，不能直接调用"),
+            ));
+        }
+        Ok(target.id)
     }
 
     fn find_declaration(
@@ -2167,12 +2358,169 @@ x = 2
     }
 
     #[test]
+    fn 直接调用保留目标并支持递归且按源码降低实参() {
+        let source = "\
+定义 函数 g(任意 x, 任意 y)
+    返回 x 加 y
+结束
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        返回 0
+    结束
+    返回 g(n, f(n 减 1))
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_straight_line_function(&program, &analysis, 1, FUNCTION).unwrap();
+        validate_module(&module_with(function.clone(), analysis.clone())).unwrap();
+        let calls: Vec<_> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(|instruction| match &instruction.kind {
+                MirInstructionKind::Call {
+                    reference,
+                    target,
+                    args,
+                } => Some((reference, target, args)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2, "{function:#?}");
+        for (reference, target, args) in calls {
+            let target = target.expect("合格调用应有直接目标");
+            let declaration = analysis.declaration(target).unwrap();
+            assert_eq!(declaration.kind, BindingKind::RootFunction);
+            let Resolution::Resolved {
+                binding,
+                access: Access::Call,
+                ..
+            } = &analysis
+                .references
+                .iter()
+                .find(|record| record.id == *reference)
+                .unwrap()
+                .resolution
+            else {
+                panic!("应为 Resolved Call");
+            };
+            assert_eq!(declaration.binding, Some(*binding));
+            if declaration.name == "g" {
+                assert_eq!(args.len(), 2);
+            } else {
+                assert_eq!(declaration.name, "f");
+                assert_eq!(args.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn 可重写局部和外部调用均明确拒绝() {
+        let cases = [
+            (
+                "定义 函数 f()\n返回 1\n结束\nf = 2\n定义 函数 g()\n返回 f()\n结束\n",
+                "Write/ReadWrite",
+            ),
+            (
+                "定义 函数 f()\n返回 1\n结束\n变量 f = 2\n定义 函数 g()\n返回 f()\n结束\n",
+                "唯一的非 native 普通根函数声明",
+            ),
+            (
+                "定义 函数 f(任意 g)\n返回 g(1)\n结束\n",
+                "局部或非根词法捕获",
+            ),
+            (
+                "定义 原生(\"sqrt\") 函数 平方根(任意 x)\n返回 空\n结束\n定义 函数 f(任意 x)\n返回 平方根(x)\n结束\n",
+                "调用分类为 NativeAlias",
+            ),
+            (
+                "导入 \"工具\" 作为 工具\n定义 函数 f()\n返回 工具.值()\n结束\n",
+                "尚未支持表达式：MethodCall",
+            ),
+            (
+                "定义 函数 f(任意 x)\n返回 打印(x)\n结束\n",
+                "RuntimeFallback",
+            ),
+            (
+                "定义 函数 f()\n返回 f\n结束\n",
+                "只支持直接 Call",
+            ),
+            (
+                "定义 函数 f(任意 x)\n返回 f(x)(1)\n结束\n",
+                "尚未支持表达式：IndirectCall",
+            ),
+        ];
+        for (source, fragment) in cases {
+            let (program, analysis) = fixture(source);
+            let errors: Vec<_> = program
+                .functions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, _)| {
+                    lower_straight_line_function(
+                        &program,
+                        &analysis,
+                        index,
+                        MirFunctionId {
+                            index: index as u32,
+                            ..FUNCTION
+                        },
+                    )
+                    .err()
+                })
+                .map(|error| error.to_string())
+                .collect();
+            assert!(
+                errors.iter().any(|text| text.contains(fragment)),
+                "应在某个函数错误中包含 {fragment:?}：{errors:#?}\n{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn spread和mixfix普通调用在名字解析前明确拒绝() {
+        let (mut program, analysis) = fixture("定义 函数 f()\n返回 f()\n结束\n");
+        let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        let HirExpr::Call { args, .. } = &mut values[0] else {
+            unreachable!()
+        };
+        args.push(HirExpr::Spread {
+            value: Box::new(HirExpr::Int(1, Position::START)),
+            pos: Position::START,
+        });
+        assert!(lower_first(&program, &analysis)
+            .unwrap_err()
+            .to_string()
+            .contains("展开实参"));
+
+        let (mut program, analysis) = fixture("定义 函数 f()\n返回 f()\n结束\n");
+        let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        let HirExpr::Call { mixfix, .. } = &mut values[0] else {
+            unreachable!()
+        };
+        *mixfix = Some(Box::new(fan_hir::HirMixfix {
+            root: "f".to_string(),
+            segments: vec!["f".to_string()],
+            connectors: vec![String::new()],
+            group_sizes: vec![0],
+        }));
+        assert!(lower_first(&program, &analysis)
+            .unwrap_err()
+            .to_string()
+            .contains("mixfix"));
+    }
+
+    #[test]
     fn 不支持的类型运算调用控制流和返回形态均显式失败() {
         let cases = [
             ("定义 函数 f(整数 x)\n返回 x\n结束\n", "类型化参数"),
             (
                 "定义 函数 f(任意 x)\n返回 打印(x)\n结束\n",
-                "尚未支持表达式：Call",
+                "调用分类为 RuntimeFallback",
             ),
             (
                 "定义 函数 f(任意 x)\n返回 x[0]\n结束\n",

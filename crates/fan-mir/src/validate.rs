@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use fan_ast::Position;
-use fan_hir::{BindingId, DeclarationId, ReferenceId};
+use fan_hir::{BindingId, BindingKind, DeclarationId, ReferenceId};
 
 use crate::model::{
     MirBlock, MirBlockId, MirFunction, MirFunctionId, MirInstruction, MirInstructionKind,
@@ -95,6 +95,7 @@ pub fn validate_module(module: &MirModule) -> MirValidationResult<()> {
     }
 
     let mut functions = BTreeSet::new();
+    let mut function_declarations = BTreeSet::new();
     for function in &module.functions {
         if function.id.module != module.module {
             return Err(MirValidationError::new(
@@ -108,6 +109,16 @@ pub fn validate_module(module: &MirModule) -> MirValidationResult<()> {
                 Position::default(),
             ));
         }
+        if !function_declarations.insert(function.declaration) {
+            return Err(MirValidationError::new(
+                format!(
+                    "多个 MIR 函数复用声明 {:?}，无法无歧义定位调用目标",
+                    function.declaration
+                ),
+                function.pos,
+            )
+            .in_function(function.id));
+        }
         validate_function(module, function)?;
     }
     Ok(())
@@ -116,6 +127,7 @@ pub fn validate_module(module: &MirModule) -> MirValidationResult<()> {
 fn validate_function(module: &MirModule, function: &MirFunction) -> MirValidationResult<()> {
     let mut values = BTreeSet::new();
 
+    validate_function_declaration(module, function)?;
     for param in &function.params {
         ensure_value_in_function(function, param.value, Position::default())?;
         if !values.insert(param.value) {
@@ -180,6 +192,21 @@ fn validate_function(module: &MirModule, function: &MirFunction) -> MirValidatio
             if let Some(reference) = instruction_reference(instruction) {
                 validate_reference(module, function, block, instruction.pos, reference)?;
             }
+            if let MirInstructionKind::Call {
+                reference,
+                target: Some(target),
+                ..
+            } = &instruction.kind
+            {
+                validate_call_target(
+                    module,
+                    function,
+                    block,
+                    instruction.pos,
+                    *reference,
+                    *target,
+                )?;
+            }
         }
     }
 
@@ -195,6 +222,100 @@ fn validate_function(module: &MirModule, function: &MirFunction) -> MirValidatio
     }
 
     Ok(())
+}
+
+fn validate_function_declaration(
+    module: &MirModule,
+    function: &MirFunction,
+) -> MirValidationResult<()> {
+    let declaration_id = function.declaration;
+    let error =
+        |message: String| MirValidationError::new(message, function.pos).in_function(function.id);
+    if declaration_id.module != module.module {
+        return Err(error(format!(
+            "函数声明 {declaration_id:?} 不属于模块 {:?}",
+            module.module
+        )));
+    }
+    let declaration = module
+        .bindings
+        .declaration(declaration_id)
+        .filter(|declaration| declaration.id == declaration_id)
+        .ok_or_else(|| error(format!("函数声明 {declaration_id:?} 不存在")))?;
+    if declaration.kind != BindingKind::RootFunction || declaration.name != function.name {
+        return Err(error(format!(
+            "函数声明 {declaration_id:?} 不是名为 {} 的 RootFunction",
+            function.name
+        )));
+    }
+    let binding = declaration
+        .binding
+        .ok_or_else(|| error(format!("函数声明 {declaration_id:?} 没有 BindingId")))?;
+    validate_declaration_binding(
+        module,
+        function,
+        function.pos,
+        declaration_id,
+        binding,
+        "函数声明",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_call_target(
+    module: &MirModule,
+    function: &MirFunction,
+    block: &MirBlock,
+    pos: Position,
+    reference_id: ReferenceId,
+    target: DeclarationId,
+) -> MirValidationResult<()> {
+    let error = |message: String| {
+        MirValidationError::new(message, pos)
+            .in_function(function.id)
+            .in_block(block.id)
+            .with_reference(reference_id)
+    };
+    let reference = module
+        .bindings
+        .references
+        .get(reference_id.index as usize)
+        .filter(|reference| reference.id == reference_id)
+        .ok_or_else(|| error(format!("Call 引用 {reference_id:?} 不存在")))?;
+    let fan_hir::Resolution::Resolved {
+        binding: reference_binding,
+        access: fan_hir::Access::Call,
+        ..
+    } = &reference.resolution
+    else {
+        return Err(error(
+            "带直接 target 的 Call 必须是 Resolved Call 引用".to_string(),
+        ));
+    };
+
+    if target.module != module.module {
+        return Err(error(format!(
+            "Call target {target:?} 不属于模块 {:?}",
+            module.module
+        )));
+    }
+    let declaration = module
+        .bindings
+        .declaration(target)
+        .filter(|declaration| declaration.id == target)
+        .ok_or_else(|| error(format!("Call target {target:?} 不存在")))?;
+    if declaration.kind != BindingKind::RootFunction {
+        return Err(error(format!("Call target {target:?} 不是 RootFunction")));
+    }
+    let target_binding = declaration
+        .binding
+        .ok_or_else(|| error(format!("Call target {target:?} 没有 BindingId")))?;
+    if target_binding != *reference_binding {
+        return Err(error(format!(
+            "Call target {target:?} 的绑定 {target_binding:?} 与引用绑定 {reference_binding:?} 不一致"
+        )));
+    }
+    validate_declaration_binding(module, function, pos, target, target_binding, "Call target")
 }
 
 fn validate_param_binding(
@@ -248,11 +369,16 @@ fn validate_declaration_binding(
             "{label}声明 {declaration_id:?} 未指向绑定 {binding_id:?}"
         )));
     }
-    module
+    let binding_record = module
         .bindings
         .binding(binding_id)
         .filter(|binding| binding.id == binding_id)
         .ok_or_else(|| error(format!("{label}绑定 {binding_id:?} 不存在")))?;
+    if binding_record.declaration != declaration_id {
+        return Err(error(format!(
+            "{label}绑定 {binding_id:?} 未回指声明 {declaration_id:?}"
+        )));
+    }
     Ok(())
 }
 
@@ -568,13 +694,48 @@ mod tests {
         )
     }
 
-    fn module_with(functions: Vec<MirFunction>) -> MirModule {
+    fn module_with(mut functions: Vec<MirFunction>) -> MirModule {
+        let mut bindings = fan_hir::BindingAnalysis {
+            module: MODULE,
+            ..Default::default()
+        };
+        for (index, function) in functions.iter_mut().enumerate() {
+            let declaration = DeclarationId {
+                module: MODULE,
+                index: index as u32,
+            };
+            let binding = BindingId {
+                module: MODULE,
+                index: index as u32,
+            };
+            function.declaration = declaration;
+            bindings.declarations.push(fan_hir::Declaration {
+                id: declaration,
+                name: function.name.clone(),
+                kind: BindingKind::RootFunction,
+                pos: function.pos,
+                scope: None,
+                binding: Some(binding),
+                exported: false,
+                native_spec: None,
+                entry_value: true,
+            });
+            bindings.bindings.push(fan_hir::Binding {
+                id: binding,
+                name: function.name.clone(),
+                kind: BindingKind::RootFunction,
+                declaration,
+                scope: fan_hir::ScopeId {
+                    module: MODULE,
+                    index: 0,
+                },
+                root: true,
+                import_path: None,
+            });
+        }
         MirModule {
             module: MODULE,
-            bindings: fan_hir::BindingAnalysis {
-                module: MODULE,
-                ..Default::default()
-            },
+            bindings,
             functions,
         }
     }
@@ -582,7 +743,11 @@ mod tests {
     fn function_with(blocks: Vec<MirBlock>) -> MirFunction {
         MirFunction {
             id: function_id(),
-            name: "测试".to_string(),
+            declaration: DeclarationId {
+                module: MODULE,
+                index: 0,
+            },
+            name: "f".to_string(),
             visibility: fan_hir::HirVisibility::File,
             params: Vec::new(),
             return_types: Vec::new(),
@@ -603,10 +768,18 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let hir = fan_hir::lower_program(&program).expect("HIR 应降级成功");
         let analysis = analyze_bindings(&hir, MODULE).expect("绑定分析应成功");
+        let declaration = analysis
+            .declarations
+            .iter()
+            .find(|declaration| declaration.kind == BindingKind::RootFunction)
+            .expect("源码应有根函数声明");
+        let mut function = function_with(vec![return_block(0, Vec::new())]);
+        function.declaration = declaration.id;
+        function.name = declaration.name.clone();
         MirModule {
             module: MODULE,
             bindings: analysis,
-            functions: vec![function_with(vec![return_block(0, Vec::new())])],
+            functions: vec![function],
         }
     }
 
@@ -886,6 +1059,120 @@ mod tests {
             pos: POS,
         });
         assert_invalid(&module, "参数绑定");
+    }
+
+    #[test]
+    fn 函数声明和直接call目标的局部一致性被验证() {
+        let source = "\
+定义 函数 f(任意 x)
+返回 g(x)
+结束
+定义 函数 g(任意 x)
+返回 x
+结束
+";
+        let mut base = analyzed_module(source);
+        let reference = base
+            .bindings
+            .references
+            .iter()
+            .find(|reference| {
+                reference.name == "g"
+                    && matches!(
+                        reference.resolution,
+                        Resolution::Resolved {
+                            access: Access::Call,
+                            ..
+                        }
+                    )
+            })
+            .unwrap()
+            .id;
+        let g_declaration = base
+            .bindings
+            .declarations
+            .iter()
+            .find(|declaration| {
+                declaration.name == "g" && declaration.kind == BindingKind::RootFunction
+            })
+            .unwrap()
+            .id;
+        base.functions[0].blocks[0].instructions = vec![
+            constant(0, 7),
+            instruction(
+                Some(value_id(1)),
+                MirInstructionKind::Call {
+                    reference,
+                    target: Some(g_declaration),
+                    args: vec![value_id(0)],
+                },
+            ),
+        ];
+        base.functions[0].blocks[0].terminator = Some(MirTerminator::Return {
+            values: vec![value_id(1)],
+            pos: POS,
+        });
+        validate_module(&base).unwrap();
+
+        let mut wrong_binding = base.clone();
+        let f_declaration = wrong_binding.functions[0].declaration;
+        let MirInstructionKind::Call { target, .. } =
+            &mut wrong_binding.functions[0].blocks[0].instructions[1].kind
+        else {
+            unreachable!()
+        };
+        *target = Some(f_declaration);
+        assert_invalid(&wrong_binding, "与引用绑定");
+
+        let mut missing_target = base.clone();
+        let MirInstructionKind::Call { target, .. } =
+            &mut missing_target.functions[0].blocks[0].instructions[1].kind
+        else {
+            unreachable!()
+        };
+        target.as_mut().unwrap().index = 999;
+        assert_invalid(&missing_target, "Call target");
+        assert_invalid(&missing_target, "不存在");
+
+        let mut cross_module = base.clone();
+        let MirInstructionKind::Call { target, .. } =
+            &mut cross_module.functions[0].blocks[0].instructions[1].kind
+        else {
+            unreachable!()
+        };
+        target.as_mut().unwrap().module = AnalysisModuleId(99);
+        assert_invalid(&cross_module, "不属于模块");
+
+        let mut non_function = base.clone();
+        let parameter = non_function
+            .bindings
+            .declarations
+            .iter()
+            .find(|declaration| declaration.kind == BindingKind::Parameter)
+            .unwrap()
+            .id;
+        let MirInstructionKind::Call { target, .. } =
+            &mut non_function.functions[0].blocks[0].instructions[1].kind
+        else {
+            unreachable!()
+        };
+        *target = Some(parameter);
+        assert_invalid(&non_function, "不是 RootFunction");
+
+        let mut missing_function_declaration = base.clone();
+        missing_function_declaration.functions[0].declaration.index = 999;
+        assert_invalid(&missing_function_declaration, "函数声明");
+        assert_invalid(&missing_function_declaration, "不存在");
+
+        let mut wrong_function_name = base.clone();
+        wrong_function_name.functions[0].declaration = g_declaration;
+        assert_invalid(&wrong_function_name, "RootFunction");
+
+        let mut duplicate_declaration = base;
+        let mut second = duplicate_declaration.functions[0].clone();
+        second.id.index = 1;
+        duplicate_declaration.functions.push(second);
+        assert_invalid(&duplicate_declaration, "复用声明");
     }
 
     #[test]

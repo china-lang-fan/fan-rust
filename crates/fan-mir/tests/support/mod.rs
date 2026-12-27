@@ -1,7 +1,7 @@
-//! 仅用于集成测试的单函数 MIR 执行与 tree/VM 参考辅助。
+//! 仅用于集成测试的 MIR 执行与 tree/VM 参考辅助。
 //!
-//! 这里不是生产 VM：只支持参数和当前调用帧内的局部 BindingId，不支持调用、
-//! 捕获、模块全局或运行时链接。
+//! 这里不是生产 VM：支持同模块直接调用和独立递归帧，不支持捕获、模块全局、
+//! 动态函数值、跨模块调用或运行时链接。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -9,84 +9,154 @@ use std::rc::Rc;
 
 use fan_code::{compile_program_for_vm, VmCodegen};
 use fan_eval::operators;
-use fan_hir::{analyze_bindings, Resolution};
+use fan_hir::{analyze_bindings, DeclarationId, Resolution};
 use fan_mir::{
     lower_straight_line_function, validate_module, AnalysisModuleId, BindingId, MirBlockId,
-    MirConstant, MirFunctionId, MirInstruction, MirInstructionKind, MirModule, MirTerminator,
-    MirValueId,
+    MirConstant, MirFunction, MirFunctionId, MirInstruction, MirInstructionKind, MirModule,
+    MirTerminator, MirValueId,
 };
 pub use fan_object::Object;
 
 pub const MODULE: AnalysisModuleId = AnalysisModuleId(71);
 const MAX_STEPS: usize = 100_000;
+const MAX_CALL_DEPTH: usize = 1_000;
 
 pub fn lower_source(source: &str) -> MirModule {
     let (program, errors) = fan_parser::parse_program(source);
     assert!(errors.is_empty(), "解析失败：{errors:?}\n源码：{source}");
     let hir = fan_hir::lower_program(&program).expect("HIR 应降级成功");
     let analysis = analyze_bindings(&hir, MODULE).expect("绑定分析应成功");
-    let id = MirFunctionId {
-        module: MODULE,
-        index: 0,
-    };
-    let function =
-        lower_straight_line_function(&hir, &analysis, 0, id).expect("测试函数应能降级到 MIR");
+    let mut functions = Vec::with_capacity(hir.functions.len());
+    for (index, _) in hir.functions.iter().enumerate() {
+        let id = MirFunctionId {
+            module: MODULE,
+            index: index as u32,
+        };
+        let function = lower_straight_line_function(&hir, &analysis, index, id)
+            .unwrap_or_else(|error| panic!("测试函数 functions[{index}] 应能降级到 MIR：{error}"));
+        functions.push(function);
+    }
     let module = MirModule {
         module: MODULE,
         bindings: analysis,
-        functions: vec![function],
+        functions,
     };
     validate_module(&module).expect("生成的 MIR 应通过结构验证");
     module
 }
 
+struct Frame {
+    function_index: usize,
+    block_index: usize,
+    instruction_index: usize,
+    previous: Option<MirBlockId>,
+    bindings: HashMap<BindingId, Object>,
+    values: HashMap<MirValueId, Object>,
+    pending_result: Option<MirValueId>,
+}
+
 pub fn execute(module: &MirModule, args: Vec<Object>) -> Result<Object, String> {
+    execute_named(module, None, args)
+}
+
+pub fn execute_named(
+    module: &MirModule,
+    function_name: Option<&str>,
+    args: Vec<Object>,
+) -> Result<Object, String> {
     validate_module(module).map_err(|error| format!("模块结构无效：{error}"))?;
+    let function_index = match function_name {
+        Some(name) => {
+            let mut matches = module
+                .functions
+                .iter()
+                .enumerate()
+                .filter(|(_, function)| function.name == name);
+            let (index, _) = matches
+                .next()
+                .ok_or_else(|| format!("找不到名为 {name} 的测试函数"))?;
+            if matches.next().is_some() {
+                return Err(format!("名为 {name} 的测试函数不唯一，拒绝猜测入口"));
+            }
+            index
+        }
+        None => 0,
+    };
     let function = module
         .functions
-        .first()
+        .get(function_index)
         .ok_or_else(|| "测试模块没有函数".to_string())?;
-    if args.len() != function.params.len() {
-        return Err(format!(
-            "参数数量不符：需要 {}，实际 {}",
-            function.params.len(),
-            args.len()
-        ));
-    }
-
-    let blocks: HashMap<MirBlockId, usize> = function
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(index, block)| (block.id, index))
-        .collect();
-    let mut bindings = HashMap::new();
-    let mut values = HashMap::new();
-    for (param, value) in function.params.iter().zip(args) {
-        bindings.insert(param.binding, value.clone());
-        values.insert(param.value, value);
-    }
-
-    let mut current = function.blocks[0].id;
-    let mut previous = None;
+    check_arity(function, &args)?;
+    let mut frames = vec![make_frame(function_index, function, args)];
     let mut steps = 0usize;
 
     loop {
-        let block_index = *blocks
-            .get(&current)
-            .ok_or_else(|| format!("未知基本块 {current:?}"))?;
+        let frame_index = frames.len() - 1;
+        if frames[frame_index].block_index
+            >= module.functions[frames[frame_index].function_index]
+                .blocks
+                .len()
+        {
+            return Err("当前基本块索引无效".to_string());
+        }
+        let function = &module.functions[frames[frame_index].function_index];
+        let block_index = frames[frame_index].block_index;
         let block = &function.blocks[block_index];
 
-        for instruction in &block.instructions {
+        if frames[frame_index].instruction_index < block.instructions.len() {
+            let instruction_index = frames[frame_index].instruction_index;
+            let instruction = &block.instructions[instruction_index];
+            let current = block.id;
             tick(&mut steps, current)?;
-            execute_instruction(module, instruction, previous, &mut bindings, &mut values)?;
+            frames[frame_index].instruction_index += 1;
+
+            if let MirInstructionKind::Call { target, args, .. } = &instruction.kind {
+                let result = instruction
+                    .result
+                    .ok_or_else(|| format!("Call 缺少结果 ValueId：{:?}", instruction.pos))?;
+                let call_args = args
+                    .iter()
+                    .map(|value| read_value(&frames[frame_index].values, *value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let target = target.ok_or_else(|| {
+                    format!(
+                        "测试执行器不支持未链接/动态 Call（位置 {:?}）",
+                        instruction.pos
+                    )
+                })?;
+                let callee_index = function_index_for_declaration(module, target)?;
+                let callee = &module.functions[callee_index];
+                check_arity(callee, &call_args)
+                    .map_err(|error| format!("调用 {} 时参数无效：{error}", callee.name))?;
+                if frames.len() >= MAX_CALL_DEPTH {
+                    return Err(format!(
+                        "调用深度超过 {MAX_CALL_DEPTH} 层，当前函数 {}，调用位置 {:?}",
+                        callee.name, instruction.pos
+                    ));
+                }
+                frames[frame_index].pending_result = Some(result);
+                frames.push(make_frame(callee_index, callee, call_args));
+                continue;
+            }
+
+            let frame = &mut frames[frame_index];
+            execute_instruction(
+                module,
+                instruction,
+                frame.previous,
+                &mut frame.bindings,
+                &mut frame.values,
+            )?;
+            continue;
         }
 
-        tick(&mut steps, current)?;
+        tick(&mut steps, block.id)?;
+        let frame = &mut frames[frame_index];
         match block.terminator.as_ref() {
             Some(MirTerminator::Jump { target, .. }) => {
-                previous = Some(current);
-                current = *target;
+                frame.previous = Some(block.id);
+                frame.block_index = block_index_for(function, *target)?;
+                frame.instruction_index = 0;
             }
             Some(MirTerminator::Branch {
                 condition,
@@ -94,7 +164,7 @@ pub fn execute(module: &MirModule, args: Vec<Object>) -> Result<Object, String> 
                 else_block,
                 ..
             }) => {
-                let condition = read_value(&values, *condition)?;
+                let condition = read_value(&frame.values, *condition)?;
                 let condition = condition.unwrap_named();
                 let Object::Bool(condition) = condition else {
                     return Err(format!(
@@ -102,8 +172,10 @@ pub fn execute(module: &MirModule, args: Vec<Object>) -> Result<Object, String> 
                         condition.kind()
                     ));
                 };
-                previous = Some(current);
-                current = if condition { *then_block } else { *else_block };
+                frame.previous = Some(block.id);
+                let target = if condition { *then_block } else { *else_block };
+                frame.block_index = block_index_for(function, target)?;
+                frame.instruction_index = 0;
             }
             Some(MirTerminator::Return {
                 values: returned, ..
@@ -114,11 +186,70 @@ pub fn execute(module: &MirModule, args: Vec<Object>) -> Result<Object, String> 
                         returned.len()
                     ));
                 }
-                return read_value(&values, returned[0]);
+                let value = read_value(&frame.values, returned[0])?;
+                if frames.len() == 1 {
+                    return Ok(value);
+                }
+                frames.pop();
+                let caller = frames.last_mut().expect("调用方帧应存在");
+                let result = caller
+                    .pending_result
+                    .take()
+                    .ok_or_else(|| "调用方缺少 Call 结果位置".to_string())?;
+                caller.values.insert(result, value);
             }
-            None => return Err(format!("块 {current:?} 缺少终止符")),
+            None => return Err(format!("块 {:?} 缺少终止符", block.id)),
         }
     }
+}
+
+fn make_frame(function_index: usize, function: &MirFunction, args: Vec<Object>) -> Frame {
+    let mut bindings = HashMap::new();
+    let mut values = HashMap::new();
+    for (param, value) in function.params.iter().zip(args) {
+        bindings.insert(param.binding, value.clone());
+        values.insert(param.value, value);
+    }
+    Frame {
+        function_index,
+        block_index: 0,
+        instruction_index: 0,
+        previous: None,
+        bindings,
+        values,
+        pending_result: None,
+    }
+}
+
+fn check_arity(function: &MirFunction, args: &[Object]) -> Result<(), String> {
+    if args.len() != function.params.len() {
+        return Err(format!(
+            "参数数量不符：函数 {} 需要 {}，实际 {}",
+            function.name,
+            function.params.len(),
+            args.len()
+        ));
+    }
+    Ok(())
+}
+
+fn function_index_for_declaration(
+    module: &MirModule,
+    declaration: DeclarationId,
+) -> Result<usize, String> {
+    module
+        .functions
+        .iter()
+        .position(|function| function.declaration == declaration)
+        .ok_or_else(|| format!("找不到 DeclarationId {declaration:?} 对应的已降级函数"))
+}
+
+fn block_index_for(function: &MirFunction, block: MirBlockId) -> Result<usize, String> {
+    function
+        .blocks
+        .iter()
+        .position(|candidate| candidate.id == block)
+        .ok_or_else(|| format!("未知基本块 {block:?}"))
 }
 
 pub fn assert_i64_parity(source: &str, args: &[i64]) -> i64 {

@@ -69,6 +69,8 @@ pub struct MirModule {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MirFunction {
     pub id: MirFunctionId,
+    /// 对应同一次 E1.1 分析中的普通顶层函数声明；不是函数表下标。
+    pub declaration: DeclarationId,
     pub name: String,
     pub visibility: HirVisibility,
     pub params: Vec<MirParam>,
@@ -138,6 +140,8 @@ pub enum MirInstructionKind {
     /// 普通命名、native、特殊、导入成员或动态分派调用，由 reference 区分。
     Call {
         reference: ReferenceId,
+        /// 可证明唯一且不可重写的同模块普通函数目标；None 表示未链接动态调用。
+        target: Option<DeclarationId>,
         args: Vec<MirValueId>,
     },
     /// 被调用值不是静态命名引用的间接调用。
