@@ -161,7 +161,13 @@ pub enum MirInstructionKind {
     ArrayLen {
         target: MirValueId,
     },
-    /// 从 target 容器读取 index；测试执行支持数组和字典。
+    /// 读取 ForEach 当前位置的首绑定值、首绑定键或第二绑定值。
+    IterGet {
+        target: MirValueId,
+        index: MirValueId,
+        role: MirIterRole,
+    },
+    /// 从 target 容器读取 index；测试执行支持数组、字典和字符串字符。
     IndexGet {
         target: MirValueId,
         index: MirValueId,
@@ -176,6 +182,17 @@ pub enum MirInstructionKind {
     Phi {
         inputs: Vec<MirPhiArg>,
     },
+}
+
+/// ForEach 迭代绑定的逻辑位置；不表示容器的运行时类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MirIterRole {
+    /// 单变量形式的首变量：数组/字符串元素，字典当前值。
+    FirstValue,
+    /// 双变量形式的首变量：数组/字符串元素，字典当前键。
+    FirstKey,
+    /// 可选第二变量：数组/字符串序号，字典当前值。
+    Second,
 }
 
 /// 字典字面量中的一对逻辑键值；不保存宿主哈希或键编码。

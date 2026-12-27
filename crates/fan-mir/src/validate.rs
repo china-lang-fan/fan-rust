@@ -628,6 +628,7 @@ fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
             .flat_map(|entry| [entry.key, entry.value])
             .collect(),
         MirInstructionKind::ArrayLen { target } => vec![*target],
+        MirInstructionKind::IterGet { target, index, .. } => vec![*target, *index],
         MirInstructionKind::IndexGet { target, index } => vec![*target, *index],
         MirInstructionKind::IndexSet {
             target,
@@ -1391,6 +1392,14 @@ mod tests {
                 },
             ),
             instruction(
+                Some(value_id(6)),
+                MirInstructionKind::IterGet {
+                    target: value_id(3),
+                    index: value_id(1),
+                    role: crate::MirIterRole::FirstValue,
+                },
+            ),
+            instruction(
                 Some(value_id(4)),
                 MirInstructionKind::IndexGet {
                     target: value_id(3),
@@ -1424,6 +1433,16 @@ mod tests {
             },
             MirInstructionKind::ArrayLen {
                 target: value_id(99),
+            },
+            MirInstructionKind::IterGet {
+                target: value_id(99),
+                index: value_id(1),
+                role: crate::MirIterRole::FirstKey,
+            },
+            MirInstructionKind::IterGet {
+                target: value_id(0),
+                index: value_id(99),
+                role: crate::MirIterRole::Second,
             },
             MirInstructionKind::IndexGet {
                 target: value_id(99),
@@ -1474,6 +1493,14 @@ mod tests {
                 None,
                 MirInstructionKind::ArrayLen {
                     target: value_id(0),
+                },
+            ),
+            instruction(
+                None,
+                MirInstructionKind::IterGet {
+                    target: value_id(0),
+                    index: value_id(1),
+                    role: crate::MirIterRole::FirstValue,
                 },
             ),
             instruction(

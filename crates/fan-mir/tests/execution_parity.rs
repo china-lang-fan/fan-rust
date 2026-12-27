@@ -1012,15 +1012,244 @@ fn foreach共享数组元素替换和非数组目标明确失败() {
 结束
 ";
     let module = lower_source(generic);
-    for target in [
-        Object::string("abc"),
-        Object::Dict(fan_object::FanDict::new()),
-        Object::Nil,
-        Object::Int(1),
-    ] {
+    for target in [Object::Nil, Object::Int(1)] {
         let error = execute(&module, vec![target]).unwrap_err();
-        assert!(error.contains("ArrayLen/ForEach 仅支持数组"), "{error}");
+        assert!(error.contains("ArrayLen/ForEach"), "{error}");
     }
+}
+
+#[test]
+fn 字符串foreach返回单字符str和序号并与参考引擎一致() {
+    let source = "\
+定义 函数 f(任意 mode)
+    变量 text = \"A凡😀\"
+    如果 mode 等于 3 那么
+        text = \"\"
+    结束
+    变量 singles = \"\"
+    遍历 text 中的 ch
+        如果 mode 等于 1 且 ch 等于 \"凡\" 那么
+            继续
+        结束
+        singles = singles 加 ch
+    结束
+    变量 pairs = []
+    遍历 text 中的 ch i
+        如果 mode 等于 2 且 i 等于 2 那么
+            跳出
+        结束
+        pairs = pairs 加 [[ch, i]]
+    结束
+    返回 [singles, pairs]
+结束
+";
+    for mode in [0, 1, 2, 3] {
+        let result = assert_object_parity(source, &[Object::Int(mode)]);
+        let Object::Array(parts) = result else {
+            panic!("应返回两元素数组：{result:?}");
+        };
+        let parts = parts.elements();
+        let expected_text = match mode {
+            0 | 2 => "A凡😀",
+            1 => "A😀",
+            _ => "",
+        };
+        assert_eq!(parts[0], Object::string(expected_text));
+        let Object::Array(pairs) = &parts[1] else {
+            panic!("pairs 应为数组：{parts:?}");
+        };
+        let pairs = pairs.elements();
+        let expected_len = match mode {
+            0 | 1 => 3,
+            2 => 2,
+            _ => 0,
+        };
+        assert_eq!(pairs.len(), expected_len);
+        for (i, pair) in pairs.into_iter().enumerate() {
+            let Object::Array(pair) = pair else {
+                panic!("每项应为 [ch,i]：{pair:?}");
+            };
+            let pair = pair.elements();
+            assert!(
+                matches!(&pair[0], Object::Str(_)),
+                "首变量必须是 Str：{pair:?}"
+            );
+            assert_eq!(pair[1], Object::Int(i as i64));
+        }
+    }
+
+    let module = lower_source(source);
+    for _ in 0..2 {
+        let result = execute(&module, vec![Object::Int(0)]).unwrap();
+        assert_eq!(result, assert_object_parity(source, &[Object::Int(0)]));
+    }
+
+    let nested = "\
+定义 函数 f()
+    变量 total = 0
+    遍历 [\"a\", \"b\"] 中的 s i
+        遍历 \"xy\" 中的 ch j
+            遍历 {i: i 加 10} 中的 k v
+                total = total 加 i 加 j 加 k 加 v
+            结束
+        结束
+    结束
+    返回 total
+结束
+";
+    assert_eq!(assert_i64_parity(nested, &[]), 48);
+}
+
+#[test]
+fn 字典foreach保持插入顺序并区分单值和键值绑定() {
+    let source = "\
+定义 函数 f(任意 mode)
+    变量 d = {\"a\": 1, 2: 20, 真: 30, \"a\": 4}
+    变量 values = []
+    遍历 d 中的 value
+        values = values 加 [value]
+    结束
+    变量 pairs = []
+    遍历 d 中的 key value
+        如果 mode 等于 1 且 value 等于 20 那么
+            继续
+        结束
+        如果 mode 等于 2 且 value 等于 30 那么
+            跳出
+        结束
+        如果 mode 等于 3 且 value 等于 20 那么
+            返回 [key, value]
+        结束
+        d[key] = value 加 1
+        pairs = pairs 加 [[key, d[key]]]
+    结束
+    返回 [values, pairs, d]
+结束
+";
+    for mode in [0, 1, 2] {
+        let result = assert_object_parity(source, &[Object::Int(mode)]);
+        let Object::Array(parts) = result else {
+            panic!("应返回三元素数组：{result:?}");
+        };
+        let parts = parts.elements();
+        let Object::Array(values) = &parts[0] else {
+            panic!("values 应为数组：{parts:?}");
+        };
+        assert_eq!(
+            values.elements(),
+            vec![Object::Int(4), Object::Int(20), Object::Int(30)]
+        );
+        let Object::Array(pairs) = &parts[1] else {
+            panic!("pairs 应为数组：{parts:?}");
+        };
+        let pairs = pairs.elements();
+        let expected_keys: Vec<Object> = match mode {
+            0 => vec![Object::string("a"), Object::Int(2), Object::Bool(true)],
+            1 => vec![Object::string("a"), Object::Bool(true)],
+            _ => vec![Object::string("a"), Object::Int(2)],
+        };
+        assert_eq!(pairs.len(), expected_keys.len());
+        for (pair, key) in pairs.into_iter().zip(expected_keys) {
+            let Object::Array(pair) = pair else {
+                panic!("每项应为 [key,value]：{pair:?}");
+            };
+            let pair = pair.elements();
+            assert_eq!(pair[0], key);
+        }
+        let Object::Dict(dict) = &parts[2] else {
+            panic!("d 应为字典：{parts:?}");
+        };
+        assert_eq!(dict.get(&Object::string("a")), Some(Object::Int(5)));
+        assert_eq!(
+            dict.get(&Object::Int(2)),
+            Some(Object::Int(if mode == 1 { 20 } else { 21 }))
+        );
+        assert_eq!(
+            dict.get(&Object::Bool(true)),
+            Some(Object::Int(if mode == 0 || mode == 1 { 31 } else { 30 }))
+        );
+    }
+    assert_eq!(
+        assert_object_parity(source, &[Object::Int(3)]),
+        Object::Array(fan_object::FanArray::new(vec![
+            Object::Int(2),
+            Object::Int(20)
+        ]))
+    );
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    变量 d = {\"a\": 1, \"b\": 2}
+    返回 递归(n, d)
+结束
+定义 函数 递归(任意 n, 任意 d)
+    变量 total = 0
+    遍历 d 中的 key value
+        d[key] = value 加 n
+        total = total 加 d[key]
+    结束
+    如果 n 等于 0 那么
+        返回 total
+    结束
+    返回 total 加 递归(n 减 1, d)
+结束
+";
+    for (n, expected) in [(0, 3), (1, 10), (2, 25)] {
+        assert_eq!(assert_i64_parity(recursive, &[n]), expected);
+    }
+
+    let empty = "\
+定义 函数 f()
+    变量 total = 0
+    遍历 {} 中的 key value
+        total = 1
+    结束
+    返回 total
+结束
+";
+    assert_eq!(assert_i64_parity(empty, &[]), 0);
+}
+
+#[test]
+fn foreach非支持目标明确失败且普通字符串下标仍返回字符() {
+    let source = "\
+定义 函数 f(任意 target, 任意 位置)
+    遍历 target 中的 value
+        返回 value
+    结束
+    返回 空
+结束
+";
+    let module = lower_source(source);
+    for target in [Object::Nil, Object::Int(1), Object::Bool(true)] {
+        let error = execute(&module, vec![target, Object::Int(0)]).unwrap_err();
+        assert!(error.contains("ArrayLen/ForEach"), "{error}");
+    }
+
+    let mut invalid = module;
+    let position = invalid.functions[0].params[1].value;
+    let mut changed = 0;
+    for block in &mut invalid.functions[0].blocks {
+        for instruction in &mut block.instructions {
+            if let MirInstructionKind::IterGet { index, .. } = &mut instruction.kind {
+                *index = position;
+                changed += 1;
+            }
+        }
+    }
+    assert_eq!(changed, 1);
+    let array = || Object::Array(fan_object::FanArray::new(vec![Object::Int(10)]));
+    for (index, fragment) in [
+        (Object::Int(-1), "位置越界"),
+        (Object::Int(1), "位置越界"),
+        (Object::string("0"), "位置必须是整数"),
+    ] {
+        let error = execute(&invalid, vec![array(), index]).unwrap_err();
+        assert!(error.contains(fragment), "{error}");
+    }
+
+    let char_index = "定义 函数 f()\n返回 \"凡\"[0]\n结束\n";
+    assert_eq!(assert_object_parity(char_index, &[]), Object::Char('凡'));
 }
 
 #[test]

@@ -12,8 +12,8 @@ use fan_eval::operators;
 use fan_hir::{analyze_bindings, DeclarationId, Resolution};
 use fan_mir::{
     lower_straight_line_function, validate_module, AnalysisModuleId, BindingId, MirBlockId,
-    MirConstant, MirFunction, MirFunctionId, MirInstruction, MirInstructionKind, MirModule,
-    MirTerminator, MirValueId,
+    MirConstant, MirFunction, MirFunctionId, MirInstruction, MirInstructionKind, MirIterRole,
+    MirModule, MirTerminator, MirValueId,
 };
 pub use fan_object::Object;
 
@@ -481,13 +481,75 @@ fn execute_instruction(
         MirInstructionKind::ArrayLen { target } => {
             let result = instruction.result.unwrap();
             let target = read_value(values, *target)?;
-            let Object::Array(array) = target.unwrap_named() else {
+            let len = match target.unwrap_named() {
+                Object::Array(array) => array.len(),
+                Object::Str(text) => text.chars().count(),
+                Object::Dict(dict) => dict.len(),
+                other => {
+                    return Err(format!(
+                        "当前测试 MIR 的 ArrayLen/ForEach 仅支持数组、字符串和字典，实际目标为 {}：{pos:?}",
+                        other.kind()
+                    ));
+                }
+            };
+            values.insert(result, Object::Int(len as i64));
+        }
+        MirInstructionKind::IterGet {
+            target,
+            index,
+            role,
+        } => {
+            let result = instruction.result.unwrap();
+            let target = read_value(values, *target)?;
+            let index = read_value(values, *index)?;
+            let Some(index) = index.as_int() else {
                 return Err(format!(
-                    "当前测试 MIR 的 ArrayLen/ForEach 仅支持数组，实际目标为 {}：{pos:?}",
-                    target.kind()
+                    "ForEach 位置必须是整数，实际为 {}：{pos:?}",
+                    index.kind()
                 ));
             };
-            values.insert(result, Object::Int(array.len() as i64));
+            let value = match target.unwrap_named() {
+                Object::Array(array) => {
+                    let len = array.len();
+                    let position = iteration_position(index, len, pos)?;
+                    match role {
+                        MirIterRole::FirstValue | MirIterRole::FirstKey => {
+                            array.get(position).ok_or_else(|| {
+                                format!("数组遍历位置 {position} 的元素不存在：{pos:?}")
+                            })?
+                        }
+                        MirIterRole::Second => Object::Int(index),
+                    }
+                }
+                Object::Str(text) => {
+                    let chars: Vec<char> = text.chars().collect();
+                    let position = iteration_position(index, chars.len(), pos)?;
+                    match role {
+                        MirIterRole::FirstValue | MirIterRole::FirstKey => {
+                            Object::string(chars[position].to_string())
+                        }
+                        MirIterRole::Second => Object::Int(index),
+                    }
+                }
+                Object::Dict(dict) => {
+                    let keys = dict.keys();
+                    let position = iteration_position(index, keys.len(), pos)?;
+                    let key = keys[position].clone();
+                    match role {
+                        MirIterRole::FirstKey => key,
+                        MirIterRole::FirstValue | MirIterRole::Second => {
+                            dict.get(&key).unwrap_or(Object::Nil)
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "当前测试 MIR 的 IterGet/ForEach 仅支持数组、字符串和字典，实际目标为 {}：{pos:?}",
+                        other.kind()
+                    ));
+                }
+            };
+            values.insert(result, value);
         }
         MirInstructionKind::IndexGet { target, index } => {
             let result = instruction.result.unwrap();
@@ -555,6 +617,15 @@ fn execute_instruction(
         }
     }
     Ok(())
+}
+
+fn iteration_position(index: i64, len: usize, pos: fan_ast::Position) -> Result<usize, String> {
+    if index < 0 || index as usize >= len {
+        return Err(format!(
+            "ForEach 位置越界：长度 {len}，位置 {index}，读取位置 {pos:?}"
+        ));
+    }
+    Ok(index as usize)
 }
 
 enum IndexedContainer {

@@ -1,8 +1,8 @@
 //! 普通顶层函数的 HIR→MIR 降级。
 //!
 //! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat/Times、
-//! Break/Continue、Switch、局部读改写、无 Spread 数组/字典与下标读写、受限数组 ForEach、不可重写的同模块根函数直接调用，
-//! 以及身份已验证的显式 NativeAlias 调用；不处理一般动态/外部调用、字符串/字典 ForEach、字典 Spread、对象、闭包、
+//! Break/Continue、Switch、局部读改写、无 Spread 数组/字典与下标读写、受限数组/字符串/字典 ForEach、不可重写的同模块根函数直接调用，
+//! 以及身份已验证的显式 NativeAlias 调用；不处理一般动态/外部调用、自定义迭代器、字典 Spread、对象、闭包、
 //! Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
@@ -16,7 +16,7 @@ use fan_hir::{
 
 use crate::model::{
     MirBlock, MirBlockId, MirConstant, MirDictEntry, MirFunction, MirFunctionId, MirInstruction,
-    MirInstructionKind, MirParam, MirPhiArg, MirTerminator, MirValueId,
+    MirInstructionKind, MirIterRole, MirParam, MirPhiArg, MirTerminator, MirValueId,
 };
 
 /// HIR→MIR 降级失败；不是运行时未定义名字或类型错误。
@@ -631,9 +631,14 @@ impl FunctionLowering<'_> {
 
         self.switch_to(body_block);
         let item = self.emit_result(
-            MirInstructionKind::IndexGet {
+            MirInstructionKind::IterGet {
                 target: array,
                 index: counter,
+                role: if index.is_some() {
+                    MirIterRole::FirstKey
+                } else {
+                    MirIterRole::FirstValue
+                },
             },
             pos,
         );
@@ -646,11 +651,19 @@ impl FunctionLowering<'_> {
             pos,
         );
         if let Some((declaration, binding)) = index_identity {
+            let second = self.emit_result(
+                MirInstructionKind::IterGet {
+                    target: array,
+                    index: counter,
+                    role: MirIterRole::Second,
+                },
+                pos,
+            );
             self.emit_void(
                 MirInstructionKind::Declare {
                     declaration,
                     binding,
-                    value: counter,
+                    value: second,
                 },
                 pos,
             );
@@ -1788,6 +1801,16 @@ mod tests {
                     MirInstructionKind::ArrayLen { target } => {
                         format!("array-len v{} -> v{}", target.index, result.unwrap())
                     }
+                    MirInstructionKind::IterGet {
+                        target,
+                        index,
+                        role,
+                    } => format!(
+                        "iter-get {role:?} v{} v{} -> v{}",
+                        target.index,
+                        index.index,
+                        result.unwrap()
+                    ),
                     MirInstructionKind::IndexGet { target, index } => format!(
                         "index-get v{} v{} -> v{}",
                         target.index,
@@ -2567,13 +2590,15 @@ x = 2
         assert_eq!(*branch, condition[2].result.unwrap());
 
         let body = &function.blocks[2].instructions;
-        let MirInstructionKind::IndexGet {
+        let MirInstructionKind::IterGet {
             target: item_array,
             index: item_index,
+            role: first_role,
         } = body[0].kind
         else {
-            panic!("body 首条应为 IndexGet：{function:#?}");
+            panic!("body 首条应为 IterGet：{function:#?}");
         };
+        assert_eq!(first_role, MirIterRole::FirstKey);
         assert_eq!(item_array, array);
         assert_eq!(item_index, counter);
         let MirInstructionKind::Declare {
@@ -2589,15 +2614,26 @@ x = 2
         assert_eq!(element.name, "项");
         assert_eq!(element.kind, BindingKind::ForElement);
         assert_eq!(element.binding, Some(element_binding));
+        let MirInstructionKind::IterGet {
+            target: second_array,
+            index: second_index,
+            role: second_role,
+        } = body[2].kind
+        else {
+            panic!("第三条应为 Second IterGet：{function:#?}");
+        };
+        assert_eq!(second_array, array);
+        assert_eq!(second_index, counter);
+        assert_eq!(second_role, MirIterRole::Second);
         let MirInstructionKind::Declare {
             declaration: index_decl,
             binding: index_binding,
             value: index_value,
-        } = body[2].kind
+        } = body[3].kind
         else {
-            panic!("第三条应为序号 Declare：{function:#?}");
+            panic!("第四条应为第二变量 Declare：{function:#?}");
         };
-        assert_eq!(index_value, counter);
+        assert_eq!(index_value, body[2].result.unwrap());
         let index = analysis.declaration(index_decl).unwrap();
         assert_eq!(index.name, "序号");
         assert_eq!(index.kind, BindingKind::ForIndex);
@@ -2612,6 +2648,38 @@ x = 2
         assert_eq!(*left, counter);
         assert_eq!(*right, function.blocks[3].instructions[0].result.unwrap());
         assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn 单变量foreach只发firstvalue且不发second() {
+        let source = "\
+定义 函数 f()
+    变量 合计 = 0
+    遍历 {\"a\": 1, \"b\": 2} 中的 值
+        合计 = 合计 加 值
+    结束
+    返回 合计
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let iterations: Vec<_> = function
+            .blocks
+            .iter()
+            .flat_map(|block| block.instructions.iter())
+            .filter_map(|instruction| match &instruction.kind {
+                MirInstructionKind::IterGet { role, .. } => Some(*role),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(iterations, vec![MirIterRole::FirstValue]);
+        assert!(!function.blocks.iter().any(|block| {
+            block
+                .instructions
+                .iter()
+                .any(|instruction| matches!(instruction.kind, MirInstructionKind::IndexGet { .. }))
+        }));
         validate_module(&module_with(function, analysis)).unwrap();
     }
 
