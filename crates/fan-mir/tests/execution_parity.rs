@@ -893,7 +893,7 @@ fn 数组越界非整数下标和非数组目标明确失败() {
     let error = execute(&module, vec![array(), Object::string("0")]).unwrap_err();
     assert!(error.contains("下标必须是整数"), "{error}");
     let error = execute(&module, vec![Object::Int(1), Object::Int(0)]).unwrap_err();
-    assert!(error.contains("仅支持数组"), "{error}");
+    assert!(error.contains("不支持该下标读取"), "{error}");
 
     let set = "\
 定义 函数 f(任意 a, 任意 i)
@@ -1074,14 +1074,75 @@ fn 字典非法键和未支持target明确失败() {
 ";
     let error = execute(&lower_source(set), vec![]).unwrap_err();
     assert!(error.contains("不支持的字典键类型"), "{error}");
+}
 
-    let string_get = "\
-定义 函数 f()
-    返回 \"abc\"[0]
+#[test]
+fn 字符串按unicode字符读取并与参考引擎一致() {
+    let direct = "\
+定义 函数 f(任意 i)
+    变量 s = \"A凡😀语言\"
+    返回 字符(s, i 加 1)
+结束
+定义 函数 字符(任意 s, 任意 i)
+    返回 s[i]
 结束
 ";
-    let error = execute(&lower_source(string_get), vec![]).unwrap_err();
-    assert!(error.contains("仅支持数组和字典"), "{error}");
+    for (i, expected) in [(-1, 'A'), (0, '凡'), (1, '😀'), (2, '语'), (3, '言')] {
+        assert_eq!(
+            assert_object_parity(direct, &[Object::Int(i)]),
+            Object::Char(expected)
+        );
+    }
+
+    let loop_source = "\
+定义 函数 f(任意 n)
+    变量 s = \"A凡😀语言\"
+    变量 chars = []
+    变量 i = 0
+    当 i 小于 n 循环
+        chars = chars 加 [s[i]]
+        i++
+    结束
+    返回 chars
+结束
+";
+    for n in [0, 2, 5] {
+        let result = assert_object_parity(loop_source, &[Object::Int(n)]);
+        let Object::Array(array) = &result else {
+            panic!("应返回字符数组：{result:?}");
+        };
+        assert_eq!(array.len(), n as usize);
+        let module = lower_source(loop_source);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), result);
+        }
+    }
+}
+
+#[test]
+fn 字符串空串越界非整数和写入明确失败() {
+    let get = "\
+定义 函数 f(任意 s, 任意 i)
+    返回 s[i]
+结束
+";
+    let module = lower_source(get);
+    for (s, i) in [("", 0), ("凡", -1), ("凡", 1), ("😀", 1)] {
+        let error = execute(&module, vec![Object::string(s), Object::Int(i)]).unwrap_err();
+        assert!(error.contains("字符串下标越界"), "{error}");
+    }
+    let error = execute(&module, vec![Object::string("abc"), Object::string("0")]).unwrap_err();
+    assert!(error.contains("字符串下标必须是整数"), "{error}");
+
+    let set = "\
+定义 函数 f()
+    变量 s = \"abc\"
+    s[0] = \"x\"
+    返回 s
+结束
+";
+    let error = execute(&lower_source(set), vec![]).unwrap_err();
+    assert!(error.contains("字符串仅可读取"), "{error}");
 }
 
 #[test]

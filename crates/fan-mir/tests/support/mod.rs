@@ -482,16 +482,33 @@ fn execute_instruction(
             let result = instruction.result.unwrap();
             let target = read_value(values, *target)?;
             let index = read_value(values, *index)?;
-            match index_container(&target, &index, pos, "读取")? {
-                IndexedContainer::Array { array, index } => {
-                    let value = array
-                        .get(index)
-                        .ok_or_else(|| format!("数组下标 {index} 的元素不存在：{pos:?}"))?;
-                    values.insert(result, value);
+            if let Object::Str(text) = target.unwrap_named() {
+                let Some(index) = index.as_int() else {
+                    return Err(format!(
+                        "字符串下标必须是整数，实际为 {}：{pos:?}",
+                        index.kind()
+                    ));
+                };
+                let chars: Vec<char> = text.chars().collect();
+                let len = chars.len();
+                if index < 0 || index as usize >= len {
+                    return Err(format!(
+                        "字符串下标越界：长度 {len}，下标 {index}，读取位置 {pos:?}"
+                    ));
                 }
-                IndexedContainer::Dict(dict) => {
-                    let value = dict.get(&index).unwrap_or(Object::Nil);
-                    values.insert(result, value);
+                values.insert(result, Object::Char(chars[index as usize]));
+            } else {
+                match index_container(&target, &index, pos, "读取")? {
+                    IndexedContainer::Array { array, index } => {
+                        let value = array
+                            .get(index)
+                            .ok_or_else(|| format!("数组下标 {index} 的元素不存在：{pos:?}"))?;
+                        values.insert(result, value);
+                    }
+                    IndexedContainer::Dict(dict) => {
+                        let value = dict.get(&index).unwrap_or(Object::Nil);
+                        values.insert(result, value);
+                    }
                 }
             }
         }
@@ -573,7 +590,7 @@ fn index_container(
             Ok(IndexedContainer::Dict(dict.clone()))
         }
         other => Err(format!(
-            "当前测试 MIR 下标{operation}仅支持数组和字典，实际目标为 {}：{pos:?}",
+            "当前测试 MIR 不支持该下标{operation}：数组和字典可读写，字符串仅可读取；实际目标为 {}：{pos:?}",
             other.kind()
         )),
     }
