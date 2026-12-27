@@ -128,6 +128,17 @@ fn validate_function(module: &MirModule, function: &MirFunction) -> MirValidatio
     let mut values = BTreeSet::new();
 
     validate_function_declaration(module, function)?;
+    if function
+        .params
+        .iter()
+        .enumerate()
+        .any(|(index, param)| param.variadic && index + 1 != function.params.len())
+    {
+        return Err(
+            MirValidationError::new("只有最后一个参数可以设置 variadic", function.pos)
+                .in_function(function.id),
+        );
+    }
     for param in &function.params {
         ensure_value_in_function(function, param.value, Position::default())?;
         if !values.insert(param.value) {
@@ -900,6 +911,34 @@ mod tests {
             ),
         ];
         validate_module(&module).unwrap();
+    }
+
+    #[test]
+    fn 只有末尾参数允许variadic() {
+        let mut module = analyzed_module("定义 函数 f(任意 x)\n返回 x\n结束\n");
+        let binding = module
+            .bindings
+            .declarations
+            .iter()
+            .find(|declaration| {
+                declaration.name == "x" && declaration.kind == BindingKind::Parameter
+            })
+            .unwrap()
+            .binding
+            .unwrap();
+        module.functions[0].params = vec![MirParam {
+            name: "x".to_string(),
+            type_name: String::new(),
+            variadic: true,
+            binding,
+            value: value_id(0),
+            pos: POS,
+        }];
+        validate_module(&module).unwrap();
+
+        let second = module.functions[0].params[0].clone();
+        module.functions[0].params.push(second);
+        assert_invalid(&module, "只有最后一个参数可以设置 variadic");
     }
 
     #[test]

@@ -630,6 +630,93 @@ fn 读改写在直接递归各帧独立计算() {
 }
 
 #[test]
+fn 未类型化variadic收集剩余参数并与参考引擎一致() {
+    let source = "\
+定义 函数 f(任意 n)
+    变量 零个 = g(n)
+    变量 一个 = g(n, n 加 1)
+    变量 多个 = g(n, n 加 1, n 加 2)
+    变量 展开 = g(n, ...[n 加 1, n 加 2], ...[])
+    返回 [零个, 一个, 多个, 展开]
+结束
+定义 函数 g(任意 首项, 任意... 其余)
+    返回 [首项, 其余]
+结束
+";
+    for n in [0, 3, -2] {
+        assert_object_parity(source, &[Object::Int(n)]);
+    }
+
+    let entry = lower_source("定义 函数 f(任意 首项，任意... 其余)\n返回 [首项, 其余]\n结束\n");
+    for args in [
+        vec![Object::Int(1)],
+        vec![Object::Int(1), Object::Int(2)],
+        vec![Object::Int(1), Object::Int(2), Object::Int(3)],
+    ] {
+        assert_object_parity(
+            "定义 函数 f(任意 首项，任意... 其余)\n返回 [首项, 其余]\n结束\n",
+            &args,
+        );
+        let repeated = execute(&entry, args.clone()).unwrap();
+        assert_eq!(execute(&entry, args).unwrap(), repeated);
+    }
+    let error = execute_named(&entry, Some("f"), vec![]).unwrap_err();
+    assert!(error.contains("至少 1"), "{error}");
+
+    let shared = "\
+定义 函数 f()
+    变量 元素 = [1]
+    变量 参数 = [元素]
+    变量 结果 = g(...参数)
+    元素[0] = 9
+    返回 [结果, 参数]
+结束
+定义 函数 g(任意 首项，任意... 其余)
+    返回 [首项, 其余]
+结束
+";
+    assert_object_parity(shared, &[]);
+
+    let control = "\
+定义 函数 f(任意 n)
+    变量 total = 0
+    当 n 大于 0 循环
+        total = total 加 g(n, ...[1, 2])
+        n--
+    结束
+    返回 total
+结束
+定义 函数 g(任意 首项，任意... 其余)
+    变量 total = 首项
+    遍历 其余 中的 x
+        total = total 加 x
+    结束
+    返回 total
+结束
+";
+    for n in [0, 3] {
+        assert_object_parity(control, &[Object::Int(n)]);
+    }
+
+    let recursive = "\
+定义 函数 f(任意 n, 任意... xs)
+    如果 n 小于等于 0 那么
+        返回 [n, xs]
+    结束
+    返回 f(n 减 1, ...xs)
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 4] {
+        let args = vec![Object::Int(n), Object::Int(7), Object::Int(8)];
+        let expected = assert_object_parity(recursive, &args);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, args.clone()).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn 固定函数调用spread与参考引擎一致() {
     let source = "\
 定义 函数 f(任意 n)

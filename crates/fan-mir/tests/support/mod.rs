@@ -291,7 +291,16 @@ pub fn execute_named_with_runtime(
 fn make_frame(function_index: usize, function: &MirFunction, args: Vec<Object>) -> Frame {
     let mut bindings = HashMap::new();
     let mut values = HashMap::new();
-    for (param, value) in function.params.iter().zip(args) {
+    let variadic = function.params.last().is_some_and(|param| param.variadic);
+    let fixed = function.params.len() - usize::from(variadic);
+    for (param, value) in function.params.iter().take(fixed).zip(args.iter().cloned()) {
+        bindings.insert(param.binding, value.clone());
+        values.insert(param.value, value);
+    }
+    if variadic {
+        let rest = args[fixed..].to_vec();
+        let value = Object::array(rest);
+        let param = function.params.last().expect("variadic 参数应存在");
         bindings.insert(param.binding, value.clone());
         values.insert(param.value, value);
     }
@@ -307,11 +316,23 @@ fn make_frame(function_index: usize, function: &MirFunction, args: Vec<Object>) 
 }
 
 fn check_arity(function: &MirFunction, args: &[Object]) -> Result<(), String> {
-    if args.len() != function.params.len() {
+    let variadic = function.params.last().is_some_and(|param| param.variadic);
+    let fixed = function.params.len() - usize::from(variadic);
+    let valid = if variadic {
+        args.len() >= fixed
+    } else {
+        args.len() == function.params.len()
+    };
+    if !valid {
+        let expected = if variadic {
+            format!("至少 {fixed}")
+        } else {
+            function.params.len().to_string()
+        };
         return Err(format!(
             "参数数量不符：函数 {} 需要 {}，实际 {}",
             function.name,
-            function.params.len(),
+            expected,
             args.len()
         ));
     }

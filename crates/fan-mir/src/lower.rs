@@ -110,8 +110,13 @@ pub fn lower_straight_line_function(
     if function.params.iter().any(|param| param.default.is_some()) {
         return reject("默认参数尚未支持");
     }
-    if function.params.iter().any(|param| param.variadic) {
-        return reject("可变参数尚未支持");
+    if function
+        .params
+        .iter()
+        .enumerate()
+        .any(|(index, param)| param.variadic && index + 1 != function.params.len())
+    {
+        return reject("只有最后一个参数可以是可变参数");
     }
     if !function.return_types.is_empty() {
         return reject("返回类型标注的运行时检查尚未纳入 MIR");
@@ -1273,32 +1278,7 @@ impl FunctionLowering<'_> {
                         }
                         None
                     }
-                    _ => {
-                        let target = self.direct_call_target(reference)?;
-                        if has_spread {
-                            let function = self
-                                .program
-                                .functions
-                                .iter()
-                                .find(|function| {
-                                    function.name == reference.name
-                                        && Some(function.pos)
-                                            == self
-                                                .analysis
-                                                .declaration(target)
-                                                .map(|declaration| declaration.pos)
-                                })
-                                .ok_or_else(|| {
-                                    self.error(pos, "展开实参找不到唯一目标 HIR 函数")
-                                })?;
-                            if function.params.iter().any(|param| param.variadic) {
-                                return Err(
-                                    self.error(pos, "variadic 根函数调用的展开实参尚未支持")
-                                );
-                            }
-                        }
-                        Some(target)
-                    }
+                    _ => Some(self.direct_call_target(reference)?),
                 };
                 let mut call_args = Vec::with_capacity(args.len());
                 for arg in args {
@@ -3882,7 +3862,7 @@ x = 2
 定义 函数 f(任意 xs)
     返回 g(0, ...xs, 3, ...[4])
 结束
-定义 函数 g(任意 a, 任意 b, 任意 c, 任意 d)
+定义 函数 g(任意 a, 任意... rest)
     返回 a
 结束
 ";
@@ -3922,12 +3902,29 @@ x = 2
             "NativeAlias 调用的展开实参尚未支持",
         );
         assert_rejected(
-            "定义 函数 f(任意 xs)\n返回 g(...xs)\n结束\n定义 函数 g(任意... values)\n返回 0\n结束\n",
-            "variadic 根函数调用的展开实参尚未支持",
-        );
-        assert_rejected(
             "定义 函数 f(任意 xs)\n返回 未知(...xs)\n结束\n",
             "仅支持同模块根函数直接调用",
+        );
+    }
+
+    #[test]
+    fn 未类型化末尾variadic保留元数据并拒绝畸形签名() {
+        let (mut program, analysis) =
+            fixture("定义 函数 f(任意 首项，任意... 其余)\n返回 其余\n结束\n");
+        let function = lower_first(&program, &analysis).unwrap();
+        assert_eq!(function.params.len(), 2);
+        assert!(!function.params[0].variadic);
+        assert!(function.params[1].variadic);
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis.clone())).unwrap();
+
+        program.functions[0].params[0].variadic = true;
+        let error = lower_first(&program, &analysis).unwrap_err();
+        assert!(error.to_string().contains("只有最后一个参数"), "{error}");
+
+        assert_rejected(
+            "定义 函数 f(整数... 数)\n返回 0\n结束\n",
+            "类型化参数尚未纳入 MIR 运行时检查表示",
         );
     }
 
@@ -5279,13 +5276,6 @@ x = 2
             .unwrap_err()
             .to_string()
             .contains("默认参数"));
-
-        program.functions[0] = original.clone();
-        program.functions[0].params[0].variadic = true;
-        assert!(lower_first(&program, &analysis)
-            .unwrap_err()
-            .to_string()
-            .contains("可变参数"));
 
         program.functions[0] = original.clone();
         program.functions[0].mixfix = Some(fan_hir::HirMixfix {
