@@ -308,19 +308,17 @@ impl FunctionLowering<'_> {
     }
 
     fn lower_return(&mut self, values: &[HirExpr], pos: Position) -> MirLowerResult<()> {
-        match values {
-            [] => {
-                let nil = self.emit_result(MirInstructionKind::Constant(MirConstant::Nil), pos);
-                self.terminate_return(vec![nil], pos);
-                Ok(())
-            }
-            [value] => {
-                let value = self.lower_expr(value)?;
-                self.terminate_return(vec![value], pos);
-                Ok(())
-            }
-            _ => Err(self.error(pos, "多值 Return 尚未支持：多返回值约定仍待设计")),
+        if values.is_empty() {
+            let nil = self.emit_result(MirInstructionKind::Constant(MirConstant::Nil), pos);
+            self.terminate_return(vec![nil], pos);
+            return Ok(());
         }
+        let values = values
+            .iter()
+            .map(|value| self.lower_expr(value))
+            .collect::<MirLowerResult<Vec<_>>>()?;
+        self.terminate_return(values, pos);
+        Ok(())
     }
 
     fn lower_short_circuit(
@@ -4402,7 +4400,70 @@ x = 2
     }
 
     #[test]
-    fn 不支持的类型运算调用控制流和返回形态均显式失败() {
+    fn 各受支持位置的多值return保留全部表达式及顺序() {
+        let cases = [
+            ("定义 函数 f()\n返回 1, 2, 3\n结束\n", vec![3]),
+            (
+                "定义 函数 f(任意 x)\n如果 x 那么\n返回 1, 2\n否则\n返回 3, 4\n结束\n结束\n",
+                vec![2, 2],
+            ),
+            (
+                "定义 函数 f(任意 x)\n当 x 循环\n返回 1, 2, 3\n结束\n结束\n",
+                vec![3],
+            ),
+            (
+                "定义 函数 f(任意 x)\n遍历 x 中的 项\n返回 项, 1\n结束\n结束\n",
+                vec![2],
+            ),
+        ];
+        for (source, expected) in &cases {
+            let (program, analysis) = fixture(source);
+            let function = lower_first(&program, &analysis).unwrap();
+            assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+            let actual: Vec<_> = function
+                .blocks
+                .iter()
+                .filter_map(|block| match &block.terminator {
+                    Some(MirTerminator::Return { values, .. }) if values.len() > 1 => {
+                        Some(values.len())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(actual, *expected, "{function:#?}");
+            validate_module(&module_with(function, analysis)).unwrap();
+        }
+
+        let (program, analysis) = fixture(cases[0].0);
+        let function = lower_first(&program, &analysis).unwrap();
+        let Some(MirTerminator::Return { values, .. }) = &return_blocks(&function)[0].terminator
+        else {
+            unreachable!()
+        };
+        let constants: Vec<_> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(
+                |instruction| match (&instruction.result, &instruction.kind) {
+                    (Some(value), MirInstructionKind::Constant(constant)) => {
+                        Some((*value, constant))
+                    }
+                    _ => None,
+                },
+            )
+            .collect();
+        for (index, value) in values.iter().enumerate() {
+            let (_, constant) = constants
+                .iter()
+                .find(|(candidate, _)| candidate == value)
+                .unwrap();
+            assert!(matches!(constant, MirConstant::Int(value) if *value == index as i64 + 1));
+        }
+    }
+
+    #[test]
+    fn 不支持的类型运算调用和控制流均显式失败() {
         let cases = [
             ("定义 函数 f(整数 x)\n返回 x\n结束\n", "类型化参数"),
             (
@@ -4414,25 +4475,16 @@ x = 2
                 "尚未支持表达式：Slice",
             ),
             (
+                "定义 函数 f()\n变量 a、b = 1, 2\n返回 a\n结束\n",
+                "MultiDecl",
+            ),
+            (
                 "定义 函数 f(任意 x)\n跳出\n结束\n",
                 "跳出 只能出现在 While/Repeat",
             ),
             (
                 "定义 函数 f(任意 x)\n如果 x 那么\n继续\n结束\n结束\n",
                 "继续 只能出现在 While/Repeat",
-            ),
-            ("定义 函数 f(任意 x)\n返回 1, 2\n结束\n", "多值 Return"),
-            (
-                "定义 函数 f(任意 x)\n如果 x 那么\n返回 1, 2\n结束\n结束\n",
-                "多值 Return",
-            ),
-            (
-                "定义 函数 f(任意 x)\n当 x 循环\n返回 1, 2\n结束\n结束\n",
-                "多值 Return",
-            ),
-            (
-                "定义 函数 f(任意 x)\n遍历 x 中的 项\n返回 1, 2\n结束\n结束\n",
-                "多值 Return",
             ),
             (
                 "定义 函数 f(任意 x)\n遍历 x 中的 项\n返回 打印(项)\n结束\n结束\n",

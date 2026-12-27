@@ -237,13 +237,17 @@ pub fn execute_named_with_runtime(
             Some(MirTerminator::Return {
                 values: returned, ..
             }) => {
-                if returned.len() != 1 {
-                    return Err(format!(
-                        "测试执行器只支持单值 Return，实际 {} 个",
-                        returned.len()
-                    ));
+                if returned.is_empty() {
+                    return Err("测试执行器不支持手工构造的空 values Return".to_string());
                 }
-                let value = read_value(&frame.values, returned[0])?;
+                let values = returned
+                    .iter()
+                    .map(|value| read_value(&frame.values, *value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let value = match values.as_slice() {
+                    [value] => value.clone(),
+                    values => Object::tuple(values.to_vec()),
+                };
                 if frames.len() == 1 {
                     return Ok(value);
                 }

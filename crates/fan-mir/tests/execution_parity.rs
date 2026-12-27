@@ -1,7 +1,7 @@
 mod support;
 
 use fan_hir::{Access, Resolution};
-use fan_mir::MirInstructionKind;
+use fan_mir::{MirInstructionKind, MirTerminator};
 use support::*;
 
 #[test]
@@ -624,6 +624,82 @@ fn 读改写在直接递归各帧独立计算() {
     for (n, expected) in [(0, 0), (1, 1), (4, 13), (6, 26)] {
         assert_eq!(assert_i64_parity(source, &[n]), expected);
     }
+}
+
+#[test]
+fn 多值return按顺序收束为tuple并与参考引擎一致() {
+    let source = "定义 函数 f()\n返回 1, \"二\", [3]\n结束\n";
+    let result = assert_object_parity(source, &[]);
+    let Object::Tuple(values) = result else {
+        panic!("多值 Return 应收束为 Tuple：{result:?}");
+    };
+    assert_eq!(values.len(), 3);
+    assert_eq!(values[0], Object::Int(1));
+    assert_eq!(values[1], Object::string("二"));
+    assert_eq!(
+        values[2],
+        Object::Array(fan_object::FanArray::new(vec![Object::Int(3)]))
+    );
+
+    let propagated = "\
+定义 函数 f(任意 n)
+    变量 第一次 = 配对(n)
+    返回 [第一次, 配对(n 加 1)]
+结束
+定义 函数 配对(任意 n)
+    如果 n 大于 0 那么
+        返回 n, n 加 1
+    结束
+    返回 n, n 减 1
+结束
+";
+    for n in [-2, 0, 1, 4] {
+        assert_object_parity(propagated, &[Object::Int(n)]);
+    }
+
+    let control_flow = "\
+定义 函数 f(任意 n)
+    当 n 大于 0 循环
+        n--
+        如果 n 等于 2 那么
+            返回 n, 10
+        结束
+    结束
+    返回 n, 20, 30
+结束
+";
+    assert_object_parity(control_flow, &[Object::Int(5)]);
+    assert_object_parity(control_flow, &[Object::Int(1)]);
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        返回 0, 1
+    结束
+    返回 n, f(n 减 1)
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 4] {
+        let expected = assert_object_parity(recursive, &[Object::Int(n)]);
+        assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), expected);
+        assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), expected);
+    }
+}
+
+#[test]
+fn 手工空返回值列表明确失败() {
+    let mut module = lower_source("定义 函数 f()\n返回 1\n结束\n");
+    let mut found = false;
+    for block in &mut module.functions[0].blocks {
+        if let Some(MirTerminator::Return { values, .. }) = &mut block.terminator {
+            values.clear();
+            found = true;
+        }
+    }
+    assert!(found);
+    let error = execute(&module, vec![]).unwrap_err();
+    assert!(error.contains("Return"), "{error}");
 }
 
 #[test]
