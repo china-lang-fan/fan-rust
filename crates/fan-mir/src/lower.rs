@@ -912,6 +912,45 @@ impl FunctionLowering<'_> {
         Ok(())
     }
 
+    fn lower_multi_assign(
+        &mut self,
+        names: &[String],
+        value: &HirExpr,
+        pos: Position,
+    ) -> MirLowerResult<()> {
+        if names.is_empty() {
+            return Err(self.error(pos, "多目标赋值至少需要一个名字"));
+        }
+        let references = names
+            .iter()
+            .map(|name| Ok(self.find_reference(name, pos, Access::Write)?.id))
+            .collect::<MirLowerResult<Vec<_>>>()?;
+        let HirExpr::Tuple { elements, .. } = value else {
+            return Err(self.error(
+                pos,
+                "MultiAssign 目前仅支持等长显式 Tuple 列表，不支持多值调用/变量解构",
+            ));
+        };
+        if elements.is_empty() || elements.len() != names.len() {
+            return Err(self.error(
+                pos,
+                format!(
+                    "多目标赋值左侧 {} 个名字与右侧 {} 个值数量不等或右侧为空",
+                    names.len(),
+                    elements.len()
+                ),
+            ));
+        }
+        let values = elements
+            .iter()
+            .map(|element| self.lower_expr(element))
+            .collect::<MirLowerResult<Vec<_>>>()?;
+        for (reference, value) in references.into_iter().zip(values) {
+            self.emit_void(MirInstructionKind::Store { reference, value }, pos);
+        }
+        Ok(())
+    }
+
     fn lower_stmt(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
         if self.current_block_terminated() {
             let continuation = self.create_block();
@@ -950,6 +989,10 @@ impl FunctionLowering<'_> {
             }
             HirStmt::MultiDecl { names, value, pos } => {
                 self.lower_multi_decl(names, value, *pos)?;
+                Ok(())
+            }
+            HirStmt::MultiAssign { names, value, pos } => {
+                self.lower_multi_assign(names, value, *pos)?;
                 Ok(())
             }
             HirStmt::Assign { name, value, pos } => {
@@ -4585,6 +4628,72 @@ x = 2
     }
 
     #[test]
+    fn 显式列表多赋值先降低全部右值再按write引用存储() {
+        let source = "\
+定义 函数 f()
+    变量 a = 1
+    变量 b = 2
+    a、b = b, a
+    返回 [a, b]
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let instructions = &function.blocks[0].instructions;
+        let first_store = instructions
+            .iter()
+            .position(|instruction| matches!(instruction.kind, MirInstructionKind::Store { .. }))
+            .unwrap();
+        let stores: Vec<_> = instructions
+            .iter()
+            .filter(|instruction| matches!(instruction.kind, MirInstructionKind::Store { .. }))
+            .collect();
+        assert_eq!(stores.len(), 2, "{function:#?}");
+        let mut names = Vec::new();
+        for store in stores {
+            let MirInstructionKind::Store { reference, value } = &store.kind else {
+                unreachable!()
+            };
+            let reference_record = analysis
+                .references
+                .iter()
+                .find(|record| record.id == *reference)
+                .unwrap();
+            assert_eq!(reference_access(reference_record), Some(Access::Write));
+            names.push(reference_record.name.as_str());
+            let value_position = instructions
+                .iter()
+                .position(|instruction| instruction.result == Some(*value))
+                .unwrap();
+            assert!(value_position < first_store);
+            assert!(matches!(
+                instructions[value_position].kind,
+                MirInstructionKind::Load { .. }
+            ));
+        }
+        assert_eq!(names, vec!["a", "b"]);
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+
+        for (source, fragment) in [
+            (
+                "定义 函数 f()\n变量 a = 0\n变量 b = 0\na、b = 1\n返回 a\n结束\n",
+                "仅支持等长显式 Tuple",
+            ),
+            (
+                "定义 函数 f()\n变量 a = 0\n变量 b = 0\na、b = f()\n返回 a\n结束\n",
+                "不支持多值调用/变量解构",
+            ),
+            (
+                "定义 函数 f()\n变量 a = 0\n变量 b = 0\na、b = 1, 2, 3\n返回 a\n结束\n",
+                "数量不等",
+            ),
+        ] {
+            assert_rejected(source, fragment);
+        }
+    }
+
+    #[test]
     fn 多声明数量结构和身份异常明确拒绝() {
         assert_rejected(
             "定义 函数 f()\n变量 a、b = 1, 2, 3\n返回 a\n结束\n",
@@ -4595,8 +4704,8 @@ x = 2
             "不支持多值调用/变量解构",
         );
         assert_rejected(
-            "定义 函数 f()\n变量 a = 0\n变量 b = 0\na、b = 1, 2\n返回 a\n结束\n",
-            "尚未支持语句：MultiAssign",
+            "定义 函数 f()\n变量 a = 0\n变量 b = 0\na、b = f()\n返回 a\n结束\n",
+            "不支持多值调用/变量解构",
         );
 
         let source = "定义 函数 f()\n变量 a、b = 1, 2\n返回 a\n结束\n";

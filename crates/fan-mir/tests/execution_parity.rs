@@ -707,6 +707,67 @@ fn 显式列表和无初值多声明与参考引擎一致() {
 }
 
 #[test]
+fn 显式列表多赋值在全部右值后写回并与参考引擎一致() {
+    let source = "\
+定义 函数 f(任意 n)
+    变量 a = n
+    变量 b = n 加 1
+    a, b = b, a
+    变量 xs = [a, b]
+    变量 m = {\"a\": a}
+    a、b = 配对(xs), m[\"a\"]
+    xs[0] += a
+    b++
+    返回 [a, b, xs, m]
+结束
+定义 函数 配对(任意 xs)
+    xs[1] = 99
+    返回 xs[0]
+结束
+";
+    for n in [0, 1, 5, -2] {
+        assert_object_parity(source, &[Object::Int(n)]);
+    }
+
+    let control = "\
+定义 函数 f(任意 n)
+    变量 a = 0
+    变量 b = 0
+    当 n 大于 0 循环
+        a, b = b, a 加 n
+        n--
+    结束
+    如果 a 大于 3 那么
+        a、b = b, a
+    结束
+    返回 [a, b]
+结束
+";
+    for n in [0, 1, 3, 5] {
+        assert_object_parity(control, &[Object::Int(n)]);
+    }
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        返回 0
+    结束
+    变量 a = n
+    变量 b = n 加 1
+    a, b = b, a
+    返回 a 加 b 加 f(n 减 1)
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 4] {
+        let expected = assert_object_parity(recursive, &[Object::Int(n)]);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn 多值return按顺序收束为tuple并与参考引擎一致() {
     let source = "定义 函数 f()\n返回 1, \"二\", [3]\n结束\n";
     let result = assert_object_parity(source, &[]);
