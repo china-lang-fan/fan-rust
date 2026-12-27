@@ -627,6 +627,101 @@ fn 读改写在直接递归各帧独立计算() {
 }
 
 #[test]
+fn tuple调用和变量解构与参考引擎一致() {
+    let source = "\
+定义 函数 f(任意 n)
+    变量 a、b = pair(n)
+    变量 t = pair(n 加 1)
+    a、b = t
+    变量 xs、m = nested(n)
+    xs[0]++
+    m[\"n\"] += 5
+    a, b = pair(a 加 b)
+    返回 [a, b, t, xs, m]
+结束
+定义 函数 pair(任意 n)
+    返回 n, n 加 1
+结束
+定义 函数 nested(任意 n)
+    返回 [n], {\"n\": n}
+结束
+";
+    for n in [0, 1, 4, -2] {
+        assert_object_parity(source, &[Object::Int(n)]);
+    }
+
+    let control = "\
+定义 函数 f(任意 n)
+    变量 a = 0
+    变量 b = 0
+    当 n 大于 0 循环
+        a、b = pair(n)
+        n--
+    结束
+    返回 [a, b]
+结束
+定义 函数 pair(任意 n)
+    返回 n, n 加 1
+结束
+";
+    for n in [0, 1, 3] {
+        assert_object_parity(control, &[Object::Int(n)]);
+    }
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        返回 0
+    结束
+    变量 a、b = pair(n)
+    a, b = pair(a 加 b)
+    返回 a 加 b 加 f(n 减 1)
+结束
+定义 函数 pair(任意 n)
+    返回 n, n 加 1
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 4] {
+        let expected = assert_object_parity(recursive, &[Object::Int(n)]);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn tuple解构非tuple和精确长度错误明确失败() {
+    for assign in [false, true] {
+        let statement = if assign {
+            "变量 a = 0\n变量 b = 0\na、b = t\n"
+        } else {
+            "变量 a、b = t\n"
+        };
+        let source = format!("定义 函数 f(任意 t)\n{statement}返回 a\n结束\n");
+        let module = lower_source(&source);
+        for value in [
+            Object::tuple(vec![Object::Int(1)]),
+            Object::tuple(vec![Object::Int(1), Object::Int(2), Object::Int(3)]),
+            Object::Int(1),
+            Object::named(
+                "测试元组",
+                Object::tuple(vec![Object::Int(1), Object::Int(2)]),
+            ),
+        ] {
+            let error = execute(&module, vec![value]).unwrap_err();
+            assert!(error.contains("Tuple"), "{error}");
+        }
+        let result = execute(
+            &module,
+            vec![Object::tuple(vec![Object::Int(7), Object::Int(8)])],
+        )
+        .unwrap();
+        assert_eq!(result, Object::Int(7));
+    }
+}
+
+#[test]
 fn 显式列表和无初值多声明与参考引擎一致() {
     let source = "\
 定义 函数 f(任意 n)

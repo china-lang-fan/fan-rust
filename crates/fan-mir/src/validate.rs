@@ -392,6 +392,7 @@ fn validate_result_shape(
         MirInstructionKind::Store { .. }
             | MirInstructionKind::Declare { .. }
             | MirInstructionKind::IndexSet { .. }
+            | MirInstructionKind::TupleCheckLen { .. }
     );
     let has_result = instruction.result.is_some();
     if expects_result == has_result {
@@ -632,6 +633,8 @@ fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
         MirInstructionKind::ArrayLen { target } => vec![*target],
         MirInstructionKind::IterGet { target, index, .. } => vec![*target, *index],
         MirInstructionKind::IndexGet { target, index } => vec![*target, *index],
+        MirInstructionKind::TupleCheckLen { target, .. }
+        | MirInstructionKind::TupleGet { target, .. } => vec![*target],
         MirInstructionKind::IndexSet {
             target,
             index,
@@ -1430,6 +1433,20 @@ mod tests {
                     value: value_id(2),
                 },
             ),
+            instruction(
+                None,
+                MirInstructionKind::TupleCheckLen {
+                    target: value_id(3),
+                    expected: 2,
+                },
+            ),
+            instruction(
+                Some(value_id(9)),
+                MirInstructionKind::TupleGet {
+                    target: value_id(3),
+                    index: 1,
+                },
+            ),
         ];
         let mut body = values;
         body.extend(valid);
@@ -1499,10 +1516,21 @@ mod tests {
                 index: value_id(1),
                 value: value_id(99),
             },
+            MirInstructionKind::TupleCheckLen {
+                target: value_id(99),
+                expected: 2,
+            },
+            MirInstructionKind::TupleGet {
+                target: value_id(99),
+                index: 0,
+            },
         ];
         for kind in bad_operands {
             let mut body = vec![constant(0, 10), constant(1, 1), constant(2, 20)];
-            let result = if matches!(kind, MirInstructionKind::IndexSet { .. }) {
+            let result = if matches!(
+                kind,
+                MirInstructionKind::IndexSet { .. } | MirInstructionKind::TupleCheckLen { .. }
+            ) {
                 None
             } else {
                 Some(value_id(3))
@@ -1564,6 +1592,20 @@ mod tests {
                     value: value_id(2),
                 },
             ),
+            instruction(
+                Some(value_id(3)),
+                MirInstructionKind::TupleCheckLen {
+                    target: value_id(0),
+                    expected: 2,
+                },
+            ),
+            instruction(
+                None,
+                MirInstructionKind::TupleGet {
+                    target: value_id(0),
+                    index: 0,
+                },
+            ),
         ];
         for instruction in wrong_shapes {
             let module = module_with(vec![function_with(vec![block(
@@ -1581,6 +1623,56 @@ mod tests {
             )])]);
             assert_invalid(&module, "结果 ValueId");
         }
+
+        let foreign = MirValueId {
+            module: MODULE,
+            function: 1,
+            index: 0,
+        };
+        for kind in [
+            MirInstructionKind::TupleCheckLen {
+                target: foreign,
+                expected: 2,
+            },
+            MirInstructionKind::TupleGet {
+                target: foreign,
+                index: 0,
+            },
+        ] {
+            let module = module_with(vec![function_with(vec![block(
+                0,
+                vec![instruction(
+                    if matches!(kind, MirInstructionKind::TupleCheckLen { .. }) {
+                        None
+                    } else {
+                        Some(value_id(3))
+                    },
+                    kind,
+                )],
+                Some(MirTerminator::Return {
+                    values: vec![value_id(0)],
+                    pos: POS,
+                }),
+            )])]);
+            assert_invalid(&module, "不属于函数");
+        }
+
+        let duplicate_get = instruction(
+            Some(value_id(0)),
+            MirInstructionKind::TupleGet {
+                target: value_id(0),
+                index: 0,
+            },
+        );
+        let module = module_with(vec![function_with(vec![block(
+            0,
+            vec![constant(0, 10), duplicate_get],
+            Some(MirTerminator::Return {
+                values: vec![value_id(0)],
+                pos: POS,
+            }),
+        )])]);
+        assert_invalid(&module, "重复定义");
     }
 
     #[test]

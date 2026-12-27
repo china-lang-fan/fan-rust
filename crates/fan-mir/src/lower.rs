@@ -891,12 +891,7 @@ impl FunctionLowering<'_> {
                     .map(|element| self.lower_expr(element))
                     .collect::<MirLowerResult<Vec<_>>>()?
             }
-            _ => {
-                return Err(self.error(
-                    pos,
-                    "MultiDecl 目前仅支持无初值空 Tuple 或等长显式 Tuple 列表，不支持多值调用/变量解构",
-                ));
-            }
+            _ => self.lower_tuple_unpack_values(value, names.len(), pos)?,
         };
 
         for ((declaration, binding), value) in targets.into_iter().zip(values) {
@@ -925,30 +920,62 @@ impl FunctionLowering<'_> {
             .iter()
             .map(|name| Ok(self.find_reference(name, pos, Access::Write)?.id))
             .collect::<MirLowerResult<Vec<_>>>()?;
-        let HirExpr::Tuple { elements, .. } = value else {
-            return Err(self.error(
-                pos,
-                "MultiAssign 目前仅支持等长显式 Tuple 列表，不支持多值调用/变量解构",
-            ));
+        let values = match value {
+            HirExpr::Tuple { elements, .. } if !elements.is_empty() => {
+                if elements.len() != names.len() {
+                    return Err(self.error(
+                        pos,
+                        format!(
+                            "多目标赋值左侧 {} 个名字与右侧 {} 个值数量不等",
+                            names.len(),
+                            elements.len()
+                        ),
+                    ));
+                }
+                elements
+                    .iter()
+                    .map(|element| self.lower_expr(element))
+                    .collect::<MirLowerResult<Vec<_>>>()?
+            }
+            HirExpr::Tuple { .. } => {
+                return Err(self.error(
+                    pos,
+                    format!("多目标赋值左侧 {} 个名字不能解构空 Tuple", names.len()),
+                ));
+            }
+            _ => self.lower_tuple_unpack_values(value, names.len(), pos)?,
         };
-        if elements.is_empty() || elements.len() != names.len() {
-            return Err(self.error(
-                pos,
-                format!(
-                    "多目标赋值左侧 {} 个名字与右侧 {} 个值数量不等或右侧为空",
-                    names.len(),
-                    elements.len()
-                ),
-            ));
-        }
-        let values = elements
-            .iter()
-            .map(|element| self.lower_expr(element))
-            .collect::<MirLowerResult<Vec<_>>>()?;
         for (reference, value) in references.into_iter().zip(values) {
             self.emit_void(MirInstructionKind::Store { reference, value }, pos);
         }
         Ok(())
+    }
+
+    fn lower_tuple_unpack_values(
+        &mut self,
+        value: &HirExpr,
+        expected: usize,
+        pos: Position,
+    ) -> MirLowerResult<Vec<MirValueId>> {
+        let tuple = self.lower_expr(value)?;
+        self.emit_void(
+            MirInstructionKind::TupleCheckLen {
+                target: tuple,
+                expected,
+            },
+            pos,
+        );
+        (0..expected)
+            .map(|index| {
+                Ok(self.emit_result(
+                    MirInstructionKind::TupleGet {
+                        target: tuple,
+                        index: index as u32,
+                    },
+                    pos,
+                ))
+            })
+            .collect()
     }
 
     fn lower_stmt(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
@@ -2028,6 +2055,14 @@ mod tests {
                     } => format!(
                         "index-set v{} v{} v{}",
                         target.index, index.index, value.index
+                    ),
+                    MirInstructionKind::TupleCheckLen { target, expected } => {
+                        format!("tuple-check-len v{} == {expected}", target.index)
+                    }
+                    MirInstructionKind::TupleGet { target, index } => format!(
+                        "tuple-get v{}[{index}] -> v{}",
+                        target.index,
+                        result.unwrap()
                     ),
                     MirInstructionKind::Call { .. } => "call".to_string(),
                     MirInstructionKind::IndirectCall { .. } => "indirect-call".to_string(),
@@ -4568,6 +4603,73 @@ x = 2
     }
 
     #[test]
+    fn tuple调用解构只求值一次并先检查再提取和声明() {
+        let source = "\
+定义 函数 pair()
+    返回 1, 2
+结束
+定义 函数 f()
+    变量 a、b = pair()
+    a、b = pair()
+    返回 a
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_straight_line_function(&program, &analysis, 1, FUNCTION).unwrap();
+        let instructions = &function.blocks[0].instructions;
+        let calls = instructions
+            .iter()
+            .filter(|instruction| matches!(instruction.kind, MirInstructionKind::Call { .. }))
+            .count();
+        assert_eq!(calls, 2, "每次解构只降低一次 RHS：{function:#?}");
+        let checks: Vec<_> = instructions
+            .iter()
+            .filter(|instruction| {
+                matches!(
+                    instruction.kind,
+                    MirInstructionKind::TupleCheckLen { expected: 2, .. }
+                )
+            })
+            .collect();
+        assert_eq!(checks.len(), 2);
+        let gets: Vec<_> = instructions
+            .iter()
+            .filter_map(|instruction| match instruction.kind {
+                MirInstructionKind::TupleGet { index, .. } => Some(index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gets, vec![0, 1, 0, 1]);
+
+        for check in checks {
+            let check_position = instructions
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, check))
+                .unwrap();
+            let call_position = instructions
+                .iter()
+                .position(|instruction| matches!(instruction.kind, MirInstructionKind::Call { .. }))
+                .unwrap();
+            assert!(call_position < check_position);
+        }
+        let first_get = instructions
+            .iter()
+            .position(|instruction| matches!(instruction.kind, MirInstructionKind::TupleGet { .. }))
+            .unwrap();
+        let first_write = instructions
+            .iter()
+            .position(|instruction| {
+                matches!(
+                    instruction.kind,
+                    MirInstructionKind::Declare { .. } | MirInstructionKind::Store { .. }
+                )
+            })
+            .unwrap();
+        assert!(first_get < first_write);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
     fn 显式列表和无初值多声明先求值再按真实身份声明() {
         for (source, expected_values) in [
             ("定义 函数 f()\n变量 a、b = 1, 2\n返回 a\n结束\n", 2),
@@ -4675,22 +4777,10 @@ x = 2
         assert_eq!(lower_first(&program, &analysis).unwrap(), function);
         validate_module(&module_with(function, analysis)).unwrap();
 
-        for (source, fragment) in [
-            (
-                "定义 函数 f()\n变量 a = 0\n变量 b = 0\na、b = 1\n返回 a\n结束\n",
-                "仅支持等长显式 Tuple",
-            ),
-            (
-                "定义 函数 f()\n变量 a = 0\n变量 b = 0\na、b = f()\n返回 a\n结束\n",
-                "不支持多值调用/变量解构",
-            ),
-            (
-                "定义 函数 f()\n变量 a = 0\n变量 b = 0\na、b = 1, 2, 3\n返回 a\n结束\n",
-                "数量不等",
-            ),
-        ] {
-            assert_rejected(source, fragment);
-        }
+        assert_rejected(
+            "定义 函数 f()\n变量 a = 0\n变量 b = 0\na、b = 1, 2, 3\n返回 a\n结束\n",
+            "数量不等",
+        );
     }
 
     #[test]
@@ -4699,15 +4789,6 @@ x = 2
             "定义 函数 f()\n变量 a、b = 1, 2, 3\n返回 a\n结束\n",
             "数量不等",
         );
-        assert_rejected(
-            "定义 函数 f()\n变量 a、b = f()\n返回 a\n结束\n",
-            "不支持多值调用/变量解构",
-        );
-        assert_rejected(
-            "定义 函数 f()\n变量 a = 0\n变量 b = 0\na、b = f()\n返回 a\n结束\n",
-            "不支持多值调用/变量解构",
-        );
-
         let source = "定义 函数 f()\n变量 a、b = 1, 2\n返回 a\n结束\n";
         let (mut program, mut analysis) = fixture(source);
         let HirStmt::MultiDecl { names, .. } = &mut program.functions[0].body[0] else {
@@ -4772,10 +4853,6 @@ x = 2
             (
                 "定义 函数 f(任意 x)\n返回 x[0:1]\n结束\n",
                 "尚未支持表达式：Slice",
-            ),
-            (
-                "定义 函数 f()\n变量 a、b = 1\n返回 a\n结束\n",
-                "不支持多值调用/变量解构",
             ),
             (
                 "定义 函数 f(任意 x)\n跳出\n结束\n",

@@ -604,6 +604,38 @@ fn execute_instruction(
             };
             values.insert(result, value);
         }
+        MirInstructionKind::TupleCheckLen { target, expected } => {
+            let target = read_value(values, *target)?;
+            let Object::Tuple(elements) = &target else {
+                return Err(format!(
+                    "Tuple 解构要求普通 Tuple，实际目标为 {}：{pos:?}",
+                    target.kind()
+                ));
+            };
+            if elements.len() != *expected {
+                return Err(format!(
+                    "Tuple 解构长度必须恰好为 {expected}，实际为 {}：{pos:?}",
+                    elements.len()
+                ));
+            }
+        }
+        MirInstructionKind::TupleGet { target, index } => {
+            let result = instruction.result.unwrap();
+            let target = read_value(values, *target)?;
+            let Object::Tuple(elements) = &target else {
+                return Err(format!(
+                    "TupleGet 要求普通 Tuple，实际目标为 {}：{pos:?}",
+                    target.kind()
+                ));
+            };
+            let value = elements.get(*index as usize).cloned().ok_or_else(|| {
+                format!(
+                    "TupleGet 位置 {index} 越界，长度 {}：{pos:?}",
+                    elements.len()
+                )
+            })?;
+            values.insert(result, value);
+        }
         MirInstructionKind::IndexGet { target, index } => {
             let result = instruction.result.unwrap();
             let target = read_value(values, *target)?;

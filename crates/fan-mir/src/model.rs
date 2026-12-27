@@ -182,6 +182,16 @@ pub enum MirInstructionKind {
         target: MirValueId,
         index: MirValueId,
     },
+    /// 检查 target 是长度恰好为 expected 的 Tuple；无结果，不携带运行时错误布局。
+    TupleCheckLen {
+        target: MirValueId,
+        expected: usize,
+    },
+    /// 从 Tuple target 的静态 index 提取元素；不表示动态下标或生产栈偏移。
+    TupleGet {
+        target: MirValueId,
+        index: u32,
+    },
     /// 向 target 容器的 index 写入 value；无结果，不表示名字写回。
     IndexSet {
         target: MirValueId,
