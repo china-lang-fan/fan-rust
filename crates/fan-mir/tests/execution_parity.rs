@@ -630,6 +630,141 @@ fn 读改写在直接递归各帧独立计算() {
 }
 
 #[test]
+fn 一致范围内数组切片与参考引擎一致() {
+    let source = "\
+定义 函数 f()
+    变量 xs = [0, 1, 2, 3]
+    变量 完整 = xs[:]
+    变量 区间 = xs[1:3]
+    变量 到尾 = xs[2:]
+    变量 从头 = xs[:2]
+    完整[1] = 9
+    返回 [完整, 区间, 到尾, 从头, xs]
+结束
+";
+    assert_object_parity(source, &[]);
+
+    let empty = "\
+定义 函数 f()
+    变量 xs = []
+    返回 [xs[:], xs[0:0], xs[0:], xs[:0]]
+结束
+";
+    assert_object_parity(empty, &[]);
+
+    let shared = "\
+定义 函数 f()
+    变量 元素 = [1]
+    变量 xs = [元素, 2]
+    变量 ys = xs[:]
+    元素[0] = 9
+    ys[1] = 8
+    返回 [xs, ys]
+结束
+";
+    assert_object_parity(shared, &[]);
+
+    let order = "\
+定义 函数 f()
+    变量 log = [\"\"]
+    变量 xs = [0, 1, 2, 3]
+    变量 out = mark(xs, \"t\", log)[mark(1, \"l\", log):mark(3, \"h\", log)]
+    返回 [out, log[0]]
+结束
+定义 函数 mark(任意 value, 任意 label, 任意 log)
+    log[0] = log[0] 加 label
+    返回 value
+结束
+";
+    assert_object_parity(order, &[]);
+
+    let control = "\
+定义 函数 f(任意 n)
+    变量 total = 0
+    当 n 大于 0 循环
+        变量 xs = [n, n 加 1, n 加 2]
+        total = total 加 g(xs[0:2])
+        n--
+    结束
+    返回 total
+结束
+定义 函数 g(任意 xs)
+    变量 total = 0
+    遍历 xs 中的 x
+        total = total 加 x
+    结束
+    返回 total
+结束
+";
+    for n in [0, 3] {
+        assert_object_parity(control, &[Object::Int(n)]);
+    }
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        变量 xs = [7, 8]
+        返回 xs[0:2]
+    结束
+    返回 f(n 减 1)
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 4] {
+        let args = vec![Object::Int(n)];
+        let expected = assert_object_parity(recursive, &args);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, args.clone()).unwrap(), expected);
+        }
+    }
+
+    let bounds =
+        lower_source("定义 函数 f(任意 xs, 任意 low, 任意 high)\n返回 xs[low:high]\n结束\n");
+    for (low, high) in [(-1, 1), (2, 1), (0, 4), (4, 4)] {
+        let error = execute(
+            &bounds,
+            vec![
+                Object::array(vec![Object::Int(1), Object::Int(2), Object::Int(3)]),
+                Object::Int(low),
+                Object::Int(high),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("不在当前一致切片子集"), "{error}");
+    }
+    let error = execute(
+        &bounds,
+        vec![
+            Object::array(vec![Object::Int(1)]),
+            Object::Float(0.0),
+            Object::Int(1),
+        ],
+    )
+    .unwrap_err();
+    assert!(error.contains("普通整数"), "{error}");
+    let error = execute(
+        &bounds,
+        vec![
+            Object::named("命名数组", Object::array(vec![Object::Int(1)])),
+            Object::Int(0),
+            Object::Int(1),
+        ],
+    )
+    .unwrap_err();
+    assert!(error.contains("普通数组"), "{error}");
+    let error = execute(
+        &bounds,
+        vec![
+            Object::array(vec![Object::Int(1)]),
+            Object::named("命名整数", Object::Int(0)),
+            Object::Int(1),
+        ],
+    )
+    .unwrap_err();
+    assert!(error.contains("普通整数"), "{error}");
+}
+
+#[test]
 fn 未类型化variadic收集剩余参数并与参考引擎一致() {
     let source = "\
 定义 函数 f(任意 n)

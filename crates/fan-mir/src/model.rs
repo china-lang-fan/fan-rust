@@ -214,6 +214,12 @@ pub enum MirInstructionKind {
     ArrayLen {
         target: MirValueId,
     },
+    /// 数组左闭右开切片；None 表示源码省略端点，运行时规则限于三方一致子集。
+    ArraySlice {
+        target: MirValueId,
+        low: Option<MirValueId>,
+        high: Option<MirValueId>,
+    },
     /// 读取 ForEach 当前位置的首绑定值、首绑定键或第二绑定值。
     IterGet {
         target: MirValueId,

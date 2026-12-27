@@ -651,6 +651,54 @@ fn execute_instruction(
             };
             values.insert(result, Object::Int(len as i64));
         }
+        MirInstructionKind::ArraySlice { target, low, high } => {
+            let result = instruction.result.unwrap();
+            let target = read_value(values, *target)?;
+            let Object::Array(array) = &target else {
+                return Err(format!(
+                    "ArraySlice 一致子集要求普通数组，实际为 {}（Named/其他类型不支持）：{pos:?}",
+                    target.kind()
+                ));
+            };
+            let len = array.len() as i64;
+            let low = match low {
+                Some(value) => match read_value(values, *value)? {
+                    Object::Int(value) => value,
+                    other => {
+                        return Err(format!(
+                            "切片下界在一致子集中必须是普通整数，实际为 {}：{pos:?}",
+                            other.kind()
+                        ));
+                    }
+                },
+                None => 0,
+            };
+            let high = match high {
+                Some(value) => match read_value(values, *value)? {
+                    Object::Int(value) => value,
+                    other => {
+                        return Err(format!(
+                            "切片上界在一致子集中必须是普通整数，实际为 {}：{pos:?}",
+                            other.kind()
+                        ));
+                    }
+                },
+                None => len,
+            };
+            if low < 0 || high < 0 || low > high || high > len {
+                return Err(format!(
+                    "数组切片 [{low}:{high}] 不在当前一致切片子集（长度 {len}）；Rust clamp 与文档/fan-go 严格越界规则尚未统一：{pos:?}"
+                ));
+            }
+            let mut elements = Vec::with_capacity((high - low) as usize);
+            for index in low..high {
+                let value = array
+                    .get(index as usize)
+                    .ok_or_else(|| format!("数组切片位置 {index} 的元素不存在：{pos:?}"))?;
+                elements.push(value);
+            }
+            values.insert(result, Object::array(elements));
+        }
         MirInstructionKind::IterGet {
             target,
             index,

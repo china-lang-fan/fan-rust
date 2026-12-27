@@ -1409,6 +1409,20 @@ impl FunctionLowering<'_> {
                 let index = self.lower_expr(index)?;
                 Ok(self.emit_result(MirInstructionKind::IndexGet { target, index }, pos))
             }
+            HirExpr::Slice {
+                target, low, high, ..
+            } => {
+                let target = self.lower_expr(target)?;
+                let low = low
+                    .as_deref()
+                    .map(|expr| self.lower_expr(expr))
+                    .transpose()?;
+                let high = high
+                    .as_deref()
+                    .map(|expr| self.lower_expr(expr))
+                    .transpose()?;
+                Ok(self.emit_result(MirInstructionKind::ArraySlice { target, low, high }, pos))
+            }
             HirExpr::Unary { op, operand, .. } => {
                 let operand = self.lower_expr(operand)?;
                 Ok(self.emit_result(
@@ -2170,6 +2184,15 @@ mod tests {
                     MirInstructionKind::ArrayLen { target } => {
                         format!("array-len v{} -> v{}", target.index, result.unwrap())
                     }
+                    MirInstructionKind::ArraySlice { target, low, high } => format!(
+                        "array-slice v{}[{}:{}] -> v{}",
+                        target.index,
+                        low.map(|value| format!("v{}", value.index))
+                            .unwrap_or_else(|| "*".to_string()),
+                        high.map(|value| format!("v{}", value.index))
+                            .unwrap_or_else(|| "*".to_string()),
+                        result.unwrap()
+                    ),
                     MirInstructionKind::IterGet {
                         target,
                         index,
@@ -3908,6 +3931,35 @@ x = 2
     }
 
     #[test]
+    fn 数组切片保留可选边界和求值顺序() {
+        let (program, analysis) =
+            fixture("定义 函数 f(任意 xs)\n返回 [xs[1:3], xs[1:], xs[:3], xs[:]]\n结束\n");
+        let function = lower_first(&program, &analysis).unwrap();
+        let slices: Vec<_> = function
+            .blocks
+            .iter()
+            .flat_map(|block| block.instructions.iter())
+            .filter_map(|instruction| match &instruction.kind {
+                MirInstructionKind::ArraySlice { target, low, high } => {
+                    Some((*target, *low, *high))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slices.len(), 4, "{function:#?}");
+        let expected = [(true, true), (true, false), (false, true), (false, false)];
+        for ((_, low, high), (has_low, has_high)) in slices.iter().zip(expected) {
+            assert_eq!(low.is_some(), has_low);
+            assert_eq!(high.is_some(), has_high);
+        }
+        let (target, low, high) = slices[0];
+        assert!(target.index < low.unwrap().index);
+        assert!(low.unwrap().index < high.unwrap().index);
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
     fn 未类型化末尾variadic保留元数据并拒绝畸形签名() {
         let (mut program, analysis) =
             fixture("定义 函数 f(任意 首项，任意... 其余)\n返回 其余\n结束\n");
@@ -5229,10 +5281,6 @@ x = 2
             (
                 "定义 函数 f(任意 x)\n返回 打印(x)\n结束\n",
                 "调用分类为 RuntimeFallback",
-            ),
-            (
-                "定义 函数 f(任意 x)\n返回 x[0:1]\n结束\n",
-                "尚未支持表达式：Slice",
             ),
             (
                 "定义 函数 f(任意 x)\n跳出\n结束\n",
