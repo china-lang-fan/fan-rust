@@ -1442,6 +1442,18 @@ impl FunctionLowering<'_> {
                 let operand = self.lower_expr(object)?;
                 Ok(self.emit_result(MirInstructionKind::TypeTest { operand, target }, pos))
             }
+            HirExpr::TypeCast {
+                object, type_name, ..
+            } => {
+                let target = primitive_type_target(type_name).ok_or_else(|| {
+                    self.error(
+                        pos,
+                        format!("TypeCast 仅支持八种基本类型，不支持目标：{type_name}"),
+                    )
+                })?;
+                let operand = self.lower_expr(object)?;
+                Ok(self.emit_result(MirInstructionKind::TypeCast { operand, target }, pos))
+            }
             other => Err(self.error(
                 pos,
                 format!("当前 MIR 降级尚未支持表达式：{}", expr_kind(other)),
@@ -2072,6 +2084,11 @@ mod tests {
                     }
                     MirInstructionKind::TypeTest { operand, target } => format!(
                         "type-test {target:?} v{} -> v{}",
+                        operand.index,
+                        result.unwrap()
+                    ),
+                    MirInstructionKind::TypeCast { operand, target } => format!(
+                        "type-cast {target:?} v{} -> v{}",
                         operand.index,
                         result.unwrap()
                     ),
@@ -3811,9 +3828,70 @@ x = 2
             let source = format!("定义 函数 f(任意 x)\n返回 x 是 {target}\n结束\n");
             assert_rejected(&source, "TypeTest 仅支持八种基本类型");
         }
+    }
+
+    #[test]
+    fn 基本类型转换映射一次求值并拒绝复杂目标() {
+        for (name, expected) in [
+            ("整数", MirPrimitiveType::Integer),
+            ("小数", MirPrimitiveType::Float),
+            ("字符串", MirPrimitiveType::String),
+            ("布尔", MirPrimitiveType::Boolean),
+            ("字节", MirPrimitiveType::Byte),
+            ("字符", MirPrimitiveType::Char),
+            ("数组", MirPrimitiveType::Array),
+            ("字典", MirPrimitiveType::Dict),
+        ] {
+            let source = format!("定义 函数 f(任意 x)\n返回 x 转为 {name}\n结束\n");
+            let (program, analysis) = fixture(&source);
+            let function = lower_first(&program, &analysis).unwrap();
+            let casts: Vec<_> = function
+                .blocks
+                .iter()
+                .flat_map(|block| block.instructions.iter())
+                .filter_map(|instruction| match instruction.kind {
+                    MirInstructionKind::TypeCast { target, .. } => Some(target),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(casts, vec![expected]);
+            assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        }
+
+        let source =
+            "定义 函数 f()\n返回 pair() 转为 整数\n结束\n定义 函数 pair()\n返回 \"42\"\n结束\n";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let instructions = &function.blocks[0].instructions;
+        assert!(matches!(
+            instructions[0].kind,
+            MirInstructionKind::Call { .. }
+        ));
+        assert!(matches!(
+            instructions[1].kind,
+            MirInstructionKind::TypeCast {
+                operand,
+                target: MirPrimitiveType::Integer
+            } if operand == instructions[0].result.unwrap()
+        ));
+        assert_eq!(instructions.len(), 2, "不应重复降低 Call：{function:#?}");
+
+        for target in [
+            "状态",
+            "模型名",
+            "接口名",
+            "空",
+            "错误",
+            "指针",
+            "句柄",
+            "未知",
+        ] {
+            let source = format!("定义 函数 f(任意 x)\n返回 x 转为 {target}\n结束\n");
+            assert_rejected(&source, "TypeCast 仅支持八种基本类型");
+        }
         assert_rejected(
-            "定义 函数 f(任意 x)\n返回 x 转为 整数\n结束\n",
-            "尚未支持表达式：TypeCast",
+            "定义 函数 f(任意 x)\n返回 x.member 转为 状态\n结束\n",
+            "TypeCast 仅支持八种基本类型",
         );
     }
 

@@ -395,6 +395,38 @@ fn vm_return(reference_source: &str, codegen: VmCodegen) -> Object {
     })
 }
 
+fn ensure_aligned_primitive_cast(
+    value: &Object,
+    target: fan_mir::MirPrimitiveType,
+) -> Result<(), String> {
+    let source = fan_object::runtime_type_name(value);
+    let tree_conversion = || fan_eval::convert_to_primitive_kind(value, target.runtime_kind());
+    let divergent = match target {
+        fan_mir::MirPrimitiveType::Boolean => {
+            matches!(value, Object::Float(_))
+                || matches!(value, Object::Str(_)) && tree_conversion().is_some()
+        }
+        fan_mir::MirPrimitiveType::Byte => {
+            matches!(value, Object::Bool(_))
+                || matches!(value, Object::Float(_)) && tree_conversion().is_some()
+        }
+        fan_mir::MirPrimitiveType::Char => match value {
+            Object::Str(_) => tree_conversion().is_some(),
+            Object::Int(i) => !(0..=0x10FFFF).contains(i) && char::from_u32(*i as u32).is_some(),
+            _ => false,
+        },
+        _ => false,
+    };
+    if divergent {
+        Err(format!(
+            "{source} -> {:?} 不在已验证的 tree/VM 一致转换子集，MIR 不选择任一宿主规则",
+            target
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn object_source_literal(value: &Object) -> String {
     match value {
         Object::Int(value) => value.to_string(),
@@ -451,6 +483,22 @@ fn execute_instruction(
             let operand = read_value(values, *operand)?;
             let matched = fan_object::runtime_type_name(&operand) == target.runtime_kind();
             values.insert(result, Object::Bool(matched));
+        }
+        MirInstructionKind::TypeCast { operand, target } => {
+            let result = instruction.result.unwrap();
+            let operand = read_value(values, *operand)?;
+            let source_kind = fan_object::runtime_type_name(&operand);
+            let cast = if source_kind == target.runtime_kind() {
+                (operand, true)
+            } else {
+                let inner = operand.unwrap_named();
+                ensure_aligned_primitive_cast(&inner, *target)?;
+                match fan_eval::convert_to_primitive_kind(&inner, target.runtime_kind()) {
+                    Some(converted) => (converted, true),
+                    None => (Object::Nil, false),
+                }
+            };
+            values.insert(result, Object::tuple(vec![cast.0, Object::Bool(cast.1)]));
         }
         MirInstructionKind::Binary { op, left, right } => {
             if matches!(op.as_str(), "且" | "或" | "&&" | "||") {

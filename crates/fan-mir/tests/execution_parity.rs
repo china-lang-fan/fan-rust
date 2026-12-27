@@ -627,6 +627,162 @@ fn 读改写在直接递归各帧独立计算() {
 }
 
 #[test]
+fn 基本类型转换成功失败与参考引擎一致() {
+    let source = "\
+定义 函数 f(任意 x)
+    变量 r1 = x 转为 整数
+    变量 r2 = x 转为 小数
+    返回 [r1, r2]
+结束
+";
+    for value in [
+        Object::Int(3),
+        Object::Float(3.9),
+        Object::Bool(true),
+        Object::Bool(false),
+        Object::Nil,
+    ] {
+        assert_object_parity(source, &[value]);
+    }
+
+    let literals = "\
+定义 函数 f()
+    返回 [
+        \" 42 \" 转为 整数,
+        \"3.5\" 转为 小数,
+        1 转为 布尔,
+        0 转为 布尔,
+        \"未知布尔\" 转为 布尔,
+        \"无法转换\" 转为 整数,
+        65 转为 字符,
+        \"ab\" 转为 字符,
+        -1 转为 字符,
+        0xD800 转为 字符,
+        255 转为 字节,
+        256 转为 字节,
+        -1 转为 字节,
+        12 转为 字符串,
+        [1] 转为 数组,
+        1 转为 数组,
+        {\"a\": 1} 转为 字典,
+        [] 转为 字典
+    ]
+结束
+";
+    assert_object_parity(literals, &[]);
+
+    let module =
+        lower_source("定义 函数 f(任意 x)\n返回 [x 转为 整数, x 转为 小数, x 转为 字节]\n结束\n");
+    let named = Object::named("状态", Object::Int(7));
+    assert_eq!(
+        execute(&module, vec![named.clone()]).unwrap(),
+        Object::array(vec![
+            Object::tuple(vec![named, Object::Bool(true)]),
+            Object::tuple(vec![Object::Float(7.0), Object::Bool(true)]),
+            Object::tuple(vec![Object::Byte(7), Object::Bool(true)]),
+        ])
+    );
+    assert_eq!(
+        execute(&module, vec![Object::Char('A')]).unwrap(),
+        Object::array(vec![
+            Object::tuple(vec![Object::Int(65), Object::Bool(true)]),
+            Object::tuple(vec![Object::Float(65.0), Object::Bool(true)]),
+            Object::tuple(vec![Object::Byte(65), Object::Bool(true)]),
+        ])
+    );
+}
+
+#[test]
+fn 类型转换保持求值顺序并覆盖容器循环递归和重复执行() {
+    let order = "\
+定义 函数 f(任意 n)
+    变量 xs = [n]
+    变量 r = mark(xs) 转为 整数
+    变量 value、ok = r
+    变量 after = xs[0]
+    返回 [value, ok, after]
+结束
+定义 函数 mark(任意 xs)
+    xs[0]++
+    返回 xs[0]
+结束
+";
+    for n in [0, 3] {
+        assert_object_parity(order, &[Object::Int(n)]);
+    }
+
+    let container = "\
+定义 函数 f(任意 n)
+    变量 a = [n]
+    变量 r = a 转为 数组
+    变量 b、ok = r
+    b[0] = 99
+    返回 [a[0], b[0], ok]
+结束
+";
+    assert_object_parity(container, &[Object::Int(1)]);
+
+    let control = "\
+定义 函数 f(任意 n)
+    变量 total = 0
+    当 n 大于 0 循环
+        变量 r = n 转为 字符串
+        变量 text、ok = r
+        如果 ok 那么
+            total = total 加 n
+        结束
+        n--
+    结束
+    返回 total
+结束
+";
+    for n in [0, 1, 4] {
+        assert_object_parity(control, &[Object::Int(n)]);
+    }
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        返回 0
+    结束
+    变量 r = pair(n) 转为 整数
+    变量 value、ok = r
+    如果 ok 那么
+        返回 value 加 f(n 减 1)
+    结束
+    返回 -1
+结束
+定义 函数 pair(任意 n)
+    返回 n
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 4] {
+        let expected = assert_object_parity(recursive, &[Object::Int(n)]);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), expected);
+        }
+    }
+
+    for target in ["状态", "空", "未知"] {
+        assert!(lower_source_should_fail(
+            &format!("定义 函数 f(任意 x)\n返回 x 转为 {target}\n结束\n"),
+            "仅支持八种基本类型"
+        ));
+    }
+
+    let module = lower_source("定义 函数 f(任意 x)\n返回 x 转为 布尔\n结束\n");
+    let error = execute(&module, vec![Object::Float(1.5)]).unwrap_err();
+    assert!(error.contains("一致转换子集"), "{error}");
+    let module = lower_source("定义 函数 f()\n返回 \"界\" 转为 字符\n结束\n");
+    let error = execute(&module, vec![]).unwrap_err();
+    assert!(error.contains("一致转换子集"), "{error}");
+    let module = lower_source("定义 函数 f()\n返回 4294967361 转为 字符\n结束\n");
+    let error = execute(&module, vec![]).unwrap_err();
+    assert!(error.contains("一致转换子集"), "{error}");
+}
+
+#[test]
 fn 基本类型判断与参考引擎一致并穿透named() {
     let source = "\
 定义 函数 f(任意 x)
@@ -718,10 +874,6 @@ fn 类型判断保持调用顺序并覆盖循环递归和重复执行() {
             "仅支持八种基本类型"
         ));
     }
-    assert!(lower_source_should_fail(
-        "定义 函数 f(任意 x)\n返回 x 转为 整数\n结束\n",
-        "TypeCast"
-    ));
 }
 
 #[test]

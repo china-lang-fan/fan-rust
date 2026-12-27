@@ -155,6 +155,11 @@ pub enum MirInstructionKind {
         operand: MirValueId,
         target: MirPrimitiveType,
     },
+    /// 基本类型转换，产生一个 `(转换值, 是否成功)` 普通 Tuple 值。
+    TypeCast {
+        operand: MirValueId,
+        target: MirPrimitiveType,
+    },
     Binary {
         op: String,
         left: MirValueId,
