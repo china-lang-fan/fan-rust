@@ -389,7 +389,9 @@ fn validate_result_shape(
 ) -> MirValidationResult<()> {
     let expects_result = !matches!(
         instruction.kind,
-        MirInstructionKind::Store { .. } | MirInstructionKind::Declare { .. }
+        MirInstructionKind::Store { .. }
+            | MirInstructionKind::Declare { .. }
+            | MirInstructionKind::IndexSet { .. }
     );
     let has_result = instruction.result.is_some();
     if expects_result == has_result {
@@ -398,7 +400,7 @@ fn validate_result_shape(
     let message = if expects_result {
         "该指令必须有结果 ValueId"
     } else {
-        "Store/Declare 不得产生结果 ValueId"
+        "Store/Declare/IndexSet 不得产生结果 ValueId"
     };
     Err(MirValidationError::new(message, instruction.pos)
         .in_function(function.id)
@@ -620,6 +622,13 @@ fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
             values.extend(args);
             values
         }
+        MirInstructionKind::ArrayLiteral { elements } => elements.clone(),
+        MirInstructionKind::IndexGet { target, index } => vec![*target, *index],
+        MirInstructionKind::IndexSet {
+            target,
+            index,
+            value,
+        } => vec![*target, *index, *value],
         MirInstructionKind::Phi { inputs } => inputs.iter().map(|input| input.value).collect(),
         MirInstructionKind::Constant(_) | MirInstructionKind::Load { .. } => Vec::new(),
     }
@@ -1358,6 +1367,127 @@ mod tests {
             &module_with(vec![phi_function(valid_inputs, None)]),
             "必须有结果",
         );
+    }
+
+    #[test]
+    fn 数组和下标指令检查全部操作数与结果形态() {
+        let values = vec![constant(0, 10), constant(1, 1), constant(2, 20)];
+        let valid = vec![
+            instruction(
+                Some(value_id(3)),
+                MirInstructionKind::ArrayLiteral {
+                    elements: vec![value_id(0), value_id(2)],
+                },
+            ),
+            instruction(
+                Some(value_id(4)),
+                MirInstructionKind::IndexGet {
+                    target: value_id(3),
+                    index: value_id(1),
+                },
+            ),
+            instruction(
+                None,
+                MirInstructionKind::IndexSet {
+                    target: value_id(3),
+                    index: value_id(1),
+                    value: value_id(2),
+                },
+            ),
+        ];
+        let mut body = values;
+        body.extend(valid);
+        let module = module_with(vec![function_with(vec![block(
+            0,
+            body,
+            Some(MirTerminator::Return {
+                values: vec![value_id(4)],
+                pos: POS,
+            }),
+        )])]);
+        validate_module(&module).unwrap();
+
+        let bad_operands = [
+            MirInstructionKind::ArrayLiteral {
+                elements: vec![value_id(99)],
+            },
+            MirInstructionKind::IndexGet {
+                target: value_id(99),
+                index: value_id(1),
+            },
+            MirInstructionKind::IndexGet {
+                target: value_id(0),
+                index: value_id(99),
+            },
+            MirInstructionKind::IndexSet {
+                target: value_id(99),
+                index: value_id(1),
+                value: value_id(2),
+            },
+            MirInstructionKind::IndexSet {
+                target: value_id(0),
+                index: value_id(99),
+                value: value_id(2),
+            },
+            MirInstructionKind::IndexSet {
+                target: value_id(0),
+                index: value_id(1),
+                value: value_id(99),
+            },
+        ];
+        for kind in bad_operands {
+            let mut body = vec![constant(0, 10), constant(1, 1), constant(2, 20)];
+            let result = if matches!(kind, MirInstructionKind::IndexSet { .. }) {
+                None
+            } else {
+                Some(value_id(3))
+            };
+            body.push(instruction(result, kind));
+            let module = module_with(vec![function_with(vec![block(
+                0,
+                body,
+                Some(MirTerminator::Return {
+                    values: vec![value_id(0)],
+                    pos: POS,
+                }),
+            )])]);
+            assert_invalid(&module, "未定义");
+        }
+
+        let wrong_shapes = [
+            instruction(None, MirInstructionKind::ArrayLiteral { elements: vec![] }),
+            instruction(
+                None,
+                MirInstructionKind::IndexGet {
+                    target: value_id(0),
+                    index: value_id(1),
+                },
+            ),
+            instruction(
+                Some(value_id(3)),
+                MirInstructionKind::IndexSet {
+                    target: value_id(0),
+                    index: value_id(1),
+                    value: value_id(2),
+                },
+            ),
+        ];
+        for instruction in wrong_shapes {
+            let module = module_with(vec![function_with(vec![block(
+                0,
+                vec![
+                    constant(0, 10),
+                    constant(1, 1),
+                    constant(2, 20),
+                    instruction,
+                ],
+                Some(MirTerminator::Return {
+                    values: vec![value_id(0)],
+                    pos: POS,
+                }),
+            )])]);
+            assert_invalid(&module, "结果 ValueId");
+        }
     }
 
     #[test]

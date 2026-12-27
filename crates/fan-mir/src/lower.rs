@@ -1,8 +1,9 @@
 //! 普通顶层函数的 HIR→MIR 降级。
 //!
 //! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat/Times、
-//! Break/Continue、Switch、局部读改写、不可重写的同模块根函数直接调用，以及身份已验证的显式
-//! NativeAlias 调用；不处理一般动态/外部调用、ForEach、容器、闭包、Defer、Spawn 或类型检查。
+//! Break/Continue、Switch、局部读改写、无 Spread 数组与下标读写、不可重写的同模块根函数直接调用，
+//! 以及身份已验证的显式 NativeAlias 调用；不处理一般动态/外部调用、ForEach、字典/对象、闭包、
+//! Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
 use std::fmt;
@@ -833,6 +834,25 @@ impl FunctionLowering<'_> {
                 }
                 Ok(())
             }
+            HirStmt::IndexAssign {
+                target,
+                index,
+                value,
+                pos,
+            } => {
+                let target = self.lower_expr(target)?;
+                let index = self.lower_expr(index)?;
+                let value = self.lower_expr(value)?;
+                self.emit_void(
+                    MirInstructionKind::IndexSet {
+                        target,
+                        index,
+                        value,
+                    },
+                    *pos,
+                );
+                Ok(())
+            }
             HirStmt::Expr(expr) => {
                 let _ = self.lower_expr(expr)?;
                 Ok(())
@@ -931,6 +951,24 @@ impl FunctionLowering<'_> {
                     },
                     pos,
                 ))
+            }
+            HirExpr::Array { elements, .. } => {
+                if elements
+                    .iter()
+                    .any(|element| matches!(element, HirExpr::Spread { .. }))
+                {
+                    return Err(self.error(pos, "含 Spread 的数组字面量尚未支持"));
+                }
+                let mut values = Vec::with_capacity(elements.len());
+                for element in elements {
+                    values.push(self.lower_expr(element)?);
+                }
+                Ok(self.emit_result(MirInstructionKind::ArrayLiteral { elements: values }, pos))
+            }
+            HirExpr::Index { target, index, .. } => {
+                let target = self.lower_expr(target)?;
+                let index = self.lower_expr(index)?;
+                Ok(self.emit_result(MirInstructionKind::IndexGet { target, index }, pos))
             }
             HirExpr::Unary { op, operand, .. } => {
                 let operand = self.lower_expr(operand)?;
@@ -1579,6 +1617,29 @@ mod tests {
                     } => format!(
                         "declare d{} b{} v{}",
                         declaration.index, binding.index, value.index
+                    ),
+                    MirInstructionKind::ArrayLiteral { elements } => format!(
+                        "array [{}] -> v{}",
+                        elements
+                            .iter()
+                            .map(|value| format!("v{}", value.index))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        result.unwrap()
+                    ),
+                    MirInstructionKind::IndexGet { target, index } => format!(
+                        "index-get v{} v{} -> v{}",
+                        target.index,
+                        index.index,
+                        result.unwrap()
+                    ),
+                    MirInstructionKind::IndexSet {
+                        target,
+                        index,
+                        value,
+                    } => format!(
+                        "index-set v{} v{} v{}",
+                        target.index, index.index, value.index
                     ),
                     MirInstructionKind::Call { .. } => "call".to_string(),
                     MirInstructionKind::IndirectCall { .. } => "indirect-call".to_string(),
@@ -2705,6 +2766,132 @@ x = 2
     }
 
     #[test]
+    fn 数组和下标赋值保持target_index_value顺序且target只求值一次() {
+        let source = "\
+定义 函数 f(任意 i, 任意 v)
+    变量 a = [10, 20, v]
+    a[i] = v 加 1
+    返回 a[i]
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let instructions = &function.blocks[0].instructions;
+        let array_position = instructions
+            .iter()
+            .position(|instruction| {
+                matches!(instruction.kind, MirInstructionKind::ArrayLiteral { .. })
+            })
+            .unwrap();
+        let set_position = instructions
+            .iter()
+            .position(|instruction| matches!(instruction.kind, MirInstructionKind::IndexSet { .. }))
+            .unwrap();
+        let get_position = instructions
+            .iter()
+            .position(|instruction| matches!(instruction.kind, MirInstructionKind::IndexGet { .. }))
+            .unwrap();
+        assert!(array_position < set_position && set_position < get_position);
+
+        let MirInstructionKind::ArrayLiteral { elements } = &instructions[array_position].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(elements.len(), 3);
+        assert!(instructions[..array_position]
+            .iter()
+            .any(|instruction| matches!(instruction.kind, MirInstructionKind::Load { .. })));
+
+        let set = &instructions[set_position];
+        let MirInstructionKind::IndexSet {
+            target,
+            index,
+            value,
+        } = &set.kind
+        else {
+            unreachable!()
+        };
+        assert!(set.result.is_none());
+        let target_position = instructions
+            .iter()
+            .position(|instruction| instruction.result == Some(*target))
+            .unwrap();
+        assert!(matches!(
+            instructions[target_position].kind,
+            MirInstructionKind::Load { .. }
+        ));
+        let index_position = instructions
+            .iter()
+            .position(|instruction| instruction.result == Some(*index))
+            .unwrap();
+        assert!(matches!(
+            instructions[index_position].kind,
+            MirInstructionKind::Load { .. }
+        ));
+        let value_position = instructions
+            .iter()
+            .position(|instruction| instruction.result == Some(*value))
+            .unwrap();
+        assert!(target_position < index_position && index_position < value_position);
+        assert!(value_position < set_position);
+        let value_instruction = &instructions[value_position];
+        let MirInstructionKind::Binary { left, .. } = &value_instruction.kind else {
+            panic!("右值应为 v 加 1：{function:#?}");
+        };
+        assert!(instructions
+            .iter()
+            .any(|instruction| instruction.result == Some(*left)));
+
+        let a_loads = instructions[..set_position]
+            .iter()
+            .filter(|instruction| instruction.result == Some(*target))
+            .count();
+        assert_eq!(a_loads, 1, "IndexSet 的 target 不得重复降低");
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+
+        let source = "定义 函数 f()\n变量 a = []\n返回 a\n结束\n";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        assert!(function.blocks[0].instructions.iter().any(|instruction| {
+            matches!(
+                &instruction.kind,
+                MirInstructionKind::ArrayLiteral { elements } if elements.is_empty()
+            )
+        }));
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn 数组spread和下标读改写明确拒绝() {
+        let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n返回 [1, 2]\n结束\n");
+        let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        let HirExpr::Array { elements, .. } = &mut values[0] else {
+            unreachable!()
+        };
+        elements[1] = HirExpr::Spread {
+            value: Box::new(HirExpr::Ident {
+                name: "x".to_string(),
+                pos: Position::START,
+            }),
+            pos: Position::START,
+        };
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("Spread"), "{error}");
+
+        for source in [
+            "定义 函数 f(任意 x)\n返回 x[0]++\n结束\n",
+            "定义 函数 f(任意 x)\nx[0] += 1\n返回 x\n结束\n",
+        ] {
+            let (program, analysis) = fixture(source);
+            let error = lower_first(&program, &analysis).unwrap_err().to_string();
+            assert!(error.contains("读改写目前只支持"), "{error}");
+        }
+    }
+
+    #[test]
     fn 显式native调用保留引用且target为空并确定性降级() {
         let source = "\
 定义 原生(\"trunc\") 函数 截断(任意 x)
@@ -3471,8 +3658,8 @@ x = 2
                 "调用分类为 RuntimeFallback",
             ),
             (
-                "定义 函数 f(任意 x)\n返回 x[0]\n结束\n",
-                "尚未支持表达式：Index",
+                "定义 函数 f(任意 x)\n返回 {\"a\": 1}\n结束\n",
+                "尚未支持表达式：Dict",
             ),
             (
                 "定义 函数 f(任意 x)\n遍历 x 中的 项\nx = 1\n结束\n结束\n",

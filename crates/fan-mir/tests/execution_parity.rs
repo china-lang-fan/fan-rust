@@ -748,6 +748,169 @@ fn native零结果归一为nil且多结果明确拒绝() {
 }
 
 #[test]
+fn 数组字面量嵌套下标和别名写入与参考引擎一致() {
+    let source = "\
+定义 函数 f(任意 i)
+    变量 a = [1, 2 加 i, [3, 4]]
+    变量 b = a[2]
+    b[0] = a[1]
+    a[1] = 9
+    返回 a
+结束
+";
+    for (i, expected) in [
+        (0, vec![1, 9, 2, 4]),
+        (3, vec![1, 9, 5, 4]),
+        (-1, vec![1, 9, 1, 4]),
+    ] {
+        let result = assert_object_parity(source, &[Object::Int(i)]);
+        let Object::Array(array) = result else {
+            panic!("应返回数组：{result:?}");
+        };
+        let elements = array.elements();
+        assert_eq!(elements[0], Object::Int(expected[0]));
+        assert_eq!(elements[1], Object::Int(expected[1]));
+        let Object::Array(nested) = &elements[2] else {
+            panic!("第三项应为嵌套数组：{elements:?}");
+        };
+        assert_eq!(nested.elements()[0], Object::Int(expected[2]));
+        assert_eq!(nested.elements()[1], Object::Int(expected[3]));
+    }
+
+    let empty = "定义 函数 f()\n返回 []\n结束\n";
+    assert_eq!(
+        assert_object_parity(empty, &[]),
+        Object::Array(fan_object::FanArray::empty())
+    );
+
+    let alias = "\
+定义 函数 f(任意 i)
+    变量 xs = [1, 2, 3]
+    变量 ys = xs
+    修改(ys, i, 40 加 i)
+    返回 xs[i] 加 ys[i]
+结束
+定义 函数 修改(任意 a, 任意 i, 任意 v)
+    a[i] = v
+    返回 a[i]
+结束
+";
+    for (i, expected) in [(0, 80), (1, 82), (2, 84)] {
+        assert_eq!(assert_i64_parity(alias, &[i]), expected);
+    }
+}
+
+#[test]
+fn 数组在if_switch循环和重复执行中保持共享状态() {
+    let source = "\
+定义 函数 f(任意 n)
+    变量 a = [0, 0, 0, 0]
+    变量 i = 0
+    当 i 小于 n 循环
+        a[i] = i 乘 i
+        如果 i 等于 1 那么
+            a[i] = a[i] 加 10
+        结束
+        判断 n
+        为 4 则
+            a[3] = 7
+        其他
+            a[3] = 8
+        结束
+        i++
+    结束
+    返回 a
+结束
+";
+    for (n, expected) in [
+        (0, vec![0, 0, 0, 0]),
+        (2, vec![0, 11, 0, 8]),
+        (4, vec![0, 11, 4, 7]),
+    ] {
+        let result = assert_object_parity(source, &[Object::Int(n)]);
+        let Object::Array(array) = result else {
+            panic!("应返回数组：{result:?}");
+        };
+        let values: Vec<_> = array
+            .elements()
+            .into_iter()
+            .map(|value| match value {
+                Object::Int(value) => value,
+                other => panic!("应为 Int：{other:?}"),
+            })
+            .collect();
+        assert_eq!(values, expected);
+    }
+
+    let module = lower_source(source);
+    for _ in 0..2 {
+        let result = execute(&module, vec![Object::Int(4)]).unwrap();
+        assert_eq!(result, assert_object_parity(source, &[Object::Int(4)]));
+    }
+}
+
+#[test]
+fn 数组跨递归帧共享且每帧新建数组互不混淆() {
+    let source = "\
+定义 函数 f(任意 n)
+    变量 a = [0, 0, 0, 0, 0]
+    变量 合计 = 递归(n, a)
+    返回 合计 加 a[n] 乘 100
+结束
+定义 函数 递归(任意 n, 任意 a)
+    变量 本层 = [n]
+    本层[0] = 本层[0] 加 1
+    a[n] = n 乘 10
+    如果 n 小于等于 0 那么
+        返回 本层[0]
+    结束
+    返回 递归(n 减 1, a) 加 本层[0]
+结束
+";
+    for (n, expected) in [(0, 1), (1, 1003), (3, 3010), (4, 4015)] {
+        assert_eq!(assert_i64_parity(source, &[n]), expected);
+    }
+}
+
+#[test]
+fn 数组越界非整数下标和非数组目标明确失败() {
+    let get = "\
+定义 函数 f(任意 a, 任意 i)
+    返回 a[i]
+结束
+";
+    let module = lower_source(get);
+    let array = || {
+        Object::Array(fan_object::FanArray::new(vec![
+            Object::Int(10),
+            Object::Int(20),
+        ]))
+    };
+    for index in [-1i64, 2, 100] {
+        let error = execute(&module, vec![array(), Object::Int(index)]).unwrap_err();
+        assert!(error.contains("数组下标越界"), "{error}");
+    }
+    let error = execute(&module, vec![array(), Object::Str("0".to_string().into())]).unwrap_err();
+    assert!(error.contains("下标必须是整数"), "{error}");
+    let error = execute(&module, vec![Object::Int(1), Object::Int(0)]).unwrap_err();
+    assert!(error.contains("仅支持数组"), "{error}");
+
+    let set = "\
+定义 函数 f(任意 a, 任意 i)
+    a[i] = 9
+    返回 a
+结束
+";
+    let module = lower_source(set);
+    let error = execute(&module, vec![array(), Object::Int(2)]).unwrap_err();
+    assert!(error.contains("数组下标越界"), "{error}");
+    let Object::Array(after) = execute(&module, vec![array(), Object::Int(1)]).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(after.elements()[1], Object::Int(9));
+}
+
+#[test]
 fn 非布尔branch和参数数量错误不panic() {
     let module = lower_source("定义 函数 f(任意 x)\n如果 x 那么\n返回 1\n结束\n返回 0\n结束\n");
     let error = execute(&module, vec![Object::Int(1)]).unwrap_err();

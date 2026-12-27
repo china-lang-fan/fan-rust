@@ -457,6 +457,35 @@ fn execute_instruction(
             let value = read_value(values, *value)?;
             bindings.insert(*binding, value);
         }
+        MirInstructionKind::ArrayLiteral { elements } => {
+            let result = instruction.result.unwrap();
+            let elements = elements
+                .iter()
+                .map(|value| read_value(values, *value))
+                .collect::<Result<Vec<_>, _>>()?;
+            values.insert(result, Object::Array(fan_object::FanArray::new(elements)));
+        }
+        MirInstructionKind::IndexGet { target, index } => {
+            let result = instruction.result.unwrap();
+            let target = read_value(values, *target)?;
+            let index = read_value(values, *index)?;
+            let (array, index) = array_index(&target, &index, pos, "读取")?;
+            let value = array
+                .get(index)
+                .ok_or_else(|| format!("数组下标 {index} 的元素不存在：{pos:?}"))?;
+            values.insert(result, value);
+        }
+        MirInstructionKind::IndexSet {
+            target,
+            index,
+            value,
+        } => {
+            let target = read_value(values, *target)?;
+            let index = read_value(values, *index)?;
+            let value = read_value(values, *value)?;
+            let (array, index) = array_index(&target, &index, pos, "写入")?;
+            array.set(index, value);
+        }
         MirInstructionKind::Phi { inputs } => {
             let result = instruction.result.unwrap();
             let previous = previous
@@ -476,6 +505,34 @@ fn execute_instruction(
         }
     }
     Ok(())
+}
+
+fn array_index(
+    target: &Object,
+    index: &Object,
+    pos: fan_ast::Position,
+    operation: &str,
+) -> Result<(fan_object::FanArray, usize), String> {
+    let target = target.unwrap_named();
+    let Object::Array(array) = target else {
+        return Err(format!(
+            "当前测试 MIR 下标{operation}仅支持数组，实际目标为 {}：{pos:?}",
+            target.kind()
+        ));
+    };
+    let Some(index) = index.as_int() else {
+        return Err(format!(
+            "数组下标必须是整数，实际为 {}：{pos:?}",
+            index.kind()
+        ));
+    };
+    let len = array.len();
+    if index < 0 || index as usize >= len {
+        return Err(format!(
+            "数组下标越界：长度 {len}，下标 {index}，{operation}位置 {pos:?}"
+        ));
+    }
+    Ok((array.clone(), index as usize))
 }
 
 fn resolved_binding(

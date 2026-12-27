@@ -149,6 +149,21 @@ pub enum MirInstructionKind {
         callee: MirValueId,
         args: Vec<MirValueId>,
     },
+    /// 按源码顺序构造数组；元素值已求值，不携带具体宿主数组布局。
+    ArrayLiteral {
+        elements: Vec<MirValueId>,
+    },
+    /// 从 target 容器读取 index；本项测试执行仅实现数组。
+    IndexGet {
+        target: MirValueId,
+        index: MirValueId,
+    },
+    /// 向 target 容器的 index 写入 value；无结果，不表示名字写回。
+    IndexSet {
+        target: MirValueId,
+        index: MirValueId,
+        value: MirValueId,
+    },
     /// 在控制流汇合块按直接前驱选择表达式值或合成循环状态；不是源码变量的 SSA 重建。
     Phi {
         inputs: Vec<MirPhiArg>,
