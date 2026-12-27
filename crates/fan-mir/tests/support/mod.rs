@@ -21,7 +21,7 @@ pub const MODULE: AnalysisModuleId = AnalysisModuleId(71);
 const MAX_STEPS: usize = 100_000;
 const MAX_CALL_DEPTH: usize = 1_000;
 
-pub fn lower_source(source: &str) -> MirModule {
+fn try_lower_source(source: &str) -> Result<MirModule, String> {
     let (program, errors) = fan_parser::parse_program(source);
     assert!(errors.is_empty(), "解析失败：{errors:?}\n源码：{source}");
     let hir = fan_hir::lower_program(&program).expect("HIR 应降级成功");
@@ -35,10 +35,8 @@ pub fn lower_source(source: &str) -> MirModule {
             module: MODULE,
             index: functions.len() as u32,
         };
-        let function =
-            lower_straight_line_function(&hir, &analysis, hir_index, id).unwrap_or_else(|error| {
-                panic!("测试函数 functions[{hir_index}] 应能降级到 MIR：{error}")
-            });
+        let function = lower_straight_line_function(&hir, &analysis, hir_index, id)
+            .map_err(|error| format!("测试函数 functions[{hir_index}] 降级失败：{error}"))?;
         functions.push(function);
     }
     let module = MirModule {
@@ -46,8 +44,18 @@ pub fn lower_source(source: &str) -> MirModule {
         bindings: analysis,
         functions,
     };
-    validate_module(&module).expect("生成的 MIR 应通过结构验证");
-    module
+    validate_module(&module).map_err(|error| format!("生成的 MIR 结构无效：{error}"))?;
+    Ok(module)
+}
+
+pub fn lower_source(source: &str) -> MirModule {
+    try_lower_source(source).unwrap_or_else(|error| panic!("{error}\n源码：{source}"))
+}
+
+pub fn lower_source_should_fail(source: &str, fragment: &str) -> bool {
+    let error = try_lower_source(source).expect_err("预期 MIR 降级失败");
+    assert!(error.contains(fragment), "错误应包含 {fragment:?}：{error}");
+    true
 }
 
 struct Frame {
@@ -437,6 +445,12 @@ fn execute_instruction(
             let result = instruction.result.unwrap();
             let operand = read_value(values, *operand)?;
             values.insert(result, Object::string(operand.inspect()));
+        }
+        MirInstructionKind::TypeTest { operand, target } => {
+            let result = instruction.result.unwrap();
+            let operand = read_value(values, *operand)?;
+            let matched = fan_object::runtime_type_name(&operand) == target.runtime_kind();
+            values.insert(result, Object::Bool(matched));
         }
         MirInstructionKind::Binary { op, left, right } => {
             if matches!(op.as_str(), "且" | "或" | "&&" | "||") {

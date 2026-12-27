@@ -611,9 +611,9 @@ fn instruction_reference(instruction: &MirInstruction) -> Option<ReferenceId> {
 
 fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
     match &instruction.kind {
-        MirInstructionKind::Unary { operand, .. } | MirInstructionKind::Stringify { operand } => {
-            vec![*operand]
-        }
+        MirInstructionKind::Unary { operand, .. }
+        | MirInstructionKind::Stringify { operand }
+        | MirInstructionKind::TypeTest { operand, .. } => vec![*operand],
         MirInstructionKind::Binary { left, right, .. } => vec![*left, *right],
         MirInstructionKind::Store { value, .. } | MirInstructionKind::Declare { value, .. } => {
             vec![*value]
@@ -1724,6 +1724,69 @@ mod tests {
             vec![instruction(
                 Some(value_id(3)),
                 MirInstructionKind::Stringify { operand: foreign },
+            )],
+            Some(MirTerminator::Return {
+                values: vec![value_id(0)],
+                pos: POS,
+            }),
+        )])]);
+        assert_invalid(&module, "不属于函数");
+    }
+
+    #[test]
+    fn type_test检查operand和唯一结果() {
+        let kind = MirInstructionKind::TypeTest {
+            operand: value_id(0),
+            target: crate::MirPrimitiveType::Array,
+        };
+        let module = module_with(vec![function_with(vec![block(
+            0,
+            vec![
+                constant(0, 10),
+                instruction(Some(value_id(3)), kind.clone()),
+            ],
+            Some(MirTerminator::Return {
+                values: vec![value_id(3)],
+                pos: POS,
+            }),
+        )])]);
+        validate_module(&module).unwrap();
+
+        for (result, operand, fragment) in [
+            (Some(value_id(3)), value_id(99), "未定义的值"),
+            (None, value_id(0), "必须有结果"),
+            (Some(value_id(0)), value_id(0), "重复定义"),
+        ] {
+            let MirInstructionKind::TypeTest { target, .. } = kind else {
+                unreachable!()
+            };
+            let module = module_with(vec![function_with(vec![block(
+                0,
+                vec![
+                    constant(0, 10),
+                    instruction(result, MirInstructionKind::TypeTest { operand, target }),
+                ],
+                Some(MirTerminator::Return {
+                    values: vec![value_id(0)],
+                    pos: POS,
+                }),
+            )])]);
+            assert_invalid(&module, fragment);
+        }
+
+        let foreign = MirValueId {
+            module: MODULE,
+            function: 1,
+            index: 0,
+        };
+        let module = module_with(vec![function_with(vec![block(
+            0,
+            vec![instruction(
+                Some(value_id(3)),
+                MirInstructionKind::TypeTest {
+                    operand: foreign,
+                    target: crate::MirPrimitiveType::Integer,
+                },
             )],
             Some(MirTerminator::Return {
                 values: vec![value_id(0)],

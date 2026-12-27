@@ -109,6 +109,35 @@ pub struct MirInstruction {
     pub pos: Position,
 }
 
+/// 受限基本类型判断目标；不是完整语言类型系统或未来 LIR 类型表示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirPrimitiveType {
+    Integer,
+    Float,
+    String,
+    Boolean,
+    Byte,
+    Char,
+    Array,
+    Dict,
+}
+
+impl MirPrimitiveType {
+    /// 与既有 runtime_type_name 对应的稳定英文种类。
+    pub fn runtime_kind(self) -> &'static str {
+        match self {
+            Self::Integer => "integer",
+            Self::Float => "float",
+            Self::String => "string",
+            Self::Boolean => "boolean",
+            Self::Byte => "byte",
+            Self::Char => "char",
+            Self::Array => "array",
+            Self::Dict => "dict",
+        }
+    }
+}
+
 /// 首版最小指令集；不包含物理布局或运行时句柄。
 #[derive(Debug, Clone, PartialEq)]
 pub enum MirInstructionKind {
@@ -120,6 +149,11 @@ pub enum MirInstructionKind {
     /// 按现有对象显示约定转为字符串；不是源码一元运算符或自定义格式化分派。
     Stringify {
         operand: MirValueId,
+    },
+    /// 对 operand 做受限基本运行时种类判断，产生 Bool。
+    TypeTest {
+        operand: MirValueId,
+        target: MirPrimitiveType,
     },
     Binary {
         op: String,

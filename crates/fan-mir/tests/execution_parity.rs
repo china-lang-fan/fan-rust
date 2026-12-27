@@ -627,6 +627,104 @@ fn 读改写在直接递归各帧独立计算() {
 }
 
 #[test]
+fn 基本类型判断与参考引擎一致并穿透named() {
+    let source = "\
+定义 函数 f(任意 x)
+    返回 [x 是 整数, x 是 小数, x 是 布尔, x 是 数组, x 是 字典, x 是 字符串]
+结束
+";
+    for value in [
+        Object::Int(1),
+        Object::Float(1.5),
+        Object::Bool(true),
+        Object::Nil,
+    ] {
+        assert_object_parity(source, &[value]);
+    }
+
+    let literals = "\
+定义 函数 f()
+    变量 s = \"文本\"
+    变量 c = '界'
+    变量 t = pair()
+    返回 [s 是 字符串, c 是 字符, [] 是 数组, {} 是 字典, 空 是 整数, t 是 数组]
+结束
+定义 函数 pair()
+    返回 1, 2
+结束
+";
+    assert_object_parity(literals, &[]);
+
+    let module = lower_source("定义 函数 f(任意 x)\n返回 [x 是 整数, x 是 字节]\n结束\n");
+    assert_eq!(
+        execute(&module, vec![Object::named("状态", Object::Int(7))]).unwrap(),
+        Object::array(vec![Object::Bool(true), Object::Bool(false)])
+    );
+    assert_eq!(
+        execute(&module, vec![Object::Byte(7)]).unwrap(),
+        Object::array(vec![Object::Bool(false), Object::Bool(true)])
+    );
+}
+
+#[test]
+fn 类型判断保持调用顺序并覆盖循环递归和重复执行() {
+    let order = "\
+定义 函数 f(任意 n)
+    变量 xs = [n]
+    变量 a = mark(xs) 是 整数
+    变量 b = xs[0] 是 整数
+    当 n 大于 0 循环
+        如果 n 是 整数 那么
+            n--
+        结束
+    结束
+    返回 [a, b, n]
+结束
+定义 函数 mark(任意 xs)
+    xs[0]++
+    返回 xs[0]
+结束
+";
+    for n in [0, 3] {
+        assert_object_parity(order, &[Object::Int(n)]);
+    }
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        返回 0
+    结束
+    变量 ok = pair(n) 是 整数
+    如果 ok 那么
+        返回 n 加 f(n 减 1)
+    结束
+    返回 -1
+结束
+定义 函数 pair(任意 n)
+    返回 n
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 4] {
+        let expected = assert_object_parity(recursive, &[Object::Int(n)]);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), expected);
+        }
+    }
+
+    for target in ["状态", "空", "未知"] {
+        assert!(lower_source_should_fail(
+            &format!("定义 函数 f(任意 x)\n返回 x 是 {target}\n结束\n"),
+            "仅支持八种基本类型"
+        ));
+    }
+    assert!(lower_source_should_fail(
+        "定义 函数 f(任意 x)\n返回 x 转为 整数\n结束\n",
+        "TypeCast"
+    ));
+}
+
+#[test]
 fn 插值字符串标量容器与named显示正确() {
     let source = "定义 函数 f(任意 x)\n返回 \"前|${x}|${x}|后\"\n结束\n";
     for value in [
