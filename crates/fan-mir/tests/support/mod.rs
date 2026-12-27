@@ -1,7 +1,7 @@
 //! 仅用于集成测试的 MIR 执行与 tree/VM 参考辅助。
 //!
-//! 这里不是生产 VM：支持同模块直接调用和独立递归帧，不支持捕获、模块全局、
-//! 动态函数值、跨模块调用或运行时链接。
+//! 这里不是生产 VM：支持同模块直接调用、独立递归帧和显式 NativeAlias 的测试 Runtime 调用，
+//! 不支持捕获、模块全局、动态函数值、跨模块调用或通用模块链接。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -27,13 +27,18 @@ pub fn lower_source(source: &str) -> MirModule {
     let hir = fan_hir::lower_program(&program).expect("HIR 应降级成功");
     let analysis = analyze_bindings(&hir, MODULE).expect("绑定分析应成功");
     let mut functions = Vec::with_capacity(hir.functions.len());
-    for (index, _) in hir.functions.iter().enumerate() {
+    for (hir_index, hir_function) in hir.functions.iter().enumerate() {
+        if hir_function.native.is_some() {
+            continue;
+        }
         let id = MirFunctionId {
             module: MODULE,
-            index: index as u32,
+            index: functions.len() as u32,
         };
-        let function = lower_straight_line_function(&hir, &analysis, index, id)
-            .unwrap_or_else(|error| panic!("测试函数 functions[{index}] 应能降级到 MIR：{error}"));
+        let function =
+            lower_straight_line_function(&hir, &analysis, hir_index, id).unwrap_or_else(|error| {
+                panic!("测试函数 functions[{hir_index}] 应能降级到 MIR：{error}")
+            });
         functions.push(function);
     }
     let module = MirModule {
@@ -63,6 +68,17 @@ pub fn execute_named(
     module: &MirModule,
     function_name: Option<&str>,
     args: Vec<Object>,
+) -> Result<Object, String> {
+    let runtime = Rc::new(RefCell::new(fan_object::Runtime::new()));
+    fan_eval::register_builtins(&mut runtime.borrow_mut());
+    execute_named_with_runtime(module, function_name, args, runtime)
+}
+
+pub fn execute_named_with_runtime(
+    module: &MirModule,
+    function_name: Option<&str>,
+    args: Vec<Object>,
+    runtime: Rc<RefCell<fan_object::Runtime>>,
 ) -> Result<Object, String> {
     validate_module(module).map_err(|error| format!("模块结构无效：{error}"))?;
     let function_index = match function_name {
@@ -110,7 +126,12 @@ pub fn execute_named(
             tick(&mut steps, current)?;
             frames[frame_index].instruction_index += 1;
 
-            if let MirInstructionKind::Call { target, args, .. } = &instruction.kind {
+            if let MirInstructionKind::Call {
+                reference,
+                target,
+                args,
+            } = &instruction.kind
+            {
                 let result = instruction
                     .result
                     .ok_or_else(|| format!("Call 缺少结果 ValueId：{:?}", instruction.pos))?;
@@ -118,13 +139,49 @@ pub fn execute_named(
                     .iter()
                     .map(|value| read_value(&frames[frame_index].values, *value))
                     .collect::<Result<Vec<_>, _>>()?;
-                let target = target.ok_or_else(|| {
-                    format!(
-                        "测试执行器不支持未链接/动态 Call（位置 {:?}）",
-                        instruction.pos
-                    )
-                })?;
-                let callee_index = function_index_for_declaration(module, target)?;
+                let Some(target) = target else {
+                    let spec = native_spec_for_reference(module, *reference).ok_or_else(|| {
+                        format!(
+                            "测试执行器不支持未链接/动态 Call（位置 {:?}）",
+                            instruction.pos
+                        )
+                    })?;
+                    let native = runtime.borrow().lookup_native(spec).ok_or_else(|| {
+                        format!(
+                            "未注册 native 契约 {spec:?}（调用位置 {:?}）",
+                            instruction.pos
+                        )
+                    })?;
+                    native.check_arity(call_args.len()).map_err(|error| {
+                        format!(
+                            "native {spec:?} 参数无效（位置 {:?}）：{error}",
+                            instruction.pos
+                        )
+                    })?;
+                    let native_result = {
+                        let mut runtime = runtime.borrow_mut();
+                        (native.func)(&mut runtime, call_args).map_err(|error| {
+                            format!(
+                                "native {spec:?} 执行失败（位置 {:?}）：{error}",
+                                instruction.pos
+                            )
+                        })?
+                    };
+                    let value = match native_result.as_slice() {
+                        [] => Object::Nil,
+                        [value] => value.clone(),
+                        values => {
+                            return Err(format!(
+                                "native {spec:?} 返回 {} 个值；多值 native 返回尚未支持（位置 {:?}）",
+                                values.len(),
+                                instruction.pos
+                            ));
+                        }
+                    };
+                    frames[frame_index].values.insert(result, value);
+                    continue;
+                };
+                let callee_index = function_index_for_declaration(module, *target)?;
                 let callee = &module.functions[callee_index];
                 check_arity(callee, &call_args)
                     .map_err(|error| format!("调用 {} 时参数无效：{error}", callee.name))?;
@@ -231,6 +288,18 @@ fn check_arity(function: &MirFunction, args: &[Object]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn native_spec_for_reference(module: &MirModule, reference: fan_mir::ReferenceId) -> Option<&str> {
+    module
+        .bindings
+        .references
+        .get(reference.index as usize)
+        .filter(|record| record.id == reference)
+        .and_then(|record| match &record.resolution {
+            Resolution::NativeAlias { spec, .. } => Some(spec.as_str()),
+            _ => None,
+        })
 }
 
 fn function_index_for_declaration(

@@ -1,8 +1,8 @@
 //! 普通顶层函数的 HIR→MIR 降级。
 //!
 //! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat/Times、
-//! Break/Continue、Switch、局部读改写，以及不可重写的同模块根函数直接调用；不处理动态/外部调用、
-//! ForEach、容器、闭包、Defer、Spawn 或类型检查。
+//! Break/Continue、Switch、局部读改写、不可重写的同模块根函数直接调用，以及身份已验证的显式
+//! NativeAlias 调用；不处理一般动态/外部调用、ForEach、容器、闭包、Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
 use std::fmt;
@@ -912,7 +912,13 @@ impl FunctionLowering<'_> {
                     .references
                     .get(reference_id.index as usize)
                     .expect("刚验证的 Call 引用应存在");
-                let target = self.direct_call_target(reference)?;
+                let target = match &reference.resolution {
+                    Resolution::NativeAlias { .. } => {
+                        self.validate_native_call(reference)?;
+                        None
+                    }
+                    _ => Some(self.direct_call_target(reference)?),
+                };
                 let mut call_args = Vec::with_capacity(args.len());
                 for arg in args {
                     call_args.push(self.lower_expr(arg)?);
@@ -920,7 +926,7 @@ impl FunctionLowering<'_> {
                 Ok(self.emit_result(
                     MirInstructionKind::Call {
                         reference: reference_id,
-                        target: Some(target),
+                        target,
                         args: call_args,
                     },
                     pos,
@@ -1106,6 +1112,67 @@ impl FunctionLowering<'_> {
                     "{} 是顶层函数；当前只支持直接 Call，不支持把根函数作为普通函数值读取",
                     reference.name
                 ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_native_call(&self, reference: &NameReference) -> MirLowerResult<()> {
+        let pos = reference.pos;
+        let name = &reference.name;
+        let Resolution::NativeAlias { binding, spec } = &reference.resolution else {
+            return Err(self.error(pos, format!("{name} 不是 NativeAlias 调用")));
+        };
+        if spec.is_empty() {
+            return Err(self.error(pos, format!("{name} 的 native 契约名为空，拒绝降级")));
+        }
+        if binding.module != self.analysis.module {
+            return Err(self.error(pos, format!("{name} 的 native 目标属于其他模块")));
+        }
+        let binding_record = self
+            .analysis
+            .binding(*binding)
+            .ok_or_else(|| self.error(pos, format!("{name} 的 native 绑定 {binding:?} 不存在")))?;
+        let binding_declaration = self.analysis.declaration(binding_record.declaration);
+        if binding_declaration
+            .as_ref()
+            .and_then(|declaration| declaration.binding)
+            != Some(*binding)
+        {
+            return Err(self.error(
+                pos,
+                format!("{name} 的 native 绑定 {binding:?} 的所属声明未指回该绑定"),
+            ));
+        }
+
+        let declarations: Vec<_> = self
+            .analysis
+            .declarations
+            .iter()
+            .filter(|declaration| declaration.binding == Some(*binding))
+            .collect();
+        if declarations.len() != 1
+            || declarations[0].kind != BindingKind::RootFunction
+            || declarations[0].native_spec.as_ref() != Some(spec)
+        {
+            return Err(self.error(
+                pos,
+                format!("{name} 的 NativeAlias 与唯一 native RootFunction 声明不一致，拒绝降级"),
+            ));
+        }
+        let target = declarations[0];
+        let function_matches = self.program.functions.iter().filter(|function| {
+            function.name == target.name
+                && function.pos == target.pos
+                && function
+                    .native
+                    .as_ref()
+                    .is_some_and(|native| native.spec == *spec)
+        });
+        if function_matches.count() != 1 {
+            return Err(self.error(
+                pos,
+                format!("{name} 的 native 声明不能唯一对应 HIR 顶层函数及契约 {spec}"),
             ));
         }
         Ok(())
@@ -2638,6 +2705,202 @@ x = 2
     }
 
     #[test]
+    fn 显式native调用保留引用且target为空并确定性降级() {
+        let source = "\
+定义 原生(\"trunc\") 函数 截断(任意 x)
+    返回 空
+结束
+定义 函数 f(任意 x)
+    返回 截断(x 加 1)
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_straight_line_function(&program, &analysis, 1, FUNCTION).unwrap();
+        let calls: Vec<_> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(|instruction| match &instruction.kind {
+                MirInstructionKind::Call {
+                    reference,
+                    target,
+                    args,
+                } => Some((instruction, reference, target, args)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "{function:#?}");
+        let (instruction, reference, target, args) = calls[0];
+        assert_eq!(*target, None);
+        assert_eq!(args.len(), 1);
+        let reference_record = analysis
+            .references
+            .iter()
+            .find(|record| record.id == *reference)
+            .unwrap();
+        let Resolution::NativeAlias { binding, spec } = &reference_record.resolution else {
+            panic!("应为 NativeAlias：{reference_record:?}");
+        };
+        assert_eq!(spec, "trunc");
+        let declaration = analysis
+            .declarations
+            .iter()
+            .find(|declaration| declaration.binding == Some(*binding))
+            .unwrap();
+        assert_eq!(declaration.native_spec.as_deref(), Some("trunc"));
+        assert_eq!(declaration.name, "截断");
+        assert_eq!(instruction.pos.line, reference_record.pos.line);
+        assert_eq!(instruction.pos.column, reference_record.pos.column);
+        assert_eq!(
+            lower_straight_line_function(&program, &analysis, 1, FUNCTION).unwrap(),
+            function
+        );
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn native别名契约和声明身份异常均明确拒绝() {
+        let source = "\
+定义 原生(\"trunc\") 函数 截断(任意 x)
+    返回 空
+结束
+定义 函数 f(任意 x)
+    返回 截断(x)
+结束
+";
+        let native_reference = |analysis: &BindingAnalysis| {
+            analysis
+                .references
+                .iter()
+                .find(|reference| matches!(reference.resolution, Resolution::NativeAlias { .. }))
+                .expect("应有 NativeAlias")
+                .clone()
+        };
+
+        let (program, mut analysis) = fixture(source);
+        let reference = native_reference(&analysis);
+        let Resolution::NativeAlias { spec, .. } = &mut analysis
+            .references
+            .iter_mut()
+            .find(|candidate| candidate.id == reference.id)
+            .unwrap()
+            .resolution
+        else {
+            unreachable!()
+        };
+        *spec = "ord".to_string();
+        let error = lower_straight_line_function(&program, &analysis, 1, FUNCTION)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("与唯一 native RootFunction 声明不一致"),
+            "{error}"
+        );
+
+        let (program, mut analysis) = fixture(source);
+        let reference = native_reference(&analysis);
+        let Resolution::NativeAlias { spec, .. } = &mut analysis
+            .references
+            .iter_mut()
+            .find(|candidate| candidate.id == reference.id)
+            .unwrap()
+            .resolution
+        else {
+            unreachable!()
+        };
+        spec.clear();
+        let error = lower_straight_line_function(&program, &analysis, 1, FUNCTION)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("契约名为空"), "{error}");
+
+        let (program, mut analysis) = fixture(source);
+        let reference = native_reference(&analysis);
+        let Resolution::NativeAlias { binding, .. } = &reference.resolution else {
+            unreachable!()
+        };
+        let declaration = analysis
+            .declarations
+            .iter()
+            .find(|declaration| declaration.binding == Some(*binding))
+            .unwrap()
+            .clone();
+        let duplicate_id = fan_hir::DeclarationId {
+            index: analysis.declarations.len() as u32,
+            ..declaration.id
+        };
+        let mut duplicate = declaration;
+        duplicate.id = duplicate_id;
+        analysis.declarations.push(duplicate);
+        let error = lower_straight_line_function(&program, &analysis, 1, FUNCTION)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("唯一 native RootFunction"), "{error}");
+
+        let (program, mut analysis) = fixture(source);
+        let reference = native_reference(&analysis);
+        let Resolution::NativeAlias { binding, .. } = &mut analysis
+            .references
+            .iter_mut()
+            .find(|candidate| candidate.id == reference.id)
+            .unwrap()
+            .resolution
+        else {
+            unreachable!()
+        };
+        binding.index += 10_000;
+        let error = lower_straight_line_function(&program, &analysis, 1, FUNCTION)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("native 绑定"), "{error}");
+
+        let (program, mut analysis) = fixture(source);
+        let reference = native_reference(&analysis);
+        let Resolution::NativeAlias { binding, .. } = &mut analysis
+            .references
+            .iter_mut()
+            .find(|candidate| candidate.id == reference.id)
+            .unwrap()
+            .resolution
+        else {
+            unreachable!()
+        };
+        binding.module = AnalysisModuleId(99);
+        let error = lower_straight_line_function(&program, &analysis, 1, FUNCTION)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("native 目标属于其他模块"), "{error}");
+
+        let (program, mut analysis) = fixture(source);
+        let reference = native_reference(&analysis);
+        analysis
+            .references
+            .retain(|candidate| candidate.id != reference.id);
+        let error = lower_straight_line_function(&program, &analysis, 1, FUNCTION)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("找不到 截断 的 Call"), "{error}");
+
+        let (program, mut analysis) = fixture(source);
+        analysis.references.push(reference);
+        let error = lower_straight_line_function(&program, &analysis, 1, FUNCTION)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("匹配多个 Call"), "{error}");
+
+        let (mut program, analysis) = fixture(source);
+        program.functions[0]
+            .native
+            .as_mut()
+            .expect("native 声明")
+            .spec = "ord".to_string();
+        let error = lower_straight_line_function(&program, &analysis, 1, FUNCTION)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("不能唯一对应 HIR 顶层函数及契约"), "{error}");
+    }
+
+    #[test]
     fn 可重写局部和外部调用均明确拒绝() {
         let cases = [
             (
@@ -2653,10 +2916,6 @@ x = 2
                 "局部或非根词法捕获",
             ),
             (
-                "定义 原生(\"sqrt\") 函数 平方根(任意 x)\n返回 空\n结束\n定义 函数 f(任意 x)\n返回 平方根(x)\n结束\n",
-                "调用分类为 NativeAlias",
-            ),
-            (
                 "导入 \"工具\" 作为 工具\n定义 函数 f()\n返回 工具.值()\n结束\n",
                 "尚未支持表达式：MethodCall",
             ),
@@ -2664,10 +2923,7 @@ x = 2
                 "定义 函数 f(任意 x)\n返回 打印(x)\n结束\n",
                 "RuntimeFallback",
             ),
-            (
-                "定义 函数 f()\n返回 f\n结束\n",
-                "只支持直接 Call",
-            ),
+            ("定义 函数 f()\n返回 f\n结束\n", "只支持直接 Call"),
             (
                 "定义 函数 f(任意 x)\n返回 f(x)(1)\n结束\n",
                 "尚未支持表达式：IndirectCall",

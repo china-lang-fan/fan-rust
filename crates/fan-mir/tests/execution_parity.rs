@@ -627,6 +627,127 @@ fn 读改写在直接递归各帧独立计算() {
 }
 
 #[test]
+fn 显式native调用在递归帧和重复执行中与参考引擎一致() {
+    let source = "\
+定义 原生(\"trunc\") 函数 截断(任意 值)
+    返回 空
+结束
+定义 原生(\"ord\") 函数 编码点(任意 值)
+    返回 空
+结束
+定义 原生(\"char\") 函数 字符(任意 值)
+    返回 空
+结束
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        返回 编码点(字符(截断(65.9)))
+    结束
+    返回 编码点(字符(截断(65.9))) 加 截断(2.9) 加 f(n 减 1)
+结束
+";
+    for (n, expected) in [(0, 65), (1, 132), (4, 333), (6, 467)] {
+        assert_eq!(assert_i64_parity(source, &[n]), expected);
+    }
+
+    let module = lower_source(source);
+    for _ in 0..2 {
+        assert_eq!(
+            execute_named(&module, Some("f"), vec![Object::Int(4)]).unwrap(),
+            Object::Int(333)
+        );
+    }
+}
+
+#[test]
+fn native未注册arity和宿主错误明确失败() {
+    let arity = "\
+定义 原生(\"trunc\") 函数 截断(任意 值)
+    返回 空
+结束
+定义 函数 f()
+    返回 截断()
+结束
+";
+    let module = lower_source(arity);
+    let error = execute(&module, vec![]).unwrap_err();
+    assert!(
+        error.contains("trunc") && error.contains("至少需要 1"),
+        "{error}"
+    );
+
+    let host_error = arity.replace("截断()", "截断(\"不是数字\")");
+    let module = lower_source(&host_error);
+    let error = execute(&module, vec![]).unwrap_err();
+    assert!(
+        error.contains("trunc") && error.contains("不能截断为整数"),
+        "{error}"
+    );
+
+    let unregistered = "\
+定义 原生(\"trunc\") 函数 截断(任意 值)
+    返回 空
+结束
+定义 函数 f()
+    返回 截断(1.9)
+结束
+";
+    let mut module = lower_source(unregistered);
+    for reference in &mut module.bindings.references {
+        if let Resolution::NativeAlias { spec, .. } = &mut reference.resolution {
+            *spec = "missing.native".to_string();
+        }
+    }
+    for declaration in &mut module.bindings.declarations {
+        if declaration.native_spec.as_deref() == Some("trunc") {
+            declaration.native_spec = Some("missing.native".to_string());
+        }
+    }
+    let error = execute(&module, vec![]).unwrap_err();
+    assert!(
+        error.contains("未注册 native 契约") && error.contains("missing.native"),
+        "{error}"
+    );
+}
+
+#[test]
+fn native零结果归一为nil且多结果明确拒绝() {
+    let source = "\
+定义 原生(\"trunc\") 函数 截断(任意 值)
+    返回 空
+结束
+定义 函数 f()
+    返回 截断(1.9)
+结束
+";
+    let module = lower_source(source);
+
+    let runtime = std::rc::Rc::new(std::cell::RefCell::new(fan_object::Runtime::new()));
+    runtime
+        .borrow_mut()
+        .register_native(std::rc::Rc::new(fan_object::Builtin::new(
+            "trunc",
+            Some(1),
+            std::rc::Rc::new(|_runtime, _args| Ok(vec![])),
+        )));
+    let result = execute_named_with_runtime(&module, None, vec![], runtime).unwrap();
+    assert_eq!(result, Object::Nil);
+
+    let runtime = std::rc::Rc::new(std::cell::RefCell::new(fan_object::Runtime::new()));
+    runtime
+        .borrow_mut()
+        .register_native(std::rc::Rc::new(fan_object::Builtin::new(
+            "trunc",
+            Some(1),
+            std::rc::Rc::new(|_runtime, _args| Ok(vec![Object::Int(1), Object::Int(2)])),
+        )));
+    let error = execute_named_with_runtime(&module, None, vec![], runtime).unwrap_err();
+    assert!(
+        error.contains("返回 2 个值") && error.contains("多值 native"),
+        "{error}"
+    );
+}
+
+#[test]
 fn 非布尔branch和参数数量错误不panic() {
     let module = lower_source("定义 函数 f(任意 x)\n如果 x 那么\n返回 1\n结束\n返回 0\n结束\n");
     let error = execute(&module, vec![Object::Int(1)]).unwrap_err();
