@@ -478,6 +478,17 @@ fn execute_instruction(
             }
             values.insert(result, Object::Dict(dict));
         }
+        MirInstructionKind::ArrayLen { target } => {
+            let result = instruction.result.unwrap();
+            let target = read_value(values, *target)?;
+            let Object::Array(array) = target.unwrap_named() else {
+                return Err(format!(
+                    "当前测试 MIR 的 ArrayLen/ForEach 仅支持数组，实际目标为 {}：{pos:?}",
+                    target.kind()
+                ));
+            };
+            values.insert(result, Object::Int(array.len() as i64));
+        }
         MirInstructionKind::IndexGet { target, index } => {
             let result = instruction.result.unwrap();
             let target = read_value(values, *target)?;

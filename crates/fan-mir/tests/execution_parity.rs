@@ -873,6 +873,157 @@ fn 数组跨递归帧共享且每帧新建数组互不混淆() {
 }
 
 #[test]
+fn 数组foreach空数组序号continue和break与参考引擎一致() {
+    let source = "\
+定义 函数 f(任意 n, 任意 mode)
+    变量 xs = [10, 20, 30, 40]
+    如果 n 等于 0 那么
+        xs = []
+    结束
+    变量 合计 = 0
+    遍历 xs 中的 项 序号
+        如果 mode 等于 1 且 序号 等于 1 那么
+            继续
+        结束
+        如果 mode 等于 2 且 序号 等于 2 那么
+            跳出
+        结束
+        判断 序号
+        为 3 则
+            合计 = 合计 加 100
+        其他
+            合计 = 合计 加 项 加 序号
+        结束
+    结束
+    返回 合计
+结束
+";
+    for (n, mode, expected) in [(0, 0, 0), (4, 0, 163), (4, 1, 142), (4, 2, 31)] {
+        assert_eq!(assert_i64_parity(source, &[n, mode]), expected);
+    }
+
+    let module = lower_source(source);
+    for _ in 0..2 {
+        assert_eq!(
+            execute(&module, vec![Object::Int(4), Object::Int(0)]).unwrap(),
+            Object::Int(163)
+        );
+    }
+}
+
+#[test]
+fn foreach嵌套循环提前return和递归帧与参考引擎一致() {
+    let nested = "\
+定义 函数 f(任意 n)
+    变量 结果 = []
+    遍历 [1, 2, 3] 中的 外层 外层序号
+        遍历 [10, 20] 中的 内层 内层序号
+            如果 外层 等于 2 且 内层序号 等于 0 那么
+                继续
+            结束
+            如果 外层 等于 3 且 内层 等于 20 那么
+                跳出
+            结束
+            结果 = 结果 加 [外层 乘 100 加 外层序号 乘 10 加 内层 加 内层序号]
+        结束
+        如果 外层序号 大于等于 n 那么
+            跳出
+        结束
+    结束
+    返回 结果
+结束
+";
+    for n in [0, 1, 3] {
+        let result = assert_object_parity(nested, &[Object::Int(n)]);
+        let Object::Array(array) = result else {
+            panic!("应返回数组：{result:?}");
+        };
+        assert!(!array.elements().is_empty());
+    }
+
+    let early_return = "\
+定义 函数 f(任意 target)
+    遍历 [1, 2, 3] 中的 项 序号
+        如果 项 等于 target 那么
+            返回 [项, 序号]
+        结束
+    结束
+    返回 []
+结束
+";
+    for target in [0, 2, 3] {
+        let result = assert_object_parity(early_return, &[Object::Int(target)]);
+        let Object::Array(array) = result else {
+            panic!("应返回数组：{result:?}");
+        };
+        assert_eq!(array.len(), if target == 0 { 0 } else { 2 });
+    }
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    变量 xs = [0, 0, 0]
+    变量 合计 = 递归(n, xs)
+    返回 合计 加 xs[n] 乘 100
+结束
+定义 函数 递归(任意 n, 任意 xs)
+    变量 小计 = 0
+    遍历 xs 中的 项 序号
+        xs[序号] = n 乘 10 加 序号
+        小计 = 小计 加 xs[序号]
+    结束
+    如果 n 等于 0 那么
+        返回 小计
+    结束
+    返回 小计 加 递归(n 减 1, xs)
+结束
+";
+    for (n, expected) in [(0, 3), (1, 136), (2, 299)] {
+        assert_eq!(assert_i64_parity(recursive, &[n]), expected);
+    }
+}
+
+#[test]
+fn foreach共享数组元素替换和非数组目标明确失败() {
+    let source = "\
+定义 函数 f()
+    变量 xs = [1, 2, 3]
+    变量 ys = xs
+    遍历 xs 中的 项 序号
+        ys[序号] = 项 乘 10
+    结束
+    返回 xs
+结束
+";
+    let result = assert_object_parity(source, &[]);
+    let Object::Array(array) = result else {
+        panic!("应返回数组：{result:?}");
+    };
+    assert_eq!(
+        array.elements(),
+        vec![Object::Int(10), Object::Int(20), Object::Int(30)]
+    );
+
+    let generic = "\
+定义 函数 f(任意 xs)
+    遍历 xs 中的 项 序号
+        返回 项
+    结束
+    返回 空
+结束
+";
+    let module = lower_source(generic);
+    for target in [
+        Object::string("abc"),
+        Object::Dict(fan_object::FanDict::new()),
+        Object::Nil,
+        Object::Int(1),
+    ] {
+        let error = execute(&module, vec![target]).unwrap_err();
+        assert!(error.contains("ArrayLen/ForEach 仅支持数组"), "{error}");
+    }
+}
+
+#[test]
 fn 数组越界非整数下标和非数组目标明确失败() {
     let get = "\
 定义 函数 f(任意 a, 任意 i)

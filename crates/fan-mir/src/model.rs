@@ -157,6 +157,10 @@ pub enum MirInstructionKind {
     DictLiteral {
         entries: Vec<MirDictEntry>,
     },
+    /// 查询 target 容器的当前长度；不表示物理计数器或迭代器。
+    ArrayLen {
+        target: MirValueId,
+    },
     /// 从 target 容器读取 index；测试执行支持数组和字典。
     IndexGet {
         target: MirValueId,

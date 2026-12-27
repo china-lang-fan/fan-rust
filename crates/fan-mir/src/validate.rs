@@ -627,6 +627,7 @@ fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
             .iter()
             .flat_map(|entry| [entry.key, entry.value])
             .collect(),
+        MirInstructionKind::ArrayLen { target } => vec![*target],
         MirInstructionKind::IndexGet { target, index } => vec![*target, *index],
         MirInstructionKind::IndexSet {
             target,
@@ -1374,13 +1375,19 @@ mod tests {
     }
 
     #[test]
-    fn 数组和下标指令检查全部操作数与结果形态() {
+    fn 数组长度和下标指令检查全部操作数与结果形态() {
         let values = vec![constant(0, 10), constant(1, 1), constant(2, 20)];
         let valid = vec![
             instruction(
                 Some(value_id(3)),
                 MirInstructionKind::ArrayLiteral {
                     elements: vec![value_id(0), value_id(2)],
+                },
+            ),
+            instruction(
+                Some(value_id(5)),
+                MirInstructionKind::ArrayLen {
+                    target: value_id(3),
                 },
             ),
             instruction(
@@ -1414,6 +1421,9 @@ mod tests {
         let bad_operands = [
             MirInstructionKind::ArrayLiteral {
                 elements: vec![value_id(99)],
+            },
+            MirInstructionKind::ArrayLen {
+                target: value_id(99),
             },
             MirInstructionKind::IndexGet {
                 target: value_id(99),
@@ -1460,6 +1470,12 @@ mod tests {
 
         let wrong_shapes = [
             instruction(None, MirInstructionKind::ArrayLiteral { elements: vec![] }),
+            instruction(
+                None,
+                MirInstructionKind::ArrayLen {
+                    target: value_id(0),
+                },
+            ),
             instruction(
                 None,
                 MirInstructionKind::IndexGet {

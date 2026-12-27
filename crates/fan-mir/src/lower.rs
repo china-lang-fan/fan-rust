@@ -1,8 +1,8 @@
 //! 普通顶层函数的 HIR→MIR 降级。
 //!
 //! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat/Times、
-//! Break/Continue、Switch、局部读改写、无 Spread 数组/字典与下标读写、不可重写的同模块根函数直接调用，
-//! 以及身份已验证的显式 NativeAlias 调用；不处理一般动态/外部调用、ForEach、字典 Spread、对象、闭包、
+//! Break/Continue、Switch、局部读改写、无 Spread 数组/字典与下标读写、受限数组 ForEach、不可重写的同模块根函数直接调用，
+//! 以及身份已验证的显式 NativeAlias 调用；不处理一般动态/外部调用、字符串/字典 ForEach、字典 Spread、对象、闭包、
 //! Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
@@ -573,6 +573,131 @@ impl FunctionLowering<'_> {
         Ok(())
     }
 
+    fn lower_foreach(
+        &mut self,
+        iterable: &HirExpr,
+        element: &str,
+        index: Option<&str>,
+        body: &[HirStmt],
+        pos: Position,
+    ) -> MirLowerResult<()> {
+        let element_declaration = self
+            .find_declaration(element, pos, BindingKind::ForElement)?
+            .id;
+        let element_binding = self.declaration_binding(element_declaration, element, pos)?;
+        let index_identity = index
+            .map(|name| {
+                let declaration = self.find_declaration(name, pos, BindingKind::ForIndex)?;
+                let binding = self.declaration_binding(declaration.id, name, pos)?;
+                Ok::<_, MirLowerError>((declaration.id, binding))
+            })
+            .transpose()?;
+
+        let array = self.lower_expr(iterable)?;
+        let iterable_end = self.blocks[self.current_block].id;
+        let initial = self.emit_result(MirInstructionKind::Constant(MirConstant::Int(0)), pos);
+
+        let condition = self.create_block();
+        let body_block = self.create_block();
+        let increment = self.create_block();
+        let exit_block = self.create_block();
+        self.terminate_jump(condition, pos);
+
+        self.switch_to(condition);
+        let counter = self.emit_result(
+            MirInstructionKind::Phi {
+                inputs: vec![MirPhiArg {
+                    block: iterable_end,
+                    value: initial,
+                }],
+            },
+            pos,
+        );
+        let len = self.emit_result(MirInstructionKind::ArrayLen { target: array }, pos);
+        let exhausted = self.emit_result(
+            MirInstructionKind::Binary {
+                op: "小于".to_string(),
+                left: counter,
+                right: len,
+            },
+            pos,
+        );
+        self.blocks[self.current_block].terminator = Some(MirTerminator::Branch {
+            condition: exhausted,
+            then_block: body_block,
+            else_block: exit_block,
+            pos,
+        });
+
+        self.switch_to(body_block);
+        let item = self.emit_result(
+            MirInstructionKind::IndexGet {
+                target: array,
+                index: counter,
+            },
+            pos,
+        );
+        self.emit_void(
+            MirInstructionKind::Declare {
+                declaration: element_declaration,
+                binding: element_binding,
+                value: item,
+            },
+            pos,
+        );
+        if let Some((declaration, binding)) = index_identity {
+            self.emit_void(
+                MirInstructionKind::Declare {
+                    declaration,
+                    binding,
+                    value: counter,
+                },
+                pos,
+            );
+        }
+
+        self.loops.push(LoopTargets {
+            continue_target: increment,
+            break_target: exit_block,
+        });
+        let body_result = self.lower_body(body);
+        self.loops.pop();
+        body_result?;
+        self.terminate_jump_if_open(increment, pos);
+
+        self.switch_to(increment);
+        let one = self.emit_result(MirInstructionKind::Constant(MirConstant::Int(1)), pos);
+        let next_index = self.emit_result(
+            MirInstructionKind::Binary {
+                op: "加".to_string(),
+                left: counter,
+                right: one,
+            },
+            pos,
+        );
+        self.terminate_jump(condition, pos);
+
+        let condition_index = self
+            .blocks
+            .iter()
+            .position(|block| block.id == condition)
+            .expect("刚创建的条件块应存在");
+        let phi = self.blocks[condition_index]
+            .instructions
+            .first_mut()
+            .expect("条件块首条指令应为计数 Phi");
+        let MirInstructionKind::Phi { inputs } = &mut phi.kind else {
+            panic!("条件块首条指令应为计数 Phi");
+        };
+        inputs.push(MirPhiArg {
+            block: increment,
+            value: next_index,
+        });
+
+        self.switch_to(exit_block);
+        Ok(())
+    }
+
     fn lower_switch(
         &mut self,
         subject: &Option<HirExpr>,
@@ -684,7 +809,9 @@ impl FunctionLowering<'_> {
             let statement = if is_break { "跳出" } else { "继续" };
             self.error(
                 pos,
-                format!("{statement} 只能出现在 While/Repeat/Times 循环内；其他循环尚未支持"),
+                format!(
+                    "{statement} 只能出现在 While/Repeat/Times/ForEach 循环内；其他循环尚未支持"
+                ),
             )
         })?;
         let target = if is_break {
@@ -869,6 +996,13 @@ impl FunctionLowering<'_> {
             } => self.lower_while(condition, body, *pos),
             HirStmt::Repeat { body, until, pos } => self.lower_repeat(body, until, *pos),
             HirStmt::Times { count, body, pos } => self.lower_times(count, body, *pos),
+            HirStmt::ForEach {
+                iterable,
+                element,
+                index,
+                body,
+                pos,
+            } => self.lower_foreach(iterable, element, index.as_deref(), body, *pos),
             HirStmt::Switch {
                 subject,
                 branches,
@@ -1651,6 +1785,9 @@ mod tests {
                             .join(", "),
                         result.unwrap()
                     ),
+                    MirInstructionKind::ArrayLen { target } => {
+                        format!("array-len v{} -> v{}", target.index, result.unwrap())
+                    }
                     MirInstructionKind::IndexGet { target, index } => format!(
                         "index-get v{} v{} -> v{}",
                         target.index,
@@ -2353,6 +2490,236 @@ x = 2
         assert_branch(&function, 3, 5, 4);
         assert_jump(&function, 5, 4);
         assert_jump(&function, 4, 0);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn 数组foreach生成计数phi长度条件和真实迭代声明() {
+        let source = "\
+定义 函数 f(任意 xs)
+    变量 合计 = 0
+    遍历 xs 中的 项 序号
+        合计 = 合计 加 项 加 序号
+    结束
+    返回 合计
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+
+        assert_jump(&function, 0, 1);
+        assert_branch(&function, 1, 2, 4);
+        assert_jump(&function, 2, 3);
+        assert_jump(&function, 3, 1);
+
+        let condition = &function.blocks[1].instructions;
+        let MirInstructionKind::Phi { inputs } = &condition[0].kind else {
+            panic!("条件块首条应为计数 Phi：{function:#?}");
+        };
+        assert_eq!(inputs.len(), 2);
+        let initial = function.blocks[0]
+            .instructions
+            .iter()
+            .rfind(|instruction| {
+                matches!(
+                    instruction.kind,
+                    MirInstructionKind::Constant(MirConstant::Int(0))
+                )
+            })
+            .unwrap()
+            .result
+            .unwrap();
+        let next = function.blocks[3].instructions[1].result.unwrap();
+        assert_eq!(inputs[0].block.index, 0);
+        assert_eq!(inputs[0].value, initial);
+        assert_eq!(inputs[1].block.index, 3);
+        assert_eq!(inputs[1].value, next);
+
+        let counter = condition[0].result.unwrap();
+        let MirInstructionKind::ArrayLen { target: array } = condition[1].kind else {
+            panic!("长度条件前应有 ArrayLen：{function:#?}");
+        };
+        let iterable_value = function.blocks[0]
+            .instructions
+            .iter()
+            .find(|instruction| matches!(instruction.kind, MirInstructionKind::Load { .. }))
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(array, iterable_value, "iterable 只求值一次并复用 ValueId");
+        let MirInstructionKind::Binary {
+            op,
+            left,
+            right: len,
+        } = &condition[2].kind
+        else {
+            panic!("应生成小于条件：{function:#?}");
+        };
+        assert_eq!(op, "小于");
+        assert_eq!(*left, counter);
+        assert_eq!(*len, condition[1].result.unwrap());
+        let MirTerminator::Branch {
+            condition: branch, ..
+        } = function.blocks[1].terminator.as_ref().unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(*branch, condition[2].result.unwrap());
+
+        let body = &function.blocks[2].instructions;
+        let MirInstructionKind::IndexGet {
+            target: item_array,
+            index: item_index,
+        } = body[0].kind
+        else {
+            panic!("body 首条应为 IndexGet：{function:#?}");
+        };
+        assert_eq!(item_array, array);
+        assert_eq!(item_index, counter);
+        let MirInstructionKind::Declare {
+            declaration: element_decl,
+            binding: element_binding,
+            value: item,
+        } = body[1].kind
+        else {
+            panic!("第二条应为元素 Declare：{function:#?}");
+        };
+        assert_eq!(item, body[0].result.unwrap());
+        let element = analysis.declaration(element_decl).unwrap();
+        assert_eq!(element.name, "项");
+        assert_eq!(element.kind, BindingKind::ForElement);
+        assert_eq!(element.binding, Some(element_binding));
+        let MirInstructionKind::Declare {
+            declaration: index_decl,
+            binding: index_binding,
+            value: index_value,
+        } = body[2].kind
+        else {
+            panic!("第三条应为序号 Declare：{function:#?}");
+        };
+        assert_eq!(index_value, counter);
+        let index = analysis.declaration(index_decl).unwrap();
+        assert_eq!(index.name, "序号");
+        assert_eq!(index.kind, BindingKind::ForIndex);
+        assert_eq!(index.binding, Some(index_binding));
+
+        let MirInstructionKind::Binary { op, left, right } =
+            &function.blocks[3].instructions[1].kind
+        else {
+            panic!("increment 应为加一：{function:#?}");
+        };
+        assert_eq!(op, "加");
+        assert_eq!(*left, counter);
+        assert_eq!(*right, function.blocks[3].instructions[0].result.unwrap());
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn foreach迭代身份缺失歧义和无绑定明确拒绝() {
+        let source = "\
+定义 函数 f(任意 xs)
+    遍历 xs 中的 项 序号
+        返回 项 加 序号
+    结束
+    返回 0
+结束
+";
+        let (program, analysis) = fixture(source);
+        let element = analysis
+            .declarations
+            .iter()
+            .find(|declaration| declaration.kind == BindingKind::ForElement)
+            .unwrap()
+            .clone();
+        let index = analysis
+            .declarations
+            .iter()
+            .find(|declaration| declaration.kind == BindingKind::ForIndex)
+            .unwrap()
+            .clone();
+
+        let mut missing = analysis.clone();
+        missing
+            .declarations
+            .retain(|declaration| declaration.id != element.id);
+        let error = lower_first(&program, &missing).unwrap_err().to_string();
+        assert!(error.contains("找不到 项"), "{error}");
+
+        let mut ambiguous = analysis.clone();
+        ambiguous.declarations.push(element);
+        let error = lower_first(&program, &ambiguous).unwrap_err().to_string();
+        assert!(error.contains("匹配多个 ForElement"), "{error}");
+
+        let mut no_binding = analysis.clone();
+        no_binding
+            .declarations
+            .iter_mut()
+            .find(|declaration| declaration.id == index.id)
+            .unwrap()
+            .binding = None;
+        let error = lower_first(&program, &no_binding).unwrap_err().to_string();
+        assert!(
+            error.contains("序号 的声明") && error.contains("没有 BindingId"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn foreach的continue递增break退出且return保留终止符() {
+        let source = "\
+定义 函数 f(任意 xs)
+    遍历 xs 中的 项
+        如果 项 等于 1 那么
+            继续
+        结束
+        如果 项 等于 2 那么
+            跳出
+        结束
+        如果 项 等于 3 那么
+            返回 项
+        结束
+    结束
+    返回 0
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let condition = function
+            .blocks
+            .iter()
+            .find(|block| {
+                block.instructions.iter().any(|instruction| {
+                    matches!(instruction.kind, MirInstructionKind::ArrayLen { .. })
+                })
+            })
+            .unwrap();
+        let MirInstructionKind::Phi { inputs } = &condition.instructions[0].kind else {
+            panic!("循环条件首条应为 Phi");
+        };
+        let increment = inputs[1].block;
+        let MirTerminator::Branch { else_block, .. } = condition.terminator.as_ref().unwrap()
+        else {
+            panic!("循环条件应为 Branch");
+        };
+        let exit = *else_block;
+        let mut continue_target = None;
+        let mut break_target = None;
+        for block in &function.blocks {
+            let Some(MirTerminator::Jump { target, pos }) = &block.terminator else {
+                continue;
+            };
+            match pos.line {
+                4 => continue_target = Some(*target),
+                7 => break_target = Some(*target),
+                _ => {}
+            }
+        }
+        assert_eq!(continue_target, Some(increment));
+        assert_eq!(break_target, Some(exit));
+        assert_eq!(return_blocks(&function).len(), 2);
+        assert!(return_blocks(&function).iter().any(|block| block.id != exit
+            && matches!(block.terminator, Some(MirTerminator::Return { .. }))));
         validate_module(&module_with(function, analysis)).unwrap();
     }
 
@@ -3762,10 +4129,6 @@ x = 2
                 "尚未支持表达式：Slice",
             ),
             (
-                "定义 函数 f(任意 x)\n遍历 x 中的 项\nx = 1\n结束\n结束\n",
-                "尚未支持语句：ForEach",
-            ),
-            (
                 "定义 函数 f(任意 x)\n跳出\n结束\n",
                 "跳出 只能出现在 While/Repeat",
             ),
@@ -3783,8 +4146,12 @@ x = 2
                 "多值 Return",
             ),
             (
-                "定义 函数 f(任意 x)\n遍历 x 中的 项\n返回 1\n结束\n结束\n",
-                "尚未支持语句：ForEach",
+                "定义 函数 f(任意 x)\n遍历 x 中的 项\n返回 1, 2\n结束\n结束\n",
+                "多值 Return",
+            ),
+            (
+                "定义 函数 f(任意 x)\n遍历 x 中的 项\n返回 打印(项)\n结束\n结束\n",
+                "调用分类为 RuntimeFallback",
             ),
         ];
         for (source, fragment) in cases {
