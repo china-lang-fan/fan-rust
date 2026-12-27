@@ -478,6 +478,55 @@ fn execute_instruction(
             }
             values.insert(result, Object::Dict(dict));
         }
+        MirInstructionKind::ArrayConcat { left, right } => {
+            let result = instruction.result.unwrap();
+            let left = read_value(values, *left)?;
+            let right = read_value(values, *right)?;
+            let Object::Array(left) = left.unwrap_named() else {
+                return Err(format!(
+                    "ArrayConcat 左操作数必须是数组，实际为 {}：{pos:?}",
+                    left.kind()
+                ));
+            };
+            let Object::Array(right) = right.unwrap_named() else {
+                return Err(format!(
+                    "ArrayConcat 右操作数必须是数组，实际为 {}：{pos:?}",
+                    right.kind()
+                ));
+            };
+            let mut elements = Vec::with_capacity(left.len() + right.len());
+            elements.extend(left.elements().iter().cloned());
+            elements.extend(right.elements().iter().cloned());
+            values.insert(result, Object::Array(fan_object::FanArray::new(elements)));
+        }
+        MirInstructionKind::DictMerge { left, right } => {
+            let result = instruction.result.unwrap();
+            let left = read_value(values, *left)?;
+            let right = read_value(values, *right)?;
+            let Object::Dict(left) = left.unwrap_named() else {
+                return Err(format!(
+                    "DictMerge 左操作数必须是字典，实际为 {}：{pos:?}",
+                    left.kind()
+                ));
+            };
+            let Object::Dict(right) = right.unwrap_named() else {
+                return Err(format!(
+                    "DictMerge 右操作数必须是字典，实际为 {}：{pos:?}",
+                    right.kind()
+                ));
+            };
+            let mut merged = fan_object::FanDict::new();
+            for key in left.keys() {
+                if let Some(value) = left.get(&key) {
+                    merged.set(key, value);
+                }
+            }
+            for key in right.keys() {
+                let value = right.get(&key).unwrap_or(Object::Nil);
+                merged.set(key, value);
+            }
+            values.insert(result, Object::Dict(merged));
+        }
         MirInstructionKind::ArrayLen { target } => {
             let result = instruction.result.unwrap();
             let target = read_value(values, *target)?;

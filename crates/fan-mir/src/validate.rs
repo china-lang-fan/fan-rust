@@ -627,6 +627,8 @@ fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
             .iter()
             .flat_map(|entry| [entry.key, entry.value])
             .collect(),
+        MirInstructionKind::ArrayConcat { left, right }
+        | MirInstructionKind::DictMerge { left, right } => vec![*left, *right],
         MirInstructionKind::ArrayLen { target } => vec![*target],
         MirInstructionKind::IterGet { target, index, .. } => vec![*target, *index],
         MirInstructionKind::IndexGet { target, index } => vec![*target, *index],
@@ -1386,6 +1388,20 @@ mod tests {
                 },
             ),
             instruction(
+                Some(value_id(7)),
+                MirInstructionKind::ArrayConcat {
+                    left: value_id(3),
+                    right: value_id(3),
+                },
+            ),
+            instruction(
+                Some(value_id(8)),
+                MirInstructionKind::DictMerge {
+                    left: value_id(3),
+                    right: value_id(3),
+                },
+            ),
+            instruction(
                 Some(value_id(5)),
                 MirInstructionKind::ArrayLen {
                     target: value_id(3),
@@ -1430,6 +1446,22 @@ mod tests {
         let bad_operands = [
             MirInstructionKind::ArrayLiteral {
                 elements: vec![value_id(99)],
+            },
+            MirInstructionKind::ArrayConcat {
+                left: value_id(99),
+                right: value_id(1),
+            },
+            MirInstructionKind::ArrayConcat {
+                left: value_id(0),
+                right: value_id(99),
+            },
+            MirInstructionKind::DictMerge {
+                left: value_id(99),
+                right: value_id(1),
+            },
+            MirInstructionKind::DictMerge {
+                left: value_id(0),
+                right: value_id(99),
             },
             MirInstructionKind::ArrayLen {
                 target: value_id(99),
@@ -1489,6 +1521,20 @@ mod tests {
 
         let wrong_shapes = [
             instruction(None, MirInstructionKind::ArrayLiteral { elements: vec![] }),
+            instruction(
+                None,
+                MirInstructionKind::ArrayConcat {
+                    left: value_id(0),
+                    right: value_id(1),
+                },
+            ),
+            instruction(
+                None,
+                MirInstructionKind::DictMerge {
+                    left: value_id(0),
+                    right: value_id(1),
+                },
+            ),
             instruction(
                 None,
                 MirInstructionKind::ArrayLen {

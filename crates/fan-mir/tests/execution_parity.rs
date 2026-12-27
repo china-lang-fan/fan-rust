@@ -1211,6 +1211,136 @@ fn 字典foreach保持插入顺序并区分单值和键值绑定() {
 }
 
 #[test]
+fn 数组和字典spread保持求值时点顺序与浅合并语义() {
+    let source = "\
+定义 函数 f()
+    变量 xs = [1, 2]
+    变量 a = [0, ...xs, 修改数组(xs), xs[0], ...[], ...[3]]
+    变量 d = {\"a\": 1, \"b\": 2}
+    变量 m = {\"zero\": 0, ...d, \"after\": 修改字典(d), \"last\": d[\"a\"], ...{\"b\": 20, \"c\": 3}}
+    返回 [a, m, d]
+结束
+定义 函数 修改数组(任意 xs)
+    xs[0] = 9
+    返回 0
+结束
+定义 函数 修改字典(任意 d)
+    d[\"a\"] = 9
+    d[\"c\"] = 4
+    返回 0
+结束
+";
+    let result = assert_object_parity(source, &[]);
+    let Object::Array(parts) = result else {
+        panic!("应返回 [a,m,d]：{result:?}");
+    };
+    let parts = parts.elements();
+    assert_eq!(
+        parts[0],
+        Object::Array(fan_object::FanArray::new(vec![
+            Object::Int(0),
+            Object::Int(1),
+            Object::Int(2),
+            Object::Int(0),
+            Object::Int(9),
+            Object::Int(3),
+        ]))
+    );
+
+    let Object::Dict(m) = &parts[1] else {
+        panic!("m 应为字典：{parts:?}");
+    };
+    assert_eq!(
+        m.keys(),
+        vec![
+            Object::string("zero"),
+            Object::string("a"),
+            Object::string("b"),
+            Object::string("after"),
+            Object::string("last"),
+            Object::string("c"),
+        ]
+    );
+    for (key, expected) in [
+        ("zero", 0),
+        ("a", 1),
+        ("b", 20),
+        ("after", 0),
+        ("last", 9),
+        ("c", 3),
+    ] {
+        assert_eq!(m.get(&Object::string(key)), Some(Object::Int(expected)));
+    }
+    let Object::Dict(d) = &parts[2] else {
+        panic!("d 应为字典：{parts:?}");
+    };
+    assert_eq!(d.get(&Object::string("a")), Some(Object::Int(9)));
+    assert_eq!(d.get(&Object::string("b")), Some(Object::Int(2)));
+    assert_eq!(d.get(&Object::string("c")), Some(Object::Int(4)));
+
+    let alias = "\
+定义 函数 f()
+    变量 xs = [1, 2]
+    变量 a = [...xs]
+    a[0] = 7
+    变量 d = {\"a\": 1}
+    变量 m = {...d}
+    m[\"a\"] = 8
+    返回 [xs, a, d, m]
+结束
+";
+    let Object::Array(parts) = assert_object_parity(alias, &[]) else {
+        unreachable!()
+    };
+    let parts = parts.elements();
+    assert_eq!(
+        parts[0],
+        Object::Array(fan_object::FanArray::new(vec![
+            Object::Int(1),
+            Object::Int(2)
+        ]))
+    );
+    assert_eq!(
+        parts[1],
+        Object::Array(fan_object::FanArray::new(vec![
+            Object::Int(7),
+            Object::Int(2)
+        ]))
+    );
+    for (dict, expected) in [(&parts[2], 1), (&parts[3], 8)] {
+        let Object::Dict(dict) = dict else {
+            panic!("应为字典：{dict:?}");
+        };
+        assert_eq!(dict.get(&Object::string("a")), Some(Object::Int(expected)));
+    }
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    如果 n 等于 0 那么
+        返回 [...[n]]
+    结束
+    返回 [...[n], ...f(n 减 1)]
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 3] {
+        let expected = assert_object_parity(recursive, &[Object::Int(n)]);
+        assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), expected);
+    }
+}
+
+#[test]
+fn spread非容器目标明确失败且不返回空容器() {
+    let array = lower_source("定义 函数 f(任意 x)\n返回 [...x]\n结束\n");
+    let error = execute(&array, vec![Object::Int(1)]).unwrap_err();
+    assert!(error.contains("ArrayConcat"), "{error}");
+
+    let dict = lower_source("定义 函数 f(任意 x)\n返回 {...x}\n结束\n");
+    let error = execute(&dict, vec![Object::Int(1)]).unwrap_err();
+    assert!(error.contains("DictMerge"), "{error}");
+}
+
+#[test]
 fn foreach非支持目标明确失败且普通字符串下标仍返回字符() {
     let source = "\
 定义 函数 f(任意 target, 任意 位置)

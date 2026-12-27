@@ -1100,32 +1100,95 @@ impl FunctionLowering<'_> {
                 ))
             }
             HirExpr::Array { elements, .. } => {
-                if elements
+                if !elements
                     .iter()
                     .any(|element| matches!(element, HirExpr::Spread { .. }))
                 {
-                    return Err(self.error(pos, "含 Spread 的数组字面量尚未支持"));
+                    let mut values = Vec::with_capacity(elements.len());
+                    for element in elements {
+                        values.push(self.lower_expr(element)?);
+                    }
+                    return Ok(self
+                        .emit_result(MirInstructionKind::ArrayLiteral { elements: values }, pos));
                 }
-                let mut values = Vec::with_capacity(elements.len());
+
+                let mut result = self.emit_result(
+                    MirInstructionKind::ArrayLiteral {
+                        elements: Vec::new(),
+                    },
+                    pos,
+                );
                 for element in elements {
-                    values.push(self.lower_expr(element)?);
+                    let right = match element {
+                        HirExpr::Spread { value, .. } => self.lower_expr(value)?,
+                        _ => {
+                            let value = self.lower_expr(element)?;
+                            self.emit_result(
+                                MirInstructionKind::ArrayLiteral {
+                                    elements: vec![value],
+                                },
+                                pos,
+                            )
+                        }
+                    };
+                    result = self.emit_result(
+                        MirInstructionKind::ArrayConcat {
+                            left: result,
+                            right,
+                        },
+                        pos,
+                    );
                 }
-                Ok(self.emit_result(MirInstructionKind::ArrayLiteral { elements: values }, pos))
+                Ok(result)
             }
             HirExpr::Dict { pairs, .. } => {
-                let mut entries = Vec::with_capacity(pairs.len());
-                for pair in pairs {
-                    if pair.spread {
-                        return Err(self.error(pos, "含 Spread 的字典字面量尚未支持"));
+                if !pairs.iter().any(|pair| pair.spread) {
+                    let mut entries = Vec::with_capacity(pairs.len());
+                    for pair in pairs {
+                        let Some(key) = &pair.key else {
+                            return Err(self.error(pos, "非展开字典对缺少 key 表达式"));
+                        };
+                        let key = self.lower_expr(key)?;
+                        let value = self.lower_expr(&pair.value)?;
+                        entries.push(MirDictEntry { key, value });
                     }
-                    let Some(key) = &pair.key else {
-                        return Err(self.error(pos, "非展开字典对缺少 key 表达式"));
-                    };
-                    let key = self.lower_expr(key)?;
-                    let value = self.lower_expr(&pair.value)?;
-                    entries.push(MirDictEntry { key, value });
+                    return Ok(self.emit_result(MirInstructionKind::DictLiteral { entries }, pos));
                 }
-                Ok(self.emit_result(MirInstructionKind::DictLiteral { entries }, pos))
+
+                let mut result = self.emit_result(
+                    MirInstructionKind::DictLiteral {
+                        entries: Vec::new(),
+                    },
+                    pos,
+                );
+                for pair in pairs {
+                    let right = if pair.spread {
+                        if pair.key.is_some() {
+                            return Err(self.error(pos, "含 Spread 的字典对不得包含 key 表达式"));
+                        }
+                        self.lower_expr(&pair.value)?
+                    } else {
+                        let Some(key) = &pair.key else {
+                            return Err(self.error(pos, "非展开字典对缺少 key 表达式"));
+                        };
+                        let key = self.lower_expr(key)?;
+                        let value = self.lower_expr(&pair.value)?;
+                        self.emit_result(
+                            MirInstructionKind::DictLiteral {
+                                entries: vec![MirDictEntry { key, value }],
+                            },
+                            pos,
+                        )
+                    };
+                    result = self.emit_result(
+                        MirInstructionKind::DictMerge {
+                            left: result,
+                            right,
+                        },
+                        pos,
+                    );
+                }
+                Ok(result)
             }
             HirExpr::Index { target, index, .. } => {
                 let target = self.lower_expr(target)?;
@@ -1796,6 +1859,13 @@ mod tests {
                             .map(|entry| format!("v{}:v{}", entry.key.index, entry.value.index))
                             .collect::<Vec<_>>()
                             .join(", "),
+                        result.unwrap()
+                    ),
+                    MirInstructionKind::ArrayConcat { left, right }
+                    | MirInstructionKind::DictMerge { left, right } => format!(
+                        "concat v{} v{} -> v{}",
+                        left.index,
+                        right.index,
                         result.unwrap()
                     ),
                     MirInstructionKind::ArrayLen { target } => {
@@ -3371,7 +3441,7 @@ x = 2
     }
 
     #[test]
-    fn 字典spread和缺失key明确拒绝() {
+    fn 字典spread多余key和非展开缺失key明确拒绝() {
         let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n返回 {\"a\": 1}\n结束\n");
         {
             let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
@@ -3380,11 +3450,10 @@ x = 2
             let HirExpr::Dict { pairs, .. } = &mut values[0] else {
                 unreachable!()
             };
-            pairs[0].key = None;
             pairs[0].spread = true;
         }
         let error = lower_first(&program, &analysis).unwrap_err().to_string();
-        assert!(error.contains("Spread"), "{error}");
+        assert!(error.contains("不得包含 key"), "{error}");
 
         let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
             unreachable!()
@@ -3392,29 +3461,32 @@ x = 2
         let HirExpr::Dict { pairs, .. } = &mut values[0] else {
             unreachable!()
         };
+        pairs[0].key = None;
         pairs[0].spread = false;
         let error = lower_first(&program, &analysis).unwrap_err().to_string();
         assert!(error.contains("缺少 key"), "{error}");
     }
 
     #[test]
-    fn 数组spread和下标读改写明确拒绝() {
-        let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n返回 [1, 2]\n结束\n");
-        let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
-            unreachable!()
-        };
-        let HirExpr::Array { elements, .. } = &mut values[0] else {
-            unreachable!()
-        };
-        elements[1] = HirExpr::Spread {
-            value: Box::new(HirExpr::Ident {
-                name: "x".to_string(),
-                pos: Position::START,
-            }),
-            pos: Position::START,
-        };
-        let error = lower_first(&program, &analysis).unwrap_err().to_string();
-        assert!(error.contains("Spread"), "{error}");
+    fn 数组spread按序合并且下标读改写明确拒绝() {
+        let (program, analysis) = fixture("定义 函数 f(任意 x)\n返回 [1, ...x, 2]\n结束\n");
+        let function = lower_first(&program, &analysis).unwrap();
+        let kinds: Vec<_> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .map(|instruction| &instruction.kind)
+            .collect();
+        let concats = kinds
+            .iter()
+            .filter(|kind| matches!(kind, MirInstructionKind::ArrayConcat { .. }))
+            .count();
+        assert_eq!(concats, 3, "{function:#?}");
+        assert!(kinds.iter().any(|kind| matches!(
+            kind,
+            MirInstructionKind::ArrayLiteral { elements } if elements.len() == 1
+        )));
+        validate_module(&module_with(function, analysis)).unwrap();
 
         for source in [
             "定义 函数 f(任意 x)\n返回 x[0]++\n结束\n",

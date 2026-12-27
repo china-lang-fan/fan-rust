@@ -157,6 +157,16 @@ pub enum MirInstructionKind {
     DictLiteral {
         entries: Vec<MirDictEntry>,
     },
+    /// 按 left 后 right 的顺序拼接数组，产生新的顶层数组。
+    ArrayConcat {
+        left: MirValueId,
+        right: MirValueId,
+    },
+    /// 按 left 后 right 的顺序合并字典，重复键由 right 覆盖。
+    DictMerge {
+        left: MirValueId,
+        right: MirValueId,
+    },
     /// 查询 target 容器的当前长度；不表示物理计数器或迭代器。
     ArrayLen {
         target: MirValueId,
