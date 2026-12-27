@@ -1,8 +1,8 @@
 //! 普通顶层函数的 HIR→MIR 降级。
 //!
 //! 这是窄口子集：支持直线语句、短路表达式、If 条件 CFG、While/Repeat/Times、
-//! Break/Continue，以及不可重写的同模块根函数直接调用；不处理动态/外部调用、
-//! ForEach、Switch、容器、闭包、Defer、Spawn 或类型检查。
+//! Break/Continue、Switch，以及不可重写的同模块根函数直接调用；不处理动态/外部调用、
+//! ForEach、容器、闭包、Defer、Spawn 或类型检查。
 //! 未支持构造显式报错，绝不以 Nil、跳过语句或猜测名字身份的方式生成 MIR。
 
 use std::fmt;
@@ -10,7 +10,7 @@ use std::fmt;
 use fan_ast::Position;
 use fan_hir::{
     Access, BindingAnalysis, BindingId, BindingKind, DeclarationId, HirBranch, HirExpr,
-    HirFunction, HirProgram, HirStmt, NameReference, Resolution,
+    HirFunction, HirProgram, HirStmt, HirSwitchKind, NameReference, Resolution,
 };
 
 use crate::model::{
@@ -572,6 +572,112 @@ impl FunctionLowering<'_> {
         Ok(())
     }
 
+    fn lower_switch(
+        &mut self,
+        subject: &Option<HirExpr>,
+        branches: &[fan_hir::HirSwitchBranch],
+        pos: Position,
+    ) -> MirLowerResult<()> {
+        let mut default_seen = false;
+        for (index, branch) in branches.iter().enumerate() {
+            match &branch.kind {
+                HirSwitchKind::Match(candidates) => {
+                    if subject.is_none() {
+                        return Err(
+                            self.error(branch.pos, "判断 值匹配分支缺少匹配对象（subject）")
+                        );
+                    }
+                    if candidates.is_empty() {
+                        return Err(self.error(branch.pos, "判断 值匹配分支至少需要一个候选"));
+                    }
+                }
+                HirSwitchKind::Default => {
+                    if default_seen || index + 1 != branches.len() {
+                        return Err(
+                            self.error(branch.pos, "判断 Default 必须唯一且位于所有分支末尾")
+                        );
+                    }
+                    default_seen = true;
+                }
+                HirSwitchKind::Guard(_) => {}
+            }
+        }
+
+        // subject 是指令临时值，不是隐藏源码绑定；跨 false/miss 块按帧内 Value 读取。
+        let subject_value = match subject {
+            Some(expr) => Some(self.lower_expr(expr)?),
+            None => None,
+        };
+        let exit = self.create_block();
+
+        for branch in branches {
+            if matches!(branch.kind, HirSwitchKind::Default) {
+                continue;
+            }
+
+            let candidates: &[HirExpr] = match &branch.kind {
+                HirSwitchKind::Guard(condition) => std::slice::from_ref(condition),
+                HirSwitchKind::Match(candidates) => candidates,
+                HirSwitchKind::Default => unreachable!("Default 已单独处理"),
+            };
+            let subject_value = match (&branch.kind, subject_value) {
+                (HirSwitchKind::Match(_), Some(value)) => Some(value),
+                _ => None,
+            };
+
+            let body = self.create_block();
+            let mut last_miss = None;
+            for candidate in candidates {
+                let condition = self.lower_expr(candidate)?;
+                let condition = if let Some(subject) = subject_value {
+                    self.emit_result(
+                        MirInstructionKind::Binary {
+                            op: "等于".to_string(),
+                            left: subject,
+                            right: condition,
+                        },
+                        candidate.pos(),
+                    )
+                } else {
+                    condition
+                };
+
+                let miss = self.create_block();
+                last_miss = Some(miss);
+                self.blocks[self.current_block].terminator = Some(MirTerminator::Branch {
+                    condition,
+                    then_block: body,
+                    else_block: miss,
+                    pos: candidate.pos(),
+                });
+
+                // 最后一个候选的 miss 块承载下一非默认分支或 Default；
+                // 多候选时则从该块继续求值下一个候选。
+                self.switch_to(miss);
+            }
+
+            self.switch_to(body);
+            self.lower_body(&branch.body)?;
+            self.terminate_jump_if_open(exit, branch.pos);
+
+            // body lowering 会改变 current_block；下一分支必须从最后的 miss 继续。
+            self.switch_to(last_miss.expect("每个非默认分支至少有一个候选"));
+        }
+
+        if let Some(default) = branches
+            .iter()
+            .find(|branch| matches!(branch.kind, HirSwitchKind::Default))
+        {
+            self.lower_body(&default.body)?;
+            self.terminate_jump_if_open(exit, default.pos);
+        } else {
+            self.terminate_jump_if_open(exit, pos);
+        }
+
+        self.switch_to(exit);
+        Ok(())
+    }
+
     fn lower_loop_jump(&mut self, is_break: bool, pos: Position) -> MirLowerResult<()> {
         let targets = self.loops.last().ok_or_else(|| {
             let statement = if is_break { "跳出" } else { "继续" };
@@ -708,6 +814,11 @@ impl FunctionLowering<'_> {
             } => self.lower_while(condition, body, *pos),
             HirStmt::Repeat { body, until, pos } => self.lower_repeat(body, until, *pos),
             HirStmt::Times { count, body, pos } => self.lower_times(count, body, *pos),
+            HirStmt::Switch {
+                subject,
+                branches,
+                pos,
+            } => self.lower_switch(subject, branches, *pos),
             HirStmt::Break(pos) => self.lower_loop_jump(true, *pos),
             HirStmt::Continue(pos) => self.lower_loop_jump(false, *pos),
             HirStmt::Return(values, pos) => self.lower_return(values, *pos),
@@ -2478,6 +2589,205 @@ x = 2
     }
 
     #[test]
+    fn switch共享subject并生成逐候选真假边和统一exit() {
+        let source = "\
+定义 函数 f(任意 x)
+    变量 结果 = 0
+    判断 g(x)
+    为 1、x 加 1 则
+        结果 = 10
+    其他
+        结果 = 20
+    结束
+    返回 结果
+结束
+定义 函数 g(任意 x)
+    返回 x
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+
+        let calls: Vec<_> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| matches!(instruction.kind, MirInstructionKind::Call { .. }))
+            .collect();
+        assert_eq!(calls.len(), 1, "subject 只能降低一次：{function:#?}");
+        let subject = calls[0].result.unwrap();
+
+        let comparisons: Vec<_> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(|instruction| match &instruction.kind {
+                MirInstructionKind::Binary { op, left, .. } if op == "等于" => Some(*left),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(comparisons, vec![subject, subject], "{function:#?}");
+
+        let branches: Vec<_> = function
+            .blocks
+            .iter()
+            .filter_map(|block| match block.terminator {
+                Some(MirTerminator::Branch {
+                    then_block,
+                    else_block,
+                    ..
+                }) => Some((then_block, else_block)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(branches.len(), 2, "两个候选各有一个 Branch：{function:#?}");
+        assert_eq!(branches[0].0, branches[1].0, "命中后进入同一分支体");
+        assert_ne!(branches[0].1, branches[1].1, "每个候选有独立 miss 块");
+
+        let body = function
+            .blocks
+            .iter()
+            .find(|block| block.id == branches[0].0)
+            .unwrap();
+        let MirTerminator::Jump { target: exit, .. } = body.terminator.as_ref().unwrap() else {
+            panic!("普通分支体应 Jump 到 exit：{function:#?}");
+        };
+        let default_jumps: Vec<_> = function
+            .blocks
+            .iter()
+            .filter_map(|block| match block.terminator {
+                Some(MirTerminator::Jump { target, pos }) if pos.line == 6 => Some(target),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(default_jumps, vec![*exit], "Default 也应进入同一 exit");
+
+        let exit_block = function
+            .blocks
+            .iter()
+            .find(|block| block.id == *exit)
+            .unwrap();
+        assert!(exit_block
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction.kind, MirInstructionKind::Load { .. })));
+        assert!(matches!(
+            exit_block.terminator,
+            Some(MirTerminator::Return { .. })
+        ));
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn switch内return和循环跳转保留外层控制流目标() {
+        let source = "\
+定义 函数 f(任意 x)
+    当 x 大于 0 循环
+        x = x 减 1
+        判断 x
+        为 3 则
+            继续
+        为 2 则
+            跳出
+        为 1 则
+            返回 7
+        其他
+            x = 0
+        结束
+    结束
+    返回 0
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let mut continue_target = None;
+        let mut break_target = None;
+        for block in &function.blocks {
+            if let Some(MirTerminator::Jump { target, pos }) = &block.terminator {
+                match pos.line {
+                    6 => continue_target = Some(*target),
+                    8 => break_target = Some(*target),
+                    _ => {}
+                }
+            }
+        }
+        let continue_target = continue_target.expect("应保留 Continue Jump");
+        let break_target = break_target.expect("应保留 Break Jump");
+        assert_ne!(continue_target, break_target);
+        let condition = function
+            .blocks
+            .iter()
+            .find(|block| block.id == continue_target)
+            .unwrap();
+        assert!(matches!(
+            condition.terminator,
+            Some(MirTerminator::Branch { .. })
+        ));
+        let exit = function
+            .blocks
+            .iter()
+            .find(|block| block.id == break_target)
+            .unwrap();
+        assert!(matches!(
+            exit.terminator,
+            Some(MirTerminator::Return { .. })
+        ));
+        assert_eq!(return_blocks(&function).len(), 2);
+        validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn 畸形switch在subject降低前明确拒绝() {
+        let source = "\
+定义 函数 f(任意 x)
+    判断 打印(1)
+    为 1 则
+        x = 2
+    其他
+        x = 3
+    结束
+结束
+";
+
+        // subject 本身不受支持；以下用例必须先报告 Switch 结构错误，而不是 Call 错误。
+        let (mut program, analysis) = fixture(source);
+        let HirStmt::Switch { subject, .. } = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        *subject = None;
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("缺少匹配对象"), "{error}");
+
+        let (mut program, analysis) = fixture(source);
+        let HirStmt::Switch { branches, .. } = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        let HirSwitchKind::Match(candidates) = &mut branches[0].kind else {
+            unreachable!()
+        };
+        candidates.clear();
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("至少需要一个候选"), "{error}");
+
+        let (mut program, analysis) = fixture(source);
+        let HirStmt::Switch { branches, .. } = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        branches.push(branches[1].clone());
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("Default 必须唯一"), "{error}");
+
+        let (mut program, analysis) = fixture(source);
+        let HirStmt::Switch { branches, .. } = &mut program.functions[0].body[0] else {
+            unreachable!()
+        };
+        branches.swap(0, 1);
+        let error = lower_first(&program, &analysis).unwrap_err().to_string();
+        assert!(error.contains("Default 必须唯一"), "{error}");
+    }
+
+    #[test]
     fn spread和mixfix普通调用在名字解析前明确拒绝() {
         let (mut program, analysis) = fixture("定义 函数 f()\n返回 f()\n结束\n");
         let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
@@ -2531,10 +2841,6 @@ x = 2
                 "尚未支持语句：ForEach",
             ),
             (
-                "定义 函数 f(任意 x)\n判断 x\n为 1 则\nx = 2\n结束\n结束\n",
-                "尚未支持语句：Switch",
-            ),
-            (
                 "定义 函数 f(任意 x)\n跳出\n结束\n",
                 "跳出 只能出现在 While/Repeat",
             ),
@@ -2554,10 +2860,6 @@ x = 2
             (
                 "定义 函数 f(任意 x)\n遍历 x 中的 项\n返回 1\n结束\n结束\n",
                 "尚未支持语句：ForEach",
-            ),
-            (
-                "定义 函数 f(任意 x)\n判断 x\n为 1 则\n返回 1\n结束\n结束\n",
-                "尚未支持语句：Switch",
             ),
         ];
         for (source, fragment) in cases {

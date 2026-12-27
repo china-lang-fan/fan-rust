@@ -343,6 +343,186 @@ fn 被调函数参数错误和无限递归明确失败() {
 }
 
 #[test]
+fn switch候选guard默认和落空与参考引擎一致() {
+    let source = "\
+定义 函数 f(任意 x)
+    变量 结果 = 0
+    判断 x
+    为 1 则
+        结果 = 10
+    为 2、3 则
+        结果 = 20
+    当 x 大于 3 则
+        结果 = 30
+    其他
+        结果 = 40
+    结束
+    返回 结果
+结束
+";
+    for (x, expected) in [(1, 10), (2, 20), (3, 20), (5, 30), (0, 40)] {
+        assert_eq!(assert_i64_parity(source, &[x]), expected);
+    }
+
+    let no_default = "\
+定义 函数 f(任意 x)
+    判断 x
+    为 1 则
+        x = 10
+    当 x 大于 100 则
+        x = 20
+    结束
+    返回 x 加 1
+结束
+";
+    assert_eq!(assert_i64_parity(no_default, &[1]), 11);
+    assert_eq!(assert_i64_parity(no_default, &[2]), 3);
+
+    let guards_only = "\
+定义 函数 f(任意 x)
+    判断
+    当 x 小于 0 则
+        返回 -1
+    当 x 等于 0 则
+        返回 0
+    其他
+        返回 1
+    结束
+结束
+";
+    assert_eq!(assert_i64_parity(guards_only, &[-4]), -1);
+    assert_eq!(assert_i64_parity(guards_only, &[0]), 0);
+    assert_eq!(assert_i64_parity(guards_only, &[9]), 1);
+}
+
+#[test]
+fn switch分支局部状态提前return和外层循环跳转与参考引擎一致() {
+    let locals = "\
+定义 函数 f(任意 x)
+    变量 结果 = 0
+    判断 x
+    为 1 则
+        变量 名称 = 10
+        结果 = 名称
+    为 2 则
+        变量 名称 = 20
+        结果 = 名称
+    其他
+        结果 = 30
+    结束
+    返回 结果
+结束
+";
+    assert_eq!(assert_i64_parity(locals, &[1]), 10);
+    assert_eq!(assert_i64_parity(locals, &[2]), 20);
+    assert_eq!(assert_i64_parity(locals, &[9]), 30);
+
+    let returns = "\
+定义 函数 f(任意 x)
+    判断 x
+    为 1 则
+        返回 11
+        x = 100
+    其他
+        返回 22
+    结束
+    返回 0
+结束
+";
+    assert_eq!(assert_i64_parity(returns, &[1]), 11);
+    assert_eq!(assert_i64_parity(returns, &[2]), 22);
+
+    let continue_in_switch = "\
+定义 函数 f(任意 x)
+    变量 合计 = 0
+    当 x 大于 0 循环
+        x = x 减 1
+        判断 x
+        为 3 则
+            继续
+        结束
+        合计 = 合计 加 1
+    结束
+    返回 合计
+结束
+";
+    assert_eq!(assert_i64_parity(continue_in_switch, &[5]), 4);
+
+    let break_in_switch = "\
+定义 函数 f(任意 x)
+    变量 合计 = 0
+    当 x 大于 0 循环
+        x = x 减 1
+        判断 x
+        为 2 则
+            跳出
+        结束
+        合计 = 合计 加 1
+    结束
+    返回 合计
+结束
+";
+    assert_eq!(assert_i64_parity(break_in_switch, &[5]), 2);
+}
+
+#[test]
+fn switch重复执行和非布尔guard不泄漏状态() {
+    let source = "\
+定义 函数 f(任意 x)
+    判断 x
+    为 1 则
+        返回 10
+    其他
+        返回 20
+    结束
+结束
+";
+    let module = lower_source(source);
+    for _ in 0..2 {
+        assert_eq!(
+            execute(&module, vec![Object::Int(1)]).unwrap(),
+            Object::Int(10)
+        );
+        assert_eq!(
+            execute(&module, vec![Object::Int(2)]).unwrap(),
+            Object::Int(20)
+        );
+    }
+
+    let invalid = lower_source("定义 函数 f(任意 x)\n判断\n当 x 则\n返回 1\n结束\n结束\n");
+    let error = execute(&invalid, vec![Object::Int(1)]).unwrap_err();
+    assert!(error.contains("必须是 Bool"), "{error}");
+}
+
+#[test]
+fn switch递归调用保持各帧subject和局部状态隔离() {
+    let source = "\
+定义 函数 f(任意 n)
+    判断 n
+    为 0 则
+        返回 0
+    为 1 则
+        返回 1
+    其他
+        变量 本层 = n
+        返回 本层 加 f(n 减 1)
+    结束
+结束
+";
+    for (n, expected) in [(0, 0), (1, 1), (4, 10), (6, 21)] {
+        assert_eq!(assert_i64_parity(source, &[n]), expected);
+    }
+
+    let module = lower_source(source);
+    for _ in 0..2 {
+        assert_eq!(
+            execute(&module, vec![Object::Int(5)]).unwrap(),
+            Object::Int(15)
+        );
+    }
+}
+
+#[test]
 fn 非布尔branch和参数数量错误不panic() {
     let module = lower_source("定义 函数 f(任意 x)\n如果 x 那么\n返回 1\n结束\n返回 0\n结束\n");
     let error = execute(&module, vec![Object::Int(1)]).unwrap_err();
