@@ -117,6 +117,10 @@ pub enum MirInstructionKind {
         op: String,
         operand: MirValueId,
     },
+    /// 按现有对象显示约定转为字符串；不是源码一元运算符或自定义格式化分派。
+    Stringify {
+        operand: MirValueId,
+    },
     Binary {
         op: String,
         left: MirValueId,

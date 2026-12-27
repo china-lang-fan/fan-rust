@@ -1158,6 +1158,65 @@ impl FunctionLowering<'_> {
         }
     }
 
+    fn lower_interp_string(
+        &mut self,
+        parts: &[String],
+        exprs: &[HirExpr],
+        pos: Position,
+    ) -> MirLowerResult<MirValueId> {
+        if parts.len() != exprs.len() + 1 {
+            return Err(self.error(
+                pos,
+                format!(
+                    "插值字符串 parts 数量 {} 必须为 exprs 数量 {} 加一",
+                    parts.len(),
+                    exprs.len()
+                ),
+            ));
+        }
+        let mut accumulated = None;
+        for (index, part) in parts.iter().enumerate() {
+            if !part.is_empty() {
+                let segment = self.emit_result(
+                    MirInstructionKind::Constant(MirConstant::Str(part.clone())),
+                    pos,
+                );
+                accumulated = Some(self.append_interp_segment(accumulated, segment, pos));
+            }
+            if let Some(expr) = exprs.get(index) {
+                let operand = self.lower_expr(expr)?;
+                let segment =
+                    self.emit_result(MirInstructionKind::Stringify { operand }, expr.pos());
+                accumulated = Some(self.append_interp_segment(accumulated, segment, pos));
+            }
+        }
+        Ok(accumulated.unwrap_or_else(|| {
+            self.emit_result(
+                MirInstructionKind::Constant(MirConstant::Str(String::new())),
+                pos,
+            )
+        }))
+    }
+
+    fn append_interp_segment(
+        &mut self,
+        accumulated: Option<MirValueId>,
+        segment: MirValueId,
+        pos: Position,
+    ) -> MirValueId {
+        match accumulated {
+            Some(left) => self.emit_result(
+                MirInstructionKind::Binary {
+                    op: "加".to_string(),
+                    left,
+                    right: segment,
+                },
+                pos,
+            ),
+            None => segment,
+        }
+    }
+
     fn lower_expr(&mut self, expr: &HirExpr) -> MirLowerResult<MirValueId> {
         let pos = expr.pos();
         match expr {
@@ -1175,6 +1234,7 @@ impl FunctionLowering<'_> {
                 MirInstructionKind::Constant(MirConstant::Str(value.clone())),
                 pos,
             )),
+            HirExpr::InterpStr { parts, exprs, .. } => self.lower_interp_string(parts, exprs, pos),
             HirExpr::Char(value, _) => {
                 Ok(self.emit_result(MirInstructionKind::Constant(MirConstant::Char(*value)), pos))
             }
@@ -1979,6 +2039,9 @@ mod tests {
                     }
                     MirInstructionKind::Unary { op, operand } => {
                         format!("unary {op} v{} -> v{}", operand.index, result.unwrap())
+                    }
+                    MirInstructionKind::Stringify { operand } => {
+                        format!("stringify v{} -> v{}", operand.index, result.unwrap())
                     }
                     MirInstructionKind::Binary { op, left, right } => format!(
                         "binary {op} v{} v{} -> v{}",
@@ -3656,6 +3719,67 @@ x = 2
             MirInstructionKind::ArrayLiteral { elements } if elements.len() == 1
         )));
         validate_module(&module_with(function, analysis)).unwrap();
+    }
+
+    #[test]
+    fn 插值字符串按交错顺序字符串化并左结合拼接() {
+        let source = "定义 函数 f(任意 x)\n返回 \"前${x}中${f()}后\"\n结束\n";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let instructions = &function.blocks[0].instructions;
+        let kinds: Vec<String> = instructions
+            .iter()
+            .map(|instruction| match &instruction.kind {
+                MirInstructionKind::Constant(MirConstant::Str(text)) => {
+                    format!("str:{text}")
+                }
+                MirInstructionKind::Load { .. } => "load".to_string(),
+                MirInstructionKind::Call { .. } => "call".to_string(),
+                MirInstructionKind::Stringify { .. } => "stringify".to_string(),
+                MirInstructionKind::Binary { op, .. } => format!("binary:{op}"),
+                other => panic!("unexpected instruction {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "str:前",
+                "load",
+                "stringify",
+                "binary:加",
+                "str:中",
+                "binary:加",
+                "call",
+                "stringify",
+                "binary:加",
+                "str:后",
+                "binary:加",
+            ],
+            "{function:#?}"
+        );
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+
+        let empty_source = "定义 函数 f()\n返回 \"\"\n结束\n";
+        let (program, analysis) = fixture(empty_source);
+        let empty = lower_first(&program, &analysis).unwrap();
+        assert!(empty.blocks[0].instructions.iter().any(|instruction| {
+            matches!(
+                instruction.kind,
+                MirInstructionKind::Constant(MirConstant::Str(ref text)) if text.is_empty()
+            )
+        }));
+
+        let (mut malformed, analysis) = fixture(source);
+        let HirStmt::Return(values, _) = &mut malformed.functions[0].body[0] else {
+            unreachable!()
+        };
+        let HirExpr::InterpStr { parts, .. } = &mut values[0] else {
+            unreachable!()
+        };
+        parts.pop();
+        let error = lower_first(&malformed, &analysis).unwrap_err().to_string();
+        assert!(error.contains("parts 数量"), "{error}");
     }
 
     #[test]

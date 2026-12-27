@@ -627,6 +627,110 @@ fn 读改写在直接递归各帧独立计算() {
 }
 
 #[test]
+fn 插值字符串标量容器与named显示正确() {
+    let source = "定义 函数 f(任意 x)\n返回 \"前|${x}|${x}|后\"\n结束\n";
+    for value in [
+        Object::Int(-12),
+        Object::Float(1.25),
+        Object::bool_of(true),
+        Object::Nil,
+    ] {
+        assert_object_parity(source, &[value]);
+    }
+
+    let literals = "\
+定义 函数 f()
+    变量 a = [1, \"二\"]
+    变量 m = {\"n\": 1}
+    变量 t = pair()
+    返回 \"${a}|${m}|${t}|${'界'}|${空}\"
+结束
+定义 函数 pair()
+    返回 1, 假
+结束
+";
+    assert_object_parity(literals, &[]);
+
+    let module = lower_source(source);
+    let named = Object::named("测试模型", Object::Int(9));
+    assert_eq!(
+        execute(&module, vec![named]).unwrap(),
+        Object::string("前|9|9|后")
+    );
+
+    let expressions = "\
+定义 函数 f(任意 n)
+    变量 a = [n]
+    变量 m = {\"n\": n}
+    返回 \"空${\"\"}相邻${n 加 2 乘 3}|${a[0]}|${m[\"n\"]}|${pair(n)}\"
+结束
+定义 函数 pair(任意 n)
+    返回 n 加 1
+结束
+";
+    for n in [0, 2, -3] {
+        assert_object_parity(expressions, &[Object::Int(n)]);
+    }
+
+    assert_object_parity("定义 函数 f()\n返回 \"纯文本\"\n结束\n", &[]);
+    let empty = "定义 函数 f()\n返回 \"${\"\"}${\"\"}\"\n结束\n";
+    assert_object_parity(empty, &[]);
+}
+
+#[test]
+fn 插值字符串保持调用顺序并覆盖循环递归和重复执行() {
+    let order = "\
+定义 函数 f(任意 n)
+    变量 xs = [n]
+    返回 \"${mark(xs)}|${xs[0]}|${mark(xs)}|${xs[0]}\"
+结束
+定义 函数 mark(任意 xs)
+    返回 xs[0]++
+结束
+";
+    for n in [0, 3] {
+        assert_object_parity(order, &[Object::Int(n)]);
+    }
+
+    let control = "\
+定义 函数 f(任意 n)
+    变量 text = \"\"
+    当 n 大于 0 循环
+        如果 n 等于 2 那么
+            text = text 加 \"二\"
+        否则
+            text = text 加 \"${n}\"
+        结束
+        n--
+    结束
+    返回 \"[${text}]\"
+结束
+";
+    for n in [0, 1, 4] {
+        assert_object_parity(control, &[Object::Int(n)]);
+    }
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        返回 \"底\"
+    结束
+    返回 \"${n}:${pair(n)}:${f(n 减 1)}\"
+结束
+定义 函数 pair(任意 n)
+    返回 n 乘 2
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 4] {
+        let expected = assert_object_parity(recursive, &[Object::Int(n)]);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn tuple调用和变量解构与参考引擎一致() {
     let source = "\
 定义 函数 f(任意 n)

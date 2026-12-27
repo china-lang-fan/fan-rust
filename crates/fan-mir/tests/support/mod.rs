@@ -433,6 +433,11 @@ fn execute_instruction(
             let value = operators::unary(pos, op, &operand).map_err(|e| e.to_string())?;
             values.insert(result, value);
         }
+        MirInstructionKind::Stringify { operand } => {
+            let result = instruction.result.unwrap();
+            let operand = read_value(values, *operand)?;
+            values.insert(result, Object::string(operand.inspect()));
+        }
         MirInstructionKind::Binary { op, left, right } => {
             if matches!(op.as_str(), "且" | "或" | "&&" | "||") {
                 return Err(format!("未规范化的短路 Binary {op} 不应直接执行：{pos:?}"));

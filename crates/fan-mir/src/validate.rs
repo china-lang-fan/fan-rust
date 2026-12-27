@@ -611,7 +611,9 @@ fn instruction_reference(instruction: &MirInstruction) -> Option<ReferenceId> {
 
 fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
     match &instruction.kind {
-        MirInstructionKind::Unary { operand, .. } => vec![*operand],
+        MirInstructionKind::Unary { operand, .. } | MirInstructionKind::Stringify { operand } => {
+            vec![*operand]
+        }
         MirInstructionKind::Binary { left, right, .. } => vec![*left, *right],
         MirInstructionKind::Store { value, .. } | MirInstructionKind::Declare { value, .. } => {
             vec![*value]
@@ -1673,6 +1675,62 @@ mod tests {
             }),
         )])]);
         assert_invalid(&module, "重复定义");
+    }
+
+    #[test]
+    fn stringify检查操作数和唯一结果() {
+        let valid = instruction(
+            Some(value_id(3)),
+            MirInstructionKind::Stringify {
+                operand: value_id(0),
+            },
+        );
+        let module = module_with(vec![function_with(vec![block(
+            0,
+            vec![constant(0, 10), valid],
+            Some(MirTerminator::Return {
+                values: vec![value_id(3)],
+                pos: POS,
+            }),
+        )])]);
+        validate_module(&module).unwrap();
+
+        for (result, operand, fragment) in [
+            (Some(value_id(3)), value_id(99), "未定义的值"),
+            (None, value_id(0), "必须有结果"),
+            (Some(value_id(0)), value_id(0), "重复定义"),
+        ] {
+            let module = module_with(vec![function_with(vec![block(
+                0,
+                vec![
+                    constant(0, 10),
+                    instruction(result, MirInstructionKind::Stringify { operand }),
+                ],
+                Some(MirTerminator::Return {
+                    values: vec![value_id(0)],
+                    pos: POS,
+                }),
+            )])]);
+            assert_invalid(&module, fragment);
+        }
+
+        let foreign = MirValueId {
+            module: MODULE,
+            function: 1,
+            index: 0,
+        };
+        let module = module_with(vec![function_with(vec![block(
+            0,
+            vec![instruction(
+                Some(value_id(3)),
+                MirInstructionKind::Stringify { operand: foreign },
+            )],
+            Some(MirTerminator::Return {
+                values: vec![value_id(0)],
+                pos: POS,
+            }),
+        )])]);
+        assert_invalid(&module, "不属于函数");
     }
 
     #[test]
