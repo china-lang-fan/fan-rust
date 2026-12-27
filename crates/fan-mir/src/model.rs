@@ -185,7 +185,7 @@ pub enum MirInstructionKind {
         reference: ReferenceId,
         /// 可证明唯一且不可重写的同模块普通函数目标；None 表示未链接动态调用。
         target: Option<DeclarationId>,
-        args: Vec<MirValueId>,
+        args: Vec<MirCallArg>,
     },
     /// 被调用值不是静态命名引用的间接调用。
     IndirectCall {
@@ -263,6 +263,13 @@ pub enum MirIterRole {
 pub struct MirDictEntry {
     pub key: MirValueId,
     pub value: MirValueId,
+}
+
+/// 普通调用的一个源码实参；spread 表示运行时将数组元素展开为多个位置实参。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirCallArg {
+    pub value: MirValueId,
+    pub spread: bool,
 }
 
 /// Phi 的一个直接前驱及其提供的值。

@@ -619,7 +619,7 @@ fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
         MirInstructionKind::Store { value, .. } | MirInstructionKind::Declare { value, .. } => {
             vec![*value]
         }
-        MirInstructionKind::Call { args, .. } => args.clone(),
+        MirInstructionKind::Call { args, .. } => args.iter().map(|arg| arg.value).collect(),
         MirInstructionKind::IndirectCall { callee, args } => {
             let mut values = Vec::with_capacity(args.len() + 1);
             values.push(*callee);
@@ -1127,7 +1127,10 @@ mod tests {
                 MirInstructionKind::Call {
                     reference,
                     target: Some(g_declaration),
-                    args: vec![value_id(0)],
+                    args: vec![crate::MirCallArg {
+                        value: value_id(0),
+                        spread: true,
+                    }],
                 },
             ),
         ];
@@ -1136,6 +1139,15 @@ mod tests {
             pos: POS,
         });
         validate_module(&base).unwrap();
+
+        let mut undefined_spread = base.clone();
+        let MirInstructionKind::Call { args, .. } =
+            &mut undefined_spread.functions[0].blocks[0].instructions[1].kind
+        else {
+            unreachable!()
+        };
+        args[0].value = value_id(99);
+        assert_invalid(&undefined_spread, "未定义的值");
 
         let mut wrong_binding = base.clone();
         let f_declaration = wrong_binding.functions[0].declaration;

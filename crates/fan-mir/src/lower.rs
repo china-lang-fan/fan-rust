@@ -15,9 +15,9 @@ use fan_hir::{
 };
 
 use crate::model::{
-    MirBlock, MirBlockId, MirConstant, MirDictEntry, MirFunction, MirFunctionId, MirInstruction,
-    MirInstructionKind, MirIterRole, MirParam, MirPhiArg, MirPrimitiveType, MirTerminator,
-    MirValueId,
+    MirBlock, MirBlockId, MirCallArg, MirConstant, MirDictEntry, MirFunction, MirFunctionId,
+    MirInstruction, MirInstructionKind, MirIterRole, MirParam, MirPhiArg, MirPrimitiveType,
+    MirTerminator, MirValueId,
 };
 
 /// HIR→MIR 降级失败；不是运行时未定义名字或类型错误。
@@ -1258,9 +1258,7 @@ impl FunctionLowering<'_> {
                 if mixfix.is_some() {
                     return Err(self.error(pos, "mixfix 分段调用尚未支持"));
                 }
-                if args.iter().any(|arg| matches!(arg, HirExpr::Spread { .. })) {
-                    return Err(self.error(pos, "展开实参的普通调用尚未支持"));
-                }
+                let has_spread = args.iter().any(|arg| matches!(arg, HirExpr::Spread { .. }));
                 let reference_id = self.find_call_reference(name, pos)?.id;
                 let reference = self
                     .analysis
@@ -1270,13 +1268,61 @@ impl FunctionLowering<'_> {
                 let target = match &reference.resolution {
                     Resolution::NativeAlias { .. } => {
                         self.validate_native_call(reference)?;
+                        if has_spread {
+                            return Err(self.error(pos, "NativeAlias 调用的展开实参尚未支持"));
+                        }
                         None
                     }
-                    _ => Some(self.direct_call_target(reference)?),
+                    _ => {
+                        let target = self.direct_call_target(reference)?;
+                        if has_spread {
+                            let function = self
+                                .program
+                                .functions
+                                .iter()
+                                .find(|function| {
+                                    function.name == reference.name
+                                        && Some(function.pos)
+                                            == self
+                                                .analysis
+                                                .declaration(target)
+                                                .map(|declaration| declaration.pos)
+                                })
+                                .ok_or_else(|| {
+                                    self.error(pos, "展开实参找不到唯一目标 HIR 函数")
+                                })?;
+                            if function.params.iter().any(|param| param.variadic) {
+                                return Err(
+                                    self.error(pos, "variadic 根函数调用的展开实参尚未支持")
+                                );
+                            }
+                        }
+                        Some(target)
+                    }
                 };
                 let mut call_args = Vec::with_capacity(args.len());
                 for arg in args {
-                    call_args.push(self.lower_expr(arg)?);
+                    let (value, spread) = match arg {
+                        HirExpr::Spread { value, pos } => {
+                            let source = self.lower_expr(value)?;
+                            let empty = self.emit_result(
+                                MirInstructionKind::ArrayLiteral {
+                                    elements: Vec::new(),
+                                },
+                                *pos,
+                            );
+                            let snapshot = self.emit_result(
+                                MirInstructionKind::ArrayConcat {
+                                    left: empty,
+                                    right: source,
+                                },
+                                *pos,
+                            );
+                            (snapshot, true)
+                        }
+                        other => (self.lower_expr(other)?, false),
+                    };
+                    call_args.push(MirCallArg { value, spread });
                 }
                 Ok(self.emit_result(
                     MirInstructionKind::Call {
@@ -3831,6 +3877,61 @@ x = 2
     }
 
     #[test]
+    fn 固定根函数调用保留spread顺序并拒绝其他目标() {
+        let source = "\
+定义 函数 f(任意 xs)
+    返回 g(0, ...xs, 3, ...[4])
+结束
+定义 函数 g(任意 a, 任意 b, 任意 c, 任意 d)
+    返回 a
+结束
+";
+        let (program, analysis) = fixture(source);
+        let function = lower_first(&program, &analysis).unwrap();
+        let call = function
+            .blocks
+            .iter()
+            .flat_map(|block| block.instructions.iter())
+            .find_map(|instruction| match &instruction.kind {
+                MirInstructionKind::Call { args, target, .. } => {
+                    assert!(target.is_some());
+                    Some(args)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(call.len(), 4, "{function:#?}");
+        let snapshot_count = function
+            .blocks
+            .iter()
+            .flat_map(|block| block.instructions.iter())
+            .filter(|instruction| {
+                matches!(instruction.kind, MirInstructionKind::ArrayConcat { .. })
+            })
+            .count();
+        assert_eq!(snapshot_count, 2, "两个 Spread 都须即时快照：{function:#?}");
+        assert_eq!(
+            call.iter().map(|arg| arg.spread).collect::<Vec<_>>(),
+            vec![false, true, false, true]
+        );
+        assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        validate_module(&module_with(function, analysis)).unwrap();
+
+        assert_rejected(
+            "定义 函数 f(任意 xs)\n返回 截断(...xs)\n结束\n定义 原生(\"trunc\") 函数 截断(任意 x)\n返回 空\n结束\n",
+            "NativeAlias 调用的展开实参尚未支持",
+        );
+        assert_rejected(
+            "定义 函数 f(任意 xs)\n返回 g(...xs)\n结束\n定义 函数 g(任意... values)\n返回 0\n结束\n",
+            "variadic 根函数调用的展开实参尚未支持",
+        );
+        assert_rejected(
+            "定义 函数 f(任意 xs)\n返回 未知(...xs)\n结束\n",
+            "仅支持同模块根函数直接调用",
+        );
+    }
+
+    #[test]
     fn 基本类型转换映射一次求值并拒绝复杂目标() {
         for (name, expected) in [
             ("整数", MirPrimitiveType::Integer),
@@ -4801,23 +4902,7 @@ x = 2
     }
 
     #[test]
-    fn spread和mixfix普通调用在名字解析前明确拒绝() {
-        let (mut program, analysis) = fixture("定义 函数 f()\n返回 f()\n结束\n");
-        let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
-            unreachable!()
-        };
-        let HirExpr::Call { args, .. } = &mut values[0] else {
-            unreachable!()
-        };
-        args.push(HirExpr::Spread {
-            value: Box::new(HirExpr::Int(1, Position::START)),
-            pos: Position::START,
-        });
-        assert!(lower_first(&program, &analysis)
-            .unwrap_err()
-            .to_string()
-            .contains("展开实参"));
-
+    fn mixfix普通调用在名字解析前明确拒绝() {
         let (mut program, analysis) = fixture("定义 函数 f()\n返回 f()\n结束\n");
         let HirStmt::Return(values, _) = &mut program.functions[0].body[0] else {
             unreachable!()

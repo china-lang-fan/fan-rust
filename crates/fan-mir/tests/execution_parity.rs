@@ -220,7 +220,10 @@ fn 重复执行不共享状态且外部名字和调用明确失败() {
         instruction.kind = MirInstructionKind::Call {
             reference,
             target: None,
-            args: vec![param_value],
+            args: vec![fan_mir::MirCallArg {
+                value: param_value,
+                spread: false,
+            }],
         };
     }
     let error = execute(&call, vec![Object::Int(1)]).unwrap_err();
@@ -624,6 +627,94 @@ fn 读改写在直接递归各帧独立计算() {
     for (n, expected) in [(0, 0), (1, 1), (4, 13), (6, 26)] {
         assert_eq!(assert_i64_parity(source, &[n]), expected);
     }
+}
+
+#[test]
+fn 固定函数调用spread与参考引擎一致() {
+    let source = "\
+定义 函数 f(任意 n)
+    变量 xs = [n, n 加 1]
+    变量 ys = [4]
+    返回 g(0, ...xs, 3, ...ys)
+结束
+定义 函数 g(任意 a, 任意 b, 任意 c, 任意 d, 任意 e)
+    返回 [a, b, c, d, e]
+结束
+";
+    for n in [0, 3, -2] {
+        assert_object_parity(source, &[Object::Int(n)]);
+    }
+
+    let empty = "\
+定义 函数 f()
+    变量 xs = []
+    返回 g(0, ...xs, 3)
+结束
+定义 函数 g(任意 a, 任意 b)
+    返回 [a, b]
+结束
+";
+    assert_object_parity(empty, &[]);
+
+    let order = "\
+定义 函数 f(任意 n)
+    变量 xs = [n]
+    返回 g(...xs, ++xs[0], ...xs)
+结束
+定义 函数 g(任意 a, 任意 b, 任意 c)
+    返回 [a, b, c]
+结束
+";
+    for n in [0, 3] {
+        assert_object_parity(order, &[Object::Int(n)]);
+    }
+
+    let control = "\
+定义 函数 f(任意 n)
+    变量 total = 0
+    当 n 大于 0 循环
+        total = total 加 g(n, ...[1])
+        n--
+    结束
+    返回 total
+结束
+定义 函数 g(任意 a, 任意 b)
+    返回 a 加 b
+结束
+";
+    for n in [0, 3] {
+        assert_object_parity(control, &[Object::Int(n)]);
+    }
+
+    let recursive = "\
+定义 函数 f(任意 n)
+    如果 n 小于等于 0 那么
+        返回 0
+    结束
+    返回 g(n, ...[f(n 减 1)])
+结束
+定义 函数 g(任意 a, 任意 b)
+    返回 a 加 b
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 4] {
+        let expected = assert_object_parity(recursive, &[Object::Int(n)]);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, vec![Object::Int(n)]).unwrap(), expected);
+        }
+    }
+
+    let non_array =
+        lower_source("定义 函数 f()\n返回 g(...1)\n结束\n定义 函数 g(任意 x)\n返回 x\n结束\n");
+    let error = execute(&non_array, vec![]).unwrap_err();
+    assert!(error.contains("数组"), "{error}");
+
+    let arity = lower_source(
+        "定义 函数 f()\n返回 g(...[1])\n结束\n定义 函数 g(任意 a, 任意 b)\n返回 a 加 b\n结束\n",
+    );
+    let error = execute(&arity, vec![]).unwrap_err();
+    assert!(error.contains("参数数量不符"), "{error}");
 }
 
 #[test]

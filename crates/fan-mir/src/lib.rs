@@ -10,9 +10,9 @@ pub mod validate;
 
 pub use lower::{lower_straight_line_function, MirLowerError, MirLowerResult};
 pub use model::{
-    MirBlock, MirBlockId, MirConstant, MirDictEntry, MirFunction, MirFunctionId, MirInstruction,
-    MirInstructionKind, MirIterRole, MirModule, MirParam, MirPhiArg, MirPrimitiveType,
-    MirTerminator, MirValueId,
+    MirBlock, MirBlockId, MirCallArg, MirConstant, MirDictEntry, MirFunction, MirFunctionId,
+    MirInstruction, MirInstructionKind, MirIterRole, MirModule, MirParam, MirPhiArg,
+    MirPrimitiveType, MirTerminator, MirValueId,
 };
 pub use validate::{validate_module, MirValidationError, MirValidationResult};
 

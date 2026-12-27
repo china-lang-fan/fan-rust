@@ -143,10 +143,26 @@ pub fn execute_named_with_runtime(
                 let result = instruction
                     .result
                     .ok_or_else(|| format!("Call 缺少结果 ValueId：{:?}", instruction.pos))?;
-                let call_args = args
-                    .iter()
-                    .map(|value| read_value(&frames[frame_index].values, *value))
-                    .collect::<Result<Vec<_>, _>>()?;
+                if target.is_none() && args.iter().any(|arg| arg.spread) {
+                    return Err("测试执行器不支持 native/未链接 Call 的展开实参".to_string());
+                }
+                let mut call_args = Vec::new();
+                for arg in args {
+                    let value = read_value(&frames[frame_index].values, arg.value)?;
+                    if !arg.spread {
+                        call_args.push(value);
+                        continue;
+                    }
+                    match value.unwrap_named() {
+                        Object::Array(array) => call_args.extend(array.elements()),
+                        other => {
+                            return Err(format!(
+                                "展开实参 ... 仅支持数组，实际为 {}",
+                                other.kind()
+                            ));
+                        }
+                    }
+                }
                 let Some(target) = target else {
                     let spec = native_spec_for_reference(module, *reference).ok_or_else(|| {
                         format!(
