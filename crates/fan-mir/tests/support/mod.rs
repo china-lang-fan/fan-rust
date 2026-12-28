@@ -857,16 +857,19 @@ fn execute_instruction(
             };
             values.insert(result, Object::Int(len as i64));
         }
-        MirInstructionKind::ArraySlice { target, low, high } => {
+        MirInstructionKind::Slice { target, low, high } => {
             let result = instruction.result.unwrap();
             let target = read_value(values, *target)?;
-            let Object::Array(array) = &target else {
-                return Err(format!(
-                    "ArraySlice 一致子集要求普通数组，实际为 {}（Named/其他类型不支持）：{pos:?}",
-                    target.kind()
-                ));
+            let (len, container) = match &target {
+                Object::Array(array) => (array.len() as i64, "数组"),
+                Object::Str(string) => (string.chars().count() as i64, "字符串"),
+                other => {
+                    return Err(format!(
+                        "Slice 一致子集要求普通数组或字符串，实际为 {}（Named/其他类型不支持）：{pos:?}",
+                        other.kind()
+                    ));
+                }
             };
-            let len = array.len() as i64;
             let low = match low {
                 Some(value) => match read_value(values, *value)? {
                     Object::Int(value) => value,
@@ -893,17 +896,30 @@ fn execute_instruction(
             };
             if low < 0 || high < 0 || low > high || high > len {
                 return Err(format!(
-                    "数组切片 [{low}:{high}] 不在当前一致切片子集（长度 {len}）；Rust clamp 与文档/fan-go 严格越界规则尚未统一：{pos:?}"
+                    "{container}切片 [{low}:{high}] 不在当前一致切片子集（长度 {len}）；Rust clamp 与文档/fan-go 严格越界规则尚未统一：{pos:?}"
                 ));
             }
-            let mut elements = Vec::with_capacity((high - low) as usize);
-            for index in low..high {
-                let value = array
-                    .get(index as usize)
-                    .ok_or_else(|| format!("数组切片位置 {index} 的元素不存在：{pos:?}"))?;
-                elements.push(value);
-            }
-            values.insert(result, Object::array(elements));
+            let sliced = match &target {
+                Object::Array(array) => {
+                    let mut elements = Vec::with_capacity((high - low) as usize);
+                    for index in low..high {
+                        let value = array
+                            .get(index as usize)
+                            .ok_or_else(|| format!("数组切片位置 {index} 的元素不存在：{pos:?}"))?;
+                        elements.push(value);
+                    }
+                    Object::array(elements)
+                }
+                Object::Str(string) => Object::string(
+                    string
+                        .chars()
+                        .skip(low as usize)
+                        .take((high - low) as usize)
+                        .collect::<String>(),
+                ),
+                _ => unreachable!("target 种类已在计算长度时验证"),
+            };
+            values.insert(result, sliced);
         }
         MirInstructionKind::IterGet {
             target,

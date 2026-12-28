@@ -216,8 +216,8 @@ pub enum MirInstructionKind {
     ArrayLen {
         target: MirValueId,
     },
-    /// 数组左闭右开切片；None 表示源码省略端点，运行时规则限于三方一致子集。
-    ArraySlice {
+    /// 数组或字符串左闭右开切片；None 表示源码省略端点，运行时规则限于一致子集。
+    Slice {
         target: MirValueId,
         low: Option<MirValueId>,
         high: Option<MirValueId>,

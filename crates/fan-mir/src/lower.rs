@@ -1453,7 +1453,7 @@ impl FunctionLowering<'_> {
                     .as_deref()
                     .map(|expr| self.lower_expr(expr))
                     .transpose()?;
-                Ok(self.emit_result(MirInstructionKind::ArraySlice { target, low, high }, pos))
+                Ok(self.emit_result(MirInstructionKind::Slice { target, low, high }, pos))
             }
             HirExpr::Unary { op, operand, .. } => {
                 let operand = self.lower_expr(operand)?;
@@ -2220,8 +2220,8 @@ mod tests {
                     MirInstructionKind::ArrayLen { target } => {
                         format!("array-len v{} -> v{}", target.index, result.unwrap())
                     }
-                    MirInstructionKind::ArraySlice { target, low, high } => format!(
-                        "array-slice v{}[{}:{}] -> v{}",
+                    MirInstructionKind::Slice { target, low, high } => format!(
+                        "slice v{}[{}:{}] -> v{}",
                         target.index,
                         low.map(|value| format!("v{}", value.index))
                             .unwrap_or_else(|| "*".to_string()),
@@ -3976,9 +3976,7 @@ x = 2
             .iter()
             .flat_map(|block| block.instructions.iter())
             .filter_map(|instruction| match &instruction.kind {
-                MirInstructionKind::ArraySlice { target, low, high } => {
-                    Some((*target, *low, *high))
-                }
+                MirInstructionKind::Slice { target, low, high } => Some((*target, *low, *high)),
                 _ => None,
             })
             .collect();

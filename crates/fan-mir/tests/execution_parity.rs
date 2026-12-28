@@ -789,6 +789,90 @@ fn 一致范围内数组切片与参考引擎一致() {
 }
 
 #[test]
+fn 一致范围内字符串切片按unicode字符与参考引擎一致() {
+    let source = "\
+定义 函数 f()
+    变量 s = \"a凡🦀b\"
+    返回 [s[:], s[1:3], s[2:], s[:2], s[2:2]]
+结束
+";
+    assert_object_parity(source, &[]);
+
+    let empty = "定义 函数 f()\n变量 s = \"\"\n返回 [s[:], s[0:0], s[0:], s[:0]]\n结束\n";
+    assert_object_parity(empty, &[]);
+
+    let ascii = "定义 函数 f(任意 s)\n返回 s[1:4]\n结束\n";
+    assert_eq!(
+        assert_object_parity(ascii, &[Object::string("abcd")]),
+        Object::string("bcd")
+    );
+
+    let order = "\
+定义 函数 f()
+    变量 log = [\"\"]
+    变量 s = \"a凡🦀b\"
+    变量 out = mark(s, \"t\", log)[mark(1, \"l\", log):mark(3, \"h\", log)]
+    返回 [out, log[0]]
+结束
+定义 函数 mark(任意 value, 任意 label, 任意 log)
+    log[0] = log[0] 加 label
+    返回 value
+结束
+";
+    assert_object_parity(order, &[]);
+
+    let recursive = "\
+定义 函数 f(整数 n, 字符串 s) -> 字符串
+    如果 n 小于等于 0 那么
+        返回 s[1:3]
+    结束
+    返回 f(n 减 1, s)
+结束
+";
+    let module = lower_source(recursive);
+    let text = Object::string("a凡🦀b");
+    for n in [0, 2] {
+        let args = vec![Object::Int(n), text.clone()];
+        let expected = assert_object_parity(recursive, &args);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, args.clone()).unwrap(), expected);
+        }
+    }
+
+    let bounds = lower_source("定义 函数 f(任意 s, 任意 low, 任意 high)\n返回 s[low:high]\n结束\n");
+    for (low, high) in [(-1, 1), (3, 2), (0, 5), (5, 5)] {
+        let error = execute(
+            &bounds,
+            vec![text.clone(), Object::Int(low), Object::Int(high)],
+        )
+        .unwrap_err();
+        assert!(error.contains("字符串切片"), "{error}");
+        assert!(error.contains("不在当前一致切片子集"), "{error}");
+    }
+
+    let error = execute(&bounds, vec![text.clone(), Object::Byte(1), Object::Int(3)]).unwrap_err();
+    assert!(error.contains("普通整数"), "{error}");
+
+    let error = execute(
+        &bounds,
+        vec![
+            Object::named("命名文本", text),
+            Object::Int(1),
+            Object::Int(3),
+        ],
+    )
+    .unwrap_err();
+    assert!(error.contains("普通数组或字符串"), "{error}");
+
+    let error = execute(
+        &bounds,
+        vec![Object::dict(), Object::Int(0), Object::Int(0)],
+    )
+    .unwrap_err();
+    assert!(error.contains("普通数组或字符串"), "{error}");
+}
+
+#[test]
 fn 带标签函数只执行函数体且与参考引擎一致() {
     let source = "\
 @测试(1, 说明 = \"示例\")

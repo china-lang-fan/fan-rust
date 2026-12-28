@@ -645,7 +645,7 @@ fn instruction_values(instruction: &MirInstruction) -> Vec<MirValueId> {
         MirInstructionKind::ArrayConcat { left, right }
         | MirInstructionKind::DictMerge { left, right } => vec![*left, *right],
         MirInstructionKind::ArrayLen { target } => vec![*target],
-        MirInstructionKind::ArraySlice { target, low, high } => {
+        MirInstructionKind::Slice { target, low, high } => {
             let mut values = vec![*target];
             values.extend(low.iter().chain(high.iter()).copied());
             values
@@ -1472,7 +1472,7 @@ mod tests {
             ),
             instruction(
                 Some(value_id(10)),
-                MirInstructionKind::ArraySlice {
+                MirInstructionKind::Slice {
                     target: value_id(3),
                     low: Some(value_id(1)),
                     high: None,
@@ -1551,17 +1551,17 @@ mod tests {
             MirInstructionKind::ArrayLen {
                 target: value_id(99),
             },
-            MirInstructionKind::ArraySlice {
+            MirInstructionKind::Slice {
                 target: value_id(99),
                 low: Some(value_id(1)),
                 high: Some(value_id(2)),
             },
-            MirInstructionKind::ArraySlice {
+            MirInstructionKind::Slice {
                 target: value_id(0),
                 low: Some(value_id(99)),
                 high: None,
             },
-            MirInstructionKind::ArraySlice {
+            MirInstructionKind::Slice {
                 target: value_id(0),
                 low: None,
                 high: Some(value_id(99)),
@@ -1654,7 +1654,7 @@ mod tests {
             ),
             instruction(
                 None,
-                MirInstructionKind::ArraySlice {
+                MirInstructionKind::Slice {
                     target: value_id(0),
                     low: None,
                     high: None,
