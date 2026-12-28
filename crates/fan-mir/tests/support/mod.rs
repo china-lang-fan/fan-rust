@@ -72,6 +72,10 @@ pub fn execute(module: &MirModule, args: Vec<Object>) -> Result<Object, String> 
     execute_named(module, None, args)
 }
 
+pub fn test_error(message: &str) -> Object {
+    Object::Error(Rc::new(RefCell::new(fan_object::ErrorValue::new(message))))
+}
+
 pub fn execute_named(
     module: &MirModule,
     function_name: Option<&str>,
@@ -374,7 +378,7 @@ fn is_supported_primitive_type(type_name: &str) -> bool {
 }
 
 fn is_supported_signature_type(type_name: &str) -> bool {
-    type_name == "空" || is_supported_primitive_type(type_name)
+    matches!(type_name, "空" | "错误") || is_supported_primitive_type(type_name)
 }
 
 fn check_supported_param_type(param: &fan_mir::MirParam) -> Result<(), String> {
@@ -423,6 +427,7 @@ fn check_declared_value(
         "字典" => matches!(value, Object::Dict(_)),
         "字符" => matches!(value, Object::Char(_)),
         "空" => matches!(value, Object::Nil),
+        "错误" => matches!(value, Object::Nil | Object::Error(_)),
         "字节" => match value {
             Object::Byte(_) => true,
             Object::Int(value) => (0..=255).contains(value),
@@ -658,6 +663,20 @@ fn object_source_literal(value: &Object) -> String {
                 .join(", ")
         ),
         Object::Nil => "空".to_string(),
+        Object::Error(error) => {
+            let error = error.borrow();
+            assert!(
+                error.code.is_empty()
+                    && error.details.is_none()
+                    && error.cause.is_none()
+                    && error.stack.is_empty(),
+                "只支持重建仅含消息的测试错误：{error:?}"
+            );
+            format!(
+                "错误({})",
+                object_source_literal(&Object::string(&error.message))
+            )
+        }
         other => panic!("参考调用暂不支持将 {other:?} 转为源码字面量"),
     }
 }

@@ -1409,6 +1409,121 @@ fn 非nil值不能通过空参数rest或返回检查() {
 }
 
 #[test]
+fn 错误类型接受nil或error并与参考引擎一致() {
+    let parameter = "定义 函数 f(错误 e) -> 布尔\n返回 e 等于 空\n结束\n";
+    for (arg, expected) in [(Object::Nil, true), (test_error("业务错误"), false)] {
+        assert_eq!(
+            assert_object_parity(parameter, &[arg]),
+            Object::Bool(expected)
+        );
+    }
+
+    let variadic = "定义 函数 f(错误 first, 错误... rest) -> 布尔\n返回 first 等于 空 或 rest[0] 不等于 空\n结束\n";
+    for args in [
+        vec![Object::Nil],
+        vec![test_error("首个"), Object::Nil, test_error("rest")],
+    ] {
+        let expected = args[0] == Object::Nil;
+        let module = lower_source(variadic);
+        let result = assert_object_parity(variadic, &args);
+        assert_eq!(result, Object::Bool(expected));
+        assert_eq!(execute(&module, args).unwrap(), result);
+    }
+
+    let recursive = "\
+定义 函数 f(整数 n, 错误 e) -> 布尔
+    如果 n 等于 0 那么
+        返回 检查错误(e)
+    结束
+    返回 f(n 减 1, e)
+结束
+定义 函数 检查错误(错误 e) -> 布尔
+    返回 e 等于 空
+结束
+";
+    for e in [Object::Nil, test_error("递归")] {
+        let expected = e == Object::Nil;
+        assert_eq!(
+            assert_object_parity(recursive, &[Object::Int(2), e]),
+            Object::Bool(expected)
+        );
+    }
+
+    let returns = "\
+定义 原生(\"error\") 函数 造错误(任意 消息)
+    返回 空
+结束
+定义 函数 f(任意 x) -> (整数, 错误)
+    如果 x 那么
+        返回 1, 造错误(\"失败\")
+    结束
+    返回 0, 空
+结束
+";
+    let module = lower_source(returns);
+    for x in [Object::Bool(true), Object::Bool(false)] {
+        let expected = assert_object_parity(returns, std::slice::from_ref(&x));
+        for _ in 0..2 {
+            assert_eq!(execute(&module, vec![x.clone()]).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn 非nil或error不能通过错误签名检查() {
+    let parameter = lower_source("定义 函数 f(错误 e)\n返回 e\n结束\n");
+    let error = execute(&parameter, vec![Object::Int(1)]).unwrap_err();
+    assert!(error.contains("参数 e"), "{error}");
+    assert!(error.contains("声明为 错误"), "{error}");
+    assert!(error.contains("整数 1"), "{error}");
+
+    let named = execute(&parameter, vec![Object::named("状态", Object::Nil)]).unwrap_err();
+    assert!(named.contains("Named 包装"), "{named}");
+
+    let rest = lower_source("定义 函数 f(错误... es)\n返回 es\n结束\n");
+    let error = execute(&rest, vec![Object::Nil, Object::Bool(true)]).unwrap_err();
+    assert!(error.contains("rest 元素 1"), "{error}");
+    assert!(error.contains("声明为 错误"), "{error}");
+
+    let returned = lower_source("定义 函数 f(任意 x) -> 错误\n返回 x\n结束\n");
+    let error = execute(&returned, vec![Object::string("不是错误")]).unwrap_err();
+    assert!(error.contains("第 1 个返回值"), "{error}");
+    assert!(error.contains("声明为 错误"), "{error}");
+
+    let mixed = lower_source("定义 函数 f(任意 a, 任意 b) -> (错误, 整数)\n返回 a, b\n结束\n");
+    let error = execute(&mixed, vec![Object::Int(1), Object::Int(2)]).unwrap_err();
+    assert!(error.contains("第 1 个返回值"), "{error}");
+    assert!(error.contains("声明为 错误"), "{error}");
+    let error = execute(&mixed, vec![Object::Nil, Object::string("x")]).unwrap_err();
+    assert!(error.contains("第 2 个返回值"), "{error}");
+    assert!(error.contains("声明为 整数"), "{error}");
+
+    let direct_call = lower_source(
+        "定义 函数 接收(错误 e) -> 错误\n返回 e\n结束\n定义 函数 f() -> 布尔\n返回 接收(1) 等于 空\n结束\n",
+    );
+    let error = execute_named(&direct_call, Some("f"), vec![]).unwrap_err();
+    assert!(error.contains("调用 接收 时参数类型无效"), "{error}");
+    assert!(
+        error.contains("参数 e") && error.contains("声明为 错误"),
+        "{error}"
+    );
+
+    let error = execute(&parameter, vec![]).unwrap_err();
+    assert!(error.contains("参数数量不符"), "{error}");
+    assert!(!error.contains("声明为 错误"), "{error}");
+
+    let (program, parse_errors) = fan_parser::parse_program(
+        "定义 函数 f() -> 错误\n返回 检查 g()\n结束\n定义 函数 g() -> (整数, 错误)\n返回 1, 空\n结束\n",
+    );
+    assert!(parse_errors.is_empty());
+    let error = fan_hir::lower_program(&program).unwrap_err().to_string();
+    assert!(
+        error.contains("Expr::Check") && error.contains("暂不支持"),
+        "{error}"
+    );
+}
+
+#[test]
 fn 未类型化variadic收集剩余参数并与参考引擎一致() {
     let source = "\
 定义 函数 f(任意 n)

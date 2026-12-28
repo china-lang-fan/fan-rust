@@ -2036,7 +2036,7 @@ fn stmt_kind(stmt: &HirStmt) -> &'static str {
 }
 
 fn is_supported_signature_type(name: &str) -> bool {
-    name == "空" || primitive_type_target(name).is_some()
+    matches!(name, "空" | "错误") || primitive_type_target(name).is_some()
 }
 
 fn primitive_type_target(name: &str) -> Option<MirPrimitiveType> {
@@ -4016,16 +4016,17 @@ x = 2
             validate_module(&module_with(function, analysis)).unwrap();
         }
 
-        let (program, analysis) = fixture("定义 函数 f(空 x)\n返回 x\n结束\n");
-        let function = lower_first(&program, &analysis).unwrap();
-        assert_eq!(function.params[0].type_name, "空");
-
-        for type_name in ["状态", "错误"] {
-            assert_rejected(
-                &format!("定义 函数 f({type_name} x)\n返回 0\n结束\n"),
-                "基本运行时检查白名单",
-            );
+        for type_name in ["空", "错误"] {
+            let (program, analysis) =
+                fixture(&format!("定义 函数 f({type_name} x)\n返回 x\n结束\n"));
+            let function = lower_first(&program, &analysis).unwrap();
+            assert_eq!(function.params[0].type_name, type_name);
         }
+
+        assert_rejected(
+            "定义 函数 f(状态 x)\n返回 0\n结束\n",
+            "基本运行时检查白名单",
+        );
 
         let (mut program, analysis) = fixture("定义 函数 f(整数 x)\n返回 x\n结束\n");
         program.functions[0].params[0].type_name = "整数|字符串".to_string();
@@ -4045,6 +4046,7 @@ x = 2
             "字节",
             "字符",
             "空",
+            "错误",
         ] {
             let source = format!("定义 函数 f(任意 x) -> {type_name}\n返回 x\n结束\n");
             let (program, analysis) = fixture(&source);
@@ -4062,9 +4064,7 @@ x = 2
 
         for return_types in [
             vec!["状态".to_string()],
-            vec!["错误".to_string()],
             vec!["整数".to_string(), "状态".to_string()],
-            vec!["整数".to_string(), "错误".to_string()],
         ] {
             let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n返回 x\n结束\n");
             program.functions[0].return_types = return_types;
