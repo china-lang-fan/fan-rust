@@ -22,6 +22,7 @@ fn 算术声明赋值和短路值与三种参考引擎一致() {
     否则
         返回 0
     结束
+    返回 -1
 结束
 ";
     for (x, y, expected) in [(true, true, 1), (true, false, 0), (false, true, 0)] {
@@ -74,6 +75,26 @@ fn 条件分支和提前返回不执行后续continuation() {
         Object::Nil
     );
     assert_eq!(assert_i64_parity(empty_return, &[0]), 0);
+}
+
+#[test]
+fn 空函数体返回nil而非空自然结束不进入执行对拍() {
+    let empty_body = "定义 函数 f()\n结束\n";
+    assert_eq!(assert_object_parity(empty_body, &[]), Object::Nil);
+
+    let explicit_empty_return = "定义 函数 f()\n返回\n结束\n";
+    assert_eq!(
+        assert_object_parity(explicit_empty_return, &[]),
+        Object::Nil
+    );
+
+    for source in [
+        "定义 函数 f()\n变量 x = 1\n结束\n",
+        "定义 函数 f()\n1\n结束\n",
+        "定义 函数 f()\n变量 x = 0\nx = 2\n结束\n",
+    ] {
+        assert!(lower_source_should_fail(source, "非空函数体自然结束"));
+    }
 }
 
 #[test]
@@ -259,7 +280,7 @@ fn phi缺少实际前驱和死循环均明确报错() {
     let error = execute(&module, vec![Object::Bool(true), Object::Bool(false)]).unwrap_err();
     assert!(error.contains("缺少来自前驱块"), "{error}");
 
-    let infinite = lower_source("定义 函数 f(任意 x)\n当 真 循环\nx = 1\n结束\n结束\n");
+    let infinite = lower_source("定义 函数 f(任意 x)\n当 真 循环\nx = 1\n结束\n返回 0\n结束\n");
     let error = execute(&infinite, vec![Object::Int(1)]).unwrap_err();
     assert!(error.contains("执行超过"), "{error}");
 }
@@ -391,6 +412,7 @@ fn switch候选guard默认和落空与参考引擎一致() {
     其他
         返回 1
     结束
+    返回 2
 结束
 ";
     assert_eq!(assert_i64_parity(guards_only, &[-4]), -1);
@@ -478,6 +500,7 @@ fn switch重复执行和非布尔guard不泄漏状态() {
     其他
         返回 20
     结束
+    返回 30
 结束
 ";
     let module = lower_source(source);
@@ -492,7 +515,7 @@ fn switch重复执行和非布尔guard不泄漏状态() {
         );
     }
 
-    let invalid = lower_source("定义 函数 f(任意 x)\n判断\n当 x 则\n返回 1\n结束\n结束\n");
+    let invalid = lower_source("定义 函数 f(任意 x)\n判断\n当 x 则\n返回 1\n结束\n返回 0\n结束\n");
     let error = execute(&invalid, vec![Object::Int(1)]).unwrap_err();
     assert!(error.contains("必须是 Bool"), "{error}");
 }
@@ -510,6 +533,7 @@ fn switch递归调用保持各帧subject和局部状态隔离() {
         变量 本层 = n
         返回 本层 加 f(n 减 1)
     结束
+    返回 0
 结束
 ";
     for (n, expected) in [(0, 0), (1, 1), (4, 10), (6, 21)] {
@@ -1121,10 +1145,10 @@ fn 基本返回错误在写回调用方前明确失败() {
     assert!(error.contains("第 1 个返回值"), "{error}");
     assert!(error.contains("声明为 整数"), "{error}");
 
-    let implicit_nil = lower_source("定义 函数 f() -> 整数\n变量 x = 1\n结束\n");
-    let error = execute(&implicit_nil, vec![]).unwrap_err();
-    assert!(error.contains("第 1 个返回值"), "{error}");
-    assert!(error.contains("实际为 空"), "{error}");
+    assert!(lower_source_should_fail(
+        "定义 函数 f() -> 整数\n变量 x = 1\n结束\n",
+        "非空函数体自然结束"
+    ));
 
     let nested = lower_source(
         "\
@@ -2065,6 +2089,7 @@ fn 显式列表和无初值多声明与参考引擎一致() {
         变量 x、y = 0, 0
         返回 x 加 y
     结束
+    返回 0
 结束
 ";
     assert_eq!(assert_i64_parity(control, &[3]), 14);

@@ -269,12 +269,19 @@ impl FunctionLowering<'_> {
             });
         }
 
+        let empty_body = self.function.body.is_empty();
         for stmt in &self.function.body {
             self.lower_stmt(stmt)?;
         }
 
         if !self.current_block_terminated() {
             let pos = self.function.pos;
+            if !empty_body {
+                return Err(self.error(
+                    pos,
+                    "非空函数体自然结束的末尾语句返回值尚未统一；请显式 Return，不能补隐式 Nil",
+                ));
+            }
             let nil = self.emit_result(MirInstructionKind::Constant(MirConstant::Nil), pos);
             self.terminate_return(vec![nil], pos);
         }
@@ -2402,17 +2409,28 @@ x = 5
     }
 
     #[test]
-    fn 无返回时补nil且重复降级相等() {
-        let source = "定义 函数 f()\n1 加 2\n结束\n";
-        let (program, analysis) = fixture(source);
+    fn 空函数体补nil而非空自然结束明确拒绝() {
+        let (program, analysis) = fixture("定义 函数 f()\n结束\n");
         let first = lower_first(&program, &analysis).unwrap();
         let second = lower_first(&program, &analysis).unwrap();
         assert_eq!(first, second);
         let instructions = summary(&first, &analysis);
-        assert_eq!(instructions.len(), 4, "{instructions:#?}");
-        assert_eq!(instructions[3], "const nil -> v3");
-        assert_eq!(return_values(&first), vec![3]);
+        assert_eq!(instructions.len(), 1, "{instructions:#?}");
+        assert_eq!(instructions[0], "const nil -> v0");
+        assert_eq!(return_values(&first), vec![0]);
         validate_module(&module_with(first, analysis)).unwrap();
+
+        for source in [
+            "定义 函数 f()\n1 加 2\n结束\n",
+            "定义 函数 f()\n变量 x = 1\n结束\n",
+            "定义 函数 f()\n变量 x = 0\nx = 2\n结束\n",
+            "定义 函数 f()\n如果 假 那么\n返回 1\n结束\n结束\n",
+            "定义 函数 f()\n当 假 循环\n变量 x = 1\n结束\n结束\n",
+            "定义 函数 f()\n重复\n变量 x = 1\n直到 真\n结束\n结束\n",
+            "定义 函数 f()\n重复 0 次\n变量 x = 1\n结束\n结束\n",
+        ] {
+            assert_rejected(source, "非空函数体自然结束");
+        }
     }
 
     #[test]
@@ -2585,24 +2603,17 @@ x = 5
 变量 a = x 且 y
 a = x 或 y
 (a 且 x)
+返回 a
 结束
 ";
         let (program, analysis) = fixture(source);
         let function = lower_first(&program, &analysis).unwrap();
         assert!(function.blocks.len() >= 10, "{function:#?}");
         let returned = return_block(&function);
-        let Some(last) = returned.instructions.last() else {
-            panic!("隐式返回前应生成 Nil：{function:#?}");
+        let MirTerminator::Return { values, .. } = returned.terminator.as_ref().unwrap() else {
+            panic!("最终应为 Return：{function:#?}");
         };
-        assert!(matches!(
-            last.kind,
-            MirInstructionKind::Constant(MirConstant::Nil)
-        ));
-        let nil = last.result.unwrap();
-        match returned.terminator.as_ref().unwrap() {
-            MirTerminator::Return { values, .. } => assert_eq!(values, &[nil]),
-            other => panic!("最终应为 Return：{other:?}"),
-        }
+        assert_eq!(values.len(), 1);
         validate_module(&module_with(function, analysis)).unwrap();
     }
 
@@ -2691,18 +2702,9 @@ b = 4
     }
 
     #[test]
-    fn 无返回时从if汇合块补nil且重复降级一致() {
+    fn 无显式return的if开放汇合明确拒绝() {
         let source = "定义 函数 f(任意 x)\n如果 x 那么\n(x 或 x)\n结束\n结束\n";
-        let (program, analysis) = fixture(source);
-        let first = lower_first(&program, &analysis).unwrap();
-        let second = lower_first(&program, &analysis).unwrap();
-        assert_eq!(first, second);
-        let returned = return_block(&first);
-        assert!(matches!(
-            returned.instructions.last().map(|i| &i.kind),
-            Some(MirInstructionKind::Constant(MirConstant::Nil))
-        ));
-        validate_module(&module_with(first, analysis)).unwrap();
+        assert_rejected(source, "非空函数体自然结束");
     }
 
     #[test]
@@ -2737,6 +2739,7 @@ x = x 减 1
 跳出
 直到 x 且 y
 结束
+返回 0
 结束
 ";
         let (program, analysis) = fixture(source);
@@ -2766,6 +2769,7 @@ x = x 减 1
 直到 x
 结束
 结束
+返回 0
 结束
 ",
                 vec![(0, 1, 2), (3, 7, 8), (4, 5, 3)],
@@ -2785,6 +2789,7 @@ x = x 减 1
 结束
 直到 x
 结束
+返回 0
 结束
 ",
                 vec![(1, 4, 5), (4, 7, 8), (2, 3, 1)],
@@ -2817,6 +2822,7 @@ x = x 减 1
 x = 1
 直到 x
 结束
+返回 0
 结束
 ";
         let (program, analysis) = fixture(source);
@@ -2862,6 +2868,7 @@ x = x 减 1
 继续
 跳出
 结束
+返回 0
 结束
 ";
         let (program, analysis) = fixture(source);
@@ -2887,6 +2894,7 @@ x = x 减 1
 结束
 结束
 结束
+返回 0
 结束
 ";
         let (program, analysis) = fixture(source);
@@ -3378,6 +3386,7 @@ x = 2
     重复 {count} 次
         x = x 加 1
     结束
+    返回 0
 结束
 "
             );
@@ -3415,6 +3424,7 @@ x = 2
             x = 1
         结束
     结束
+    返回 0
 结束
 ";
         let (program, analysis) = fixture(source);
@@ -3439,7 +3449,7 @@ x = 2
     }
 
     #[test]
-    fn 分支返回保留各返回值且开放汇合块只补隐式nil() {
+    fn 分支返回保留各返回值和continuation显式nil() {
         let source = "\
 定义 函数 f(任意 x)
     如果 x 那么
@@ -3449,16 +3459,13 @@ x = 2
     否则
         返回 3
     结束
+    返回 4
 结束
 ";
         let (program, analysis) = fixture(source);
         let function = lower_first(&program, &analysis).unwrap();
         let returns = return_blocks(&function);
-        assert_eq!(
-            returns.len(),
-            4,
-            "三个显式 Return 加一个隐式 Nil：{function:#?}"
-        );
+        assert_eq!(returns.len(), 4, "四个显式 Return：{function:#?}");
 
         let mut ints = Vec::new();
         let mut nils = 0;
@@ -3480,8 +3487,8 @@ x = 2
             }
         }
         ints.sort_unstable();
-        assert_eq!(ints, vec![2, 3]);
-        assert_eq!(nils, 2, "空 Return 与汇合块隐式 Return 均为 Nil");
+        assert_eq!(ints, vec![2, 3, 4]);
+        assert_eq!(nils, 1, "只有显式空 Return 为 Nil");
         assert_eq!(function.blocks[1].id.index, 1);
         assert!(matches!(
             function.blocks[1].terminator,
@@ -5130,16 +5137,16 @@ x = 2
         let cases = [
             ("定义 函数 f()\n返回 1, 2, 3\n结束\n", vec![3]),
             (
-                "定义 函数 f(任意 x)\n如果 x 那么\n返回 1, 2\n否则\n返回 3, 4\n结束\n结束\n",
+                "定义 函数 f(任意 x)\n如果 x 那么\n返回 1, 2\n否则\n返回 3, 4\n结束\n返回 5, 6\n结束\n",
+                vec![2, 2, 2],
+            ),
+            (
+                "定义 函数 f(任意 x)\n当 x 循环\n返回 1, 2, 3\n结束\n返回 4, 5, 6\n结束\n",
+                vec![3, 3],
+            ),
+            (
+                "定义 函数 f(任意 x)\n遍历 x 中的 项\n返回 项, 1\n结束\n返回 2, 3\n结束\n",
                 vec![2, 2],
-            ),
-            (
-                "定义 函数 f(任意 x)\n当 x 循环\n返回 1, 2, 3\n结束\n结束\n",
-                vec![3],
-            ),
-            (
-                "定义 函数 f(任意 x)\n遍历 x 中的 项\n返回 项, 1\n结束\n结束\n",
-                vec![2],
             ),
         ];
         for (source, expected) in &cases {
