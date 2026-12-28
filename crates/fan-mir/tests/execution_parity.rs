@@ -1322,6 +1322,69 @@ fn 多返回值数量和每个位置错误在写回前明确失败() {
 }
 
 #[test]
+fn 显式空类型只接受nil并与参考引擎一致() {
+    let variadic = "\
+定义 函数 f(空 x, 空... xs) -> (空, 数组)
+    返回 x, xs
+结束
+";
+    let module = lower_source(variadic);
+    for rest in [vec![], vec![Object::Nil, Object::Nil]] {
+        let mut args = vec![Object::Nil];
+        args.extend(rest);
+        let expected = assert_object_parity(variadic, &args);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, args.clone()).unwrap(), expected);
+        }
+    }
+
+    let empty_return = "定义 函数 f() -> 空\n返回\n结束\n";
+    assert_object_parity(empty_return, &[]);
+
+    let recursive = "\
+定义 函数 f(整数 n, 空 x) -> 空
+    如果 n 等于 0 那么
+        返回 x
+    结束
+    返回 f(n 减 1, x)
+结束
+";
+    for n in [0, 2] {
+        assert_object_parity(recursive, &[Object::Int(n), Object::Nil]);
+    }
+}
+
+#[test]
+fn 非nil值不能通过空参数rest或返回检查() {
+    let parameter = lower_source("定义 函数 f(空 x)\n返回 x\n结束\n");
+    let error = execute(&parameter, vec![Object::Int(1)]).unwrap_err();
+    assert!(error.contains("参数 x"), "{error}");
+    assert!(error.contains("声明为 空"), "{error}");
+
+    let rest = lower_source("定义 函数 f(空... xs)\n返回 xs\n结束\n");
+    let error = execute(&rest, vec![Object::Nil, Object::Int(1)]).unwrap_err();
+    assert!(error.contains("rest 元素 1"), "{error}");
+    assert!(error.contains("声明为 空"), "{error}");
+
+    let named = execute(&parameter, vec![Object::named("状态", Object::Nil)]).unwrap_err();
+    assert!(named.contains("Named 包装"), "{named}");
+
+    let returned = lower_source("定义 函数 f(任意 x) -> 空\n返回 x\n结束\n");
+    let error = execute(&returned, vec![Object::Bool(false)]).unwrap_err();
+    assert!(error.contains("第 1 个返回值"), "{error}");
+    assert!(error.contains("声明为 空"), "{error}");
+
+    let mixed = lower_source("定义 函数 f(任意 a, 任意 b) -> (整数, 空)\n返回 a, b\n结束\n");
+    let error = execute(&mixed, vec![Object::Int(1), Object::string("x")]).unwrap_err();
+    assert!(error.contains("第 2 个返回值"), "{error}");
+    assert!(error.contains("实际为 字符串"), "{error}");
+
+    let error = execute(&parameter, vec![]).unwrap_err();
+    assert!(error.contains("参数数量不符"), "{error}");
+    assert!(!error.contains("声明为 空"), "{error}");
+}
+
+#[test]
 fn 未类型化variadic收集剩余参数并与参考引擎一致() {
     let source = "\
 定义 函数 f(任意 n)

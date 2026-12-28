@@ -373,8 +373,12 @@ fn is_supported_primitive_type(type_name: &str) -> bool {
     )
 }
 
+fn is_supported_signature_type(type_name: &str) -> bool {
+    type_name == "空" || is_supported_primitive_type(type_name)
+}
+
 fn check_supported_param_type(param: &fan_mir::MirParam) -> Result<(), String> {
-    if is_supported_primitive_type(&param.type_name) {
+    if is_supported_signature_type(&param.type_name) {
         Ok(())
     } else {
         Err(format!(
@@ -418,6 +422,7 @@ fn check_declared_value(
         "数组" => matches!(value, Object::Array(_)),
         "字典" => matches!(value, Object::Dict(_)),
         "字符" => matches!(value, Object::Char(_)),
+        "空" => matches!(value, Object::Nil),
         "字节" => match value {
             Object::Byte(_) => true,
             Object::Int(value) => (0..=255).contains(value),
@@ -448,7 +453,7 @@ fn check_declared_value(
 
 fn check_return_signature(function: &MirFunction) -> Result<(), String> {
     for (index, type_name) in function.return_types.iter().enumerate() {
-        if type_name.is_empty() || !is_supported_primitive_type(type_name) {
+        if type_name.is_empty() || !is_supported_signature_type(type_name) {
             return Err(format!(
                 "函数 {} 的第 {} 个返回类型 {type_name} 不在受限基本类型检查子集",
                 function.name,

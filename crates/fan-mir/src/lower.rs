@@ -100,9 +100,11 @@ pub fn lower_straight_line_function(
     let reject = |message: &str| {
         Err(MirLowerError::new(function.pos, message).in_function(function, function_index))
     };
-    if let Some(param) = function.params.iter().find(|param| {
-        !param.type_name.is_empty() && primitive_type_target(&param.type_name).is_none()
-    }) {
+    if let Some(param) = function
+        .params
+        .iter()
+        .find(|param| !param.type_name.is_empty() && !is_supported_signature_type(&param.type_name))
+    {
         return reject(&format!(
             "参数类型尚未纳入 MIR 基本运行时检查白名单：{}",
             param.type_name
@@ -122,7 +124,7 @@ pub fn lower_straight_line_function(
     if let Some(return_type) = function
         .return_types
         .iter()
-        .find(|return_type| primitive_type_target(return_type).is_none())
+        .find(|return_type| !is_supported_signature_type(return_type))
     {
         return reject(&format!(
             "返回类型尚未纳入 MIR 基本运行时检查白名单：{return_type}"
@@ -2024,6 +2026,10 @@ fn stmt_kind(stmt: &HirStmt) -> &'static str {
         HirStmt::Import { .. } => "Import",
         HirStmt::ImplicitAssign { .. } => "ImplicitAssign",
     }
+}
+
+fn is_supported_signature_type(name: &str) -> bool {
+    name == "空" || primitive_type_target(name).is_some()
 }
 
 fn primitive_type_target(name: &str) -> Option<MirPrimitiveType> {
@@ -4003,7 +4009,11 @@ x = 2
             validate_module(&module_with(function, analysis)).unwrap();
         }
 
-        for type_name in ["状态", "错误", "空"] {
+        let (program, analysis) = fixture("定义 函数 f(空 x)\n返回 x\n结束\n");
+        let function = lower_first(&program, &analysis).unwrap();
+        assert_eq!(function.params[0].type_name, "空");
+
+        for type_name in ["状态", "错误"] {
             assert_rejected(
                 &format!("定义 函数 f({type_name} x)\n返回 0\n结束\n"),
                 "基本运行时检查白名单",
@@ -4027,6 +4037,7 @@ x = 2
             "字典",
             "字节",
             "字符",
+            "空",
         ] {
             let source = format!("定义 函数 f(任意 x) -> {type_name}\n返回 x\n结束\n");
             let (program, analysis) = fixture(&source);
