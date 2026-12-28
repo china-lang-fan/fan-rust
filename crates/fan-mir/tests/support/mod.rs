@@ -447,19 +447,16 @@ fn check_declared_value(
 }
 
 fn check_return_signature(function: &MirFunction) -> Result<(), String> {
-    match function.return_types.as_slice() {
-        [] => Ok(()),
-        [type_name] if is_supported_primitive_type(type_name) && !type_name.is_empty() => Ok(()),
-        [type_name] => Err(format!(
-            "函数 {} 的返回类型 {type_name} 不在受限基本类型检查子集",
-            function.name
-        )),
-        types => Err(format!(
-            "函数 {} 声明了 {} 个返回类型；多返回值契约尚未支持",
-            function.name,
-            types.len()
-        )),
+    for (index, type_name) in function.return_types.iter().enumerate() {
+        if type_name.is_empty() || !is_supported_primitive_type(type_name) {
+            return Err(format!(
+                "函数 {} 的第 {} 个返回类型 {type_name} 不在受限基本类型检查子集",
+                function.name,
+                index + 1
+            ));
+        }
     }
+    Ok(())
 }
 
 fn check_return_values(

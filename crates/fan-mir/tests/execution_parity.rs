@@ -1163,11 +1163,6 @@ fn 基本返回错误在写回调用方前明确失败() {
     assert!(error.contains("参数数量不符"), "{error}");
     assert!(!error.contains("返回类型"), "{error}");
 
-    let mut multiple = lower_source("定义 函数 f(任意 x)\n返回 x\n结束\n");
-    multiple.functions[0].return_types = vec!["整数".to_string(), "字符串".to_string()];
-    let error = execute(&multiple, vec![Object::Int(1)]).unwrap_err();
-    assert!(error.contains("多返回值契约尚未支持"), "{error}");
-
     let mut wrong_count = lower_source("定义 函数 f() -> 整数\n返回 1\n结束\n");
     let returned = match &mut wrong_count.functions[0].blocks[0].terminator {
         Some(MirTerminator::Return { values, .. }) => values,
@@ -1178,6 +1173,152 @@ fn 基本返回错误在写回调用方前明确失败() {
     let error = execute(&wrong_count, vec![]).unwrap_err();
     assert!(error.contains("返回值数量不符"), "{error}");
     assert!(error.contains("声明 1 个，实际 2 个"), "{error}");
+}
+
+#[test]
+fn 基本多返回值按位置检查并与参考引擎一致() {
+    let all_types = "\
+定义 函数 f() -> (整数, 小数, 字符串, 布尔, 数组, 字典, 字符, 字节)
+    返回 1, 1.5, \"凡\", 真, [1], {\"键\": 2}, '凡', 255
+结束
+";
+    assert_object_parity(all_types, &[]);
+
+    let byte = "定义 函数 f(任意 a, 任意 b) -> (字节, 字节)\n返回 a, b\n结束\n";
+    for args in [
+        vec![Object::Byte(7), Object::Int(255)],
+        vec![Object::Int(0), Object::Byte(0)],
+    ] {
+        assert_object_parity(byte, &args);
+    }
+
+    let destructured = "\
+定义 函数 f(任意 x)
+    变量 a, b = g(x)
+    返回 [a, b]
+结束
+定义 函数 g(任意 x) -> (整数, 字符串)
+    返回 x, \"ok\"
+结束
+";
+    assert_object_parity(destructured, &[Object::Int(7)]);
+
+    let branches = "\
+定义 函数 f(整数 n) -> (整数, 字符串)
+    如果 n 小于 0 那么
+        返回 0 减 1, \"负数\"
+    否则
+        返回 n, \"非负\"
+    结束
+    返回 0, \"兜底\"
+结束
+";
+    let module = lower_source(branches);
+    for n in [-1, 0, 3] {
+        let args = vec![Object::Int(n)];
+        let expected = assert_object_parity(branches, &args);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, args.clone()).unwrap(), expected);
+        }
+    }
+
+    let recursive = "\
+定义 函数 f(整数 n, 整数 x) -> (整数, 整数)
+    如果 n 等于 0 那么
+        返回 x, x 加 1
+    结束
+    变量 a, b = f(n 减 1, x)
+    返回 a, b
+结束
+";
+    let module = lower_source(recursive);
+    for n in [0, 1, 3] {
+        let args = vec![Object::Int(n), Object::Int(9)];
+        let expected = assert_object_parity(recursive, &args);
+        assert_eq!(execute(&module, args).unwrap(), expected);
+    }
+}
+
+#[test]
+fn 多返回值数量和每个位置错误在写回前明确失败() {
+    let source = "\
+定义 函数 f(任意 a, 任意 b, 任意 c) -> (整数, 字符串, 布尔)
+    返回 a, b, c
+结束
+";
+    let module = lower_source(source);
+    for (args, position) in [
+        (
+            vec![
+                Object::string("bad"),
+                Object::string("ok"),
+                Object::Bool(true),
+            ],
+            1,
+        ),
+        (vec![Object::Int(1), Object::Int(2), Object::Bool(true)], 2),
+        (
+            vec![Object::Int(1), Object::string("ok"), Object::Int(3)],
+            3,
+        ),
+    ] {
+        let error = execute(&module, args).unwrap_err();
+        assert!(
+            error.contains(&format!("第 {position} 个返回值")),
+            "{error}"
+        );
+        assert!(error.contains("类型不匹配"), "{error}");
+    }
+
+    let named = execute(
+        &module,
+        vec![
+            Object::named("状态", Object::Int(1)),
+            Object::string("ok"),
+            Object::Bool(true),
+        ],
+    )
+    .unwrap_err();
+    assert!(named.contains("第 1 个返回值"), "{named}");
+    assert!(named.contains("Named 包装"), "{named}");
+
+    let byte = lower_source("定义 函数 f() -> (整数, 字节)\n返回 1, 256\n结束\n");
+    let error = execute(&byte, vec![]).unwrap_err();
+    assert!(error.contains("第 2 个返回值"), "{error}");
+    assert!(error.contains("字节超出范围"), "{error}");
+
+    let nested = lower_source(
+        "\
+定义 函数 f()
+    返回 g()
+结束
+定义 函数 g() -> (整数, 字符串)
+    返回 1, 2
+结束
+",
+    );
+    let error = execute(&nested, vec![]).unwrap_err();
+    assert!(error.contains("函数 g 返回无效"), "{error}");
+    assert!(error.contains("第 2 个返回值"), "{error}");
+
+    let mut unknown = lower_source("定义 函数 f(任意 x) -> (整数, 字符串)\n返回 x, \"ok\"\n结束\n");
+    unknown.functions[0].return_types[1] = "状态".to_string();
+    let error = execute(&unknown, vec![Object::Int(1)]).unwrap_err();
+    assert!(error.contains("第 2 个返回类型 状态"), "{error}");
+    let error = execute(&unknown, vec![]).unwrap_err();
+    assert!(error.contains("参数数量不符"), "{error}");
+    assert!(!error.contains("返回类型"), "{error}");
+
+    let mut wrong_count = lower_source("定义 函数 f() -> (整数, 字符串)\n返回 1, \"ok\"\n结束\n");
+    match &mut wrong_count.functions[0].blocks[0].terminator {
+        Some(MirTerminator::Return { values, .. }) => {
+            values.pop();
+        }
+        other => panic!("预期 Return，实际 {other:?}"),
+    }
+    let error = execute(&wrong_count, vec![]).unwrap_err();
+    assert!(error.contains("返回值数量不符"), "{error}");
+    assert!(error.contains("声明 2 个，实际 1 个"), "{error}");
 }
 
 #[test]

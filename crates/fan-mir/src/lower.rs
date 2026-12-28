@@ -119,15 +119,14 @@ pub fn lower_straight_line_function(
     {
         return reject("只有最后一个参数可以是可变参数");
     }
-    if function.return_types.len() > 1 {
-        return reject("多返回类型的数量与 ABI 契约尚未支持");
-    }
-    if let Some(return_type) = function.return_types.first() {
-        if primitive_type_target(return_type).is_none() {
-            return reject(&format!(
-                "返回类型尚未纳入 MIR 基本运行时检查白名单：{return_type}"
-            ));
-        }
+    if let Some(return_type) = function
+        .return_types
+        .iter()
+        .find(|return_type| primitive_type_target(return_type).is_none())
+    {
+        return reject(&format!(
+            "返回类型尚未纳入 MIR 基本运行时检查白名单：{return_type}"
+        ));
     }
     if function.native.is_some() {
         return reject("native 函数尚未支持");
@@ -157,13 +156,17 @@ pub fn lower_straight_line_function(
         }],
     };
     let mir_function = lower.run()?;
-    if mir_function.return_types.len() == 1 {
+    if !mir_function.return_types.is_empty() {
+        let expected = mir_function.return_types.len();
         for block in &mir_function.blocks {
             if let Some(MirTerminator::Return { values, pos }) = &block.terminator {
-                if values.len() != 1 {
+                if values.len() != expected {
                     return Err(MirLowerError::new(
                         *pos,
-                        "单值基本返回类型要求每个 Return 恰好返回一个值",
+                        format!(
+                            "返回类型契约要求每个 Return 恰好提供 {expected} 个值，实际为 {} 个",
+                            values.len()
+                        ),
                     )
                     .in_function(function, function_index));
                 }
@@ -4014,7 +4017,7 @@ x = 2
     }
 
     #[test]
-    fn 单值基本返回类型保留并拒绝多值或复杂契约() {
+    fn 基本返回类型列表保留并拒绝不支持项或数量不符() {
         for type_name in [
             "整数",
             "小数",
@@ -4033,21 +4036,54 @@ x = 2
             assert_eq!(lower_first(&program, &analysis).unwrap(), function);
         }
 
-        for (return_types, fragment) in [
-            (vec!["状态".to_string()], "基本运行时检查白名单"),
-            (vec!["错误".to_string()], "基本运行时检查白名单"),
-            (vec!["整数".to_string(), "字符串".to_string()], "多返回类型"),
+        let (program, analysis) =
+            fixture("定义 函数 f() -> (整数, 字符串, 字节)\n返回 1, \"ok\", 2\n结束\n");
+        let function = lower_first(&program, &analysis).unwrap();
+        assert_eq!(function.return_types, vec!["整数", "字符串", "字节"]);
+        validate_module(&module_with(function, analysis)).unwrap();
+
+        for return_types in [
+            vec!["状态".to_string()],
+            vec!["错误".to_string()],
+            vec!["整数".to_string(), "状态".to_string()],
+            vec!["整数".to_string(), "错误".to_string()],
         ] {
             let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n返回 x\n结束\n");
             program.functions[0].return_types = return_types;
             let error = lower_first(&program, &analysis).unwrap_err();
-            assert!(error.to_string().contains(fragment), "{error}");
+            assert!(
+                error.to_string().contains("基本运行时检查白名单"),
+                "{error}"
+            );
         }
 
-        let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n返回 x, 1\n结束\n");
-        program.functions[0].return_types = vec!["整数".to_string()];
-        let error = lower_first(&program, &analysis).unwrap_err();
-        assert!(error.to_string().contains("恰好返回一个值"), "{error}");
+        for (source, return_types, expected) in [
+            (
+                "定义 函数 f(任意 x)\n返回 x, 1\n结束\n",
+                vec!["整数".to_string()],
+                "恰好提供 1 个值，实际为 2 个",
+            ),
+            (
+                "定义 函数 f() -> (整数, 字符串)\n返回 1\n结束\n",
+                vec!["整数".to_string(), "字符串".to_string()],
+                "恰好提供 2 个值，实际为 1 个",
+            ),
+            (
+                "定义 函数 f() -> 整数\n返回 1, 2, 3\n结束\n",
+                vec!["整数".to_string()],
+                "恰好提供 1 个值，实际为 3 个",
+            ),
+        ] {
+            let (mut program, analysis) = fixture(source);
+            program.functions[0].return_types = return_types;
+            let error = lower_first(&program, &analysis).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+
+        assert_rejected(
+            "定义 函数 f() -> (整数, 字符串)\n返回 g()\n结束\n定义 函数 g() -> (整数, 字符串)\n返回 1, \"ok\"\n结束\n",
+            "恰好提供 2 个值，实际为 1 个",
+        );
     }
 
     #[test]
