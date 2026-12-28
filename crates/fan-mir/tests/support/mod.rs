@@ -111,6 +111,8 @@ pub fn execute_named_with_runtime(
         .get(function_index)
         .ok_or_else(|| "测试模块没有函数".to_string())?;
     check_arity(function, &args)?;
+    check_argument_types(function, &args)
+        .map_err(|error| format!("函数 {} 参数无效：{error}", function.name))?;
     let mut frames = vec![make_frame(function_index, function, args)];
     let mut steps = 0usize;
 
@@ -209,6 +211,8 @@ pub fn execute_named_with_runtime(
                 let callee = &module.functions[callee_index];
                 check_arity(callee, &call_args)
                     .map_err(|error| format!("调用 {} 时参数无效：{error}", callee.name))?;
+                check_argument_types(callee, &call_args)
+                    .map_err(|error| format!("调用 {} 时参数类型无效：{error}", callee.name))?;
                 if frames.len() >= MAX_CALL_DEPTH {
                     return Err(format!(
                         "调用深度超过 {MAX_CALL_DEPTH} 层，当前函数 {}，调用位置 {:?}",
@@ -339,6 +343,84 @@ fn check_arity(function: &MirFunction, args: &[Object]) -> Result<(), String> {
     Ok(())
 }
 
+fn check_argument_types(function: &MirFunction, args: &[Object]) -> Result<(), String> {
+    let variadic = function.params.last().is_some_and(|param| param.variadic);
+    if variadic
+        && !function
+            .params
+            .last()
+            .expect("variadic 参数应存在")
+            .type_name
+            .is_empty()
+    {
+        return Err(format!(
+            "函数 {} 的 typed variadic 尚未支持，不能跳过 rest 元素检查",
+            function.name
+        ));
+    }
+    let fixed = function.params.len() - usize::from(variadic);
+    for (param, value) in function.params.iter().take(fixed).zip(args) {
+        if param.type_name == "字节" {
+            if let Object::Int(value) = value {
+                if !(0..=255).contains(value) {
+                    return Err(format!(
+                        "参数 {} 字节超出范围：{value}（允许 0–255）",
+                        param.name
+                    ));
+                }
+            }
+        }
+        if let Object::Named(_) = value {
+            if !param.type_name.is_empty() {
+                return Err(format!(
+                    "参数 {} 的 Named 包装不在受限基本类型检查子集",
+                    param.name
+                ));
+            }
+            continue;
+        }
+        let matches = match param.type_name.as_str() {
+            "" => true,
+            "整数" => matches!(value, Object::Int(_)),
+            "小数" => matches!(value, Object::Float(_)),
+            "字符串" => matches!(value, Object::Str(_)),
+            "布尔" => matches!(value, Object::Bool(_)),
+            "数组" => matches!(value, Object::Array(_)),
+            "字典" => matches!(value, Object::Dict(_)),
+            "字符" => matches!(value, Object::Char(_)),
+            "字节" => match value {
+                Object::Byte(_) => true,
+                Object::Int(value) => (0..=255).contains(value),
+                _ => false,
+            },
+            other => {
+                return Err(format!(
+                    "参数 {} 的类型 {other} 不在受限基本类型检查子集",
+                    param.name
+                ));
+            }
+        };
+        if !matches {
+            let actual = match value {
+                Object::Int(value) => format!("整数 {value}"),
+                Object::Float(value) => format!("小数 {value}"),
+                Object::Str(_) => "字符串".to_string(),
+                Object::Bool(_) => "布尔".to_string(),
+                Object::Byte(value) => format!("字节 {value}"),
+                Object::Char(value) => format!("字符 {value}"),
+                Object::Array(_) => "数组".to_string(),
+                Object::Dict(_) => "字典".to_string(),
+                other => format!("{}（{other:?}）", other.kind()),
+            };
+            return Err(format!(
+                "参数 {} 类型不匹配：声明为 {}，实际为 {actual}",
+                param.name, param.type_name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn native_spec_for_reference(module: &MirModule, reference: fan_mir::ReferenceId) -> Option<&str> {
     module
         .bindings
@@ -380,7 +462,7 @@ pub fn assert_i64_parity(source: &str, args: &[i64]) -> i64 {
 }
 
 /// 对同一源码和参数比较 MIR、tree、AST VM 与 HIR VM 的成功返回值。
-/// 参数以源码字面量形式传给参考程序，因此当前只用于测试支持的标量。
+/// 参数以源码字面量或受限测试转换形式传给参考程序；不支持的对象会明确 panic。
 pub fn assert_object_parity(source: &str, args: &[Object]) -> Object {
     let module = lower_source(source);
     let mir = execute(&module, args.to_vec())
@@ -390,7 +472,12 @@ pub fn assert_object_parity(source: &str, args: &[Object]) -> Object {
         .map(object_source_literal)
         .collect::<Vec<_>>()
         .join(", ");
-    let reference_source = format!("{source}\nf({arg_source})\n");
+    let byte_helper = if args.iter().any(|arg| matches!(arg, Object::Byte(_))) {
+        "\n定义 函数 __mir测试字节参数(任意 n)\n变量 值、成功 = n 转为 字节\n返回 值\n结束\n"
+    } else {
+        ""
+    };
+    let reference_source = format!("{source}\n{byte_helper}\nf({arg_source})\n");
 
     let tree = tree_return(&reference_source);
     let ast_vm = vm_return(&reference_source, VmCodegen::Ast);
@@ -468,8 +555,42 @@ fn object_source_literal(value: &Object) -> String {
     match value {
         Object::Int(value) => value.to_string(),
         Object::Float(value) => value.to_string(),
+        Object::Str(value) => format!(
+            "\"{}\"",
+            value
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t")
+        ),
         Object::Bool(true) => "真".to_string(),
         Object::Bool(false) => "假".to_string(),
+        Object::Byte(value) => format!("__mir测试字节参数({value})"),
+        Object::Char(value) if !matches!(value, '\\' | '\'' | '\n' | '\r' | '\t') => {
+            format!("'{value}'")
+        }
+        Object::Array(array) => format!(
+            "[{}]",
+            array
+                .elements()
+                .iter()
+                .map(object_source_literal)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Object::Dict(dict) => format!(
+            "{{{}}}",
+            dict.keys()
+                .iter()
+                .map(|key| format!(
+                    "{}: {}",
+                    object_source_literal(key),
+                    object_source_literal(&dict.get(key).expect("字典键对应的值应存在"))
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Object::Nil => "空".to_string(),
         other => panic!("参考调用暂不支持将 {other:?} 转为源码字面量"),
     }

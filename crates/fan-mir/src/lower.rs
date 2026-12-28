@@ -100,12 +100,16 @@ pub fn lower_straight_line_function(
     let reject = |message: &str| {
         Err(MirLowerError::new(function.pos, message).in_function(function, function_index))
     };
-    if function
-        .params
-        .iter()
-        .any(|param| !param.type_name.is_empty())
-    {
-        return reject("类型化参数尚未纳入 MIR 运行时检查表示");
+    if let Some(param) = function.params.iter().find(|param| {
+        !param.type_name.is_empty()
+            && (param.variadic || primitive_type_target(&param.type_name).is_none())
+    }) {
+        let reason = if param.variadic && primitive_type_target(&param.type_name).is_some() {
+            "类型化 variadic 的逐元素运行时检查尚未支持"
+        } else {
+            "参数类型尚未纳入 MIR 基本运行时检查白名单"
+        };
+        return reject(&format!("{reason}：{}", param.type_name));
     }
     if function.params.iter().any(|param| param.default.is_some()) {
         return reject("默认参数尚未支持");
@@ -3958,6 +3962,40 @@ x = 2
     }
 
     #[test]
+    fn 八种基本固定参数保留类型并拒绝其他签名() {
+        for type_name in [
+            "整数",
+            "小数",
+            "字符串",
+            "布尔",
+            "数组",
+            "字典",
+            "字节",
+            "字符",
+        ] {
+            let source = format!("定义 函数 f({type_name} x)\n返回 x\n结束\n");
+            let (program, analysis) = fixture(&source);
+            let function = lower_first(&program, &analysis).unwrap();
+            assert_eq!(function.params[0].type_name, type_name);
+            assert!(!function.params[0].variadic);
+            assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+            validate_module(&module_with(function, analysis)).unwrap();
+        }
+
+        for type_name in ["状态", "错误", "空"] {
+            assert_rejected(
+                &format!("定义 函数 f({type_name} x)\n返回 0\n结束\n"),
+                "基本运行时检查白名单",
+            );
+        }
+
+        let (mut program, analysis) = fixture("定义 函数 f(整数 x)\n返回 x\n结束\n");
+        program.functions[0].params[0].type_name = "整数|字符串".to_string();
+        let error = lower_first(&program, &analysis).unwrap_err();
+        assert!(error.to_string().contains("基本运行时检查白名单"));
+    }
+
+    #[test]
     fn 未类型化末尾variadic保留元数据并拒绝畸形签名() {
         let (mut program, analysis) =
             fixture("定义 函数 f(任意 首项，任意... 其余)\n返回 其余\n结束\n");
@@ -3974,7 +4012,7 @@ x = 2
 
         assert_rejected(
             "定义 函数 f(整数... 数)\n返回 0\n结束\n",
-            "类型化参数尚未纳入 MIR 运行时检查表示",
+            "类型化 variadic 的逐元素运行时检查尚未支持",
         );
     }
 
@@ -5275,7 +5313,7 @@ x = 2
     #[test]
     fn 不支持的类型运算调用和控制流均显式失败() {
         let cases = [
-            ("定义 函数 f(整数 x)\n返回 x\n结束\n", "类型化参数"),
+            ("定义 函数 f(状态 x)\n返回 x\n结束\n", "参数类型尚未纳入"),
             (
                 "定义 函数 f(任意 x)\n返回 打印(x)\n结束\n",
                 "调用分类为 RuntimeFallback",
