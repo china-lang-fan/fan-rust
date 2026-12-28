@@ -113,6 +113,7 @@ pub fn execute_named_with_runtime(
     check_arity(function, &args)?;
     check_argument_types(function, &args)
         .map_err(|error| format!("函数 {} 参数无效：{error}", function.name))?;
+    check_return_signature(function)?;
     let mut frames = vec![make_frame(function_index, function, args)];
     let mut steps = 0usize;
 
@@ -213,6 +214,8 @@ pub fn execute_named_with_runtime(
                     .map_err(|error| format!("调用 {} 时参数无效：{error}", callee.name))?;
                 check_argument_types(callee, &call_args)
                     .map_err(|error| format!("调用 {} 时参数类型无效：{error}", callee.name))?;
+                check_return_signature(callee)
+                    .map_err(|error| format!("调用 {} 时返回契约无效：{error}", callee.name))?;
                 if frames.len() >= MAX_CALL_DEPTH {
                     return Err(format!(
                         "调用深度超过 {MAX_CALL_DEPTH} 层，当前函数 {}，调用位置 {:?}",
@@ -263,7 +266,8 @@ pub fn execute_named_with_runtime(
                 frame.instruction_index = 0;
             }
             Some(MirTerminator::Return {
-                values: returned, ..
+                values: returned,
+                pos: return_pos,
             }) => {
                 if returned.is_empty() {
                     return Err("测试执行器不支持手工构造的空 values Return".to_string());
@@ -272,6 +276,7 @@ pub fn execute_named_with_runtime(
                     .iter()
                     .map(|value| read_value(&frame.values, *value))
                     .collect::<Result<Vec<_>, _>>()?;
+                check_return_values(function, &values, *return_pos)?;
                 let value = match values.as_slice() {
                     [value] => value.clone(),
                     values => Object::tuple(values.to_vec()),
@@ -361,11 +366,15 @@ fn check_argument_types(function: &MirFunction, args: &[Object]) -> Result<(), S
     Ok(())
 }
 
-fn check_supported_param_type(param: &fan_mir::MirParam) -> Result<(), String> {
-    if matches!(
-        param.type_name.as_str(),
+fn is_supported_primitive_type(type_name: &str) -> bool {
+    matches!(
+        type_name,
         "" | "整数" | "小数" | "字符串" | "布尔" | "数组" | "字典" | "字符" | "字节"
-    ) {
+    )
+}
+
+fn check_supported_param_type(param: &fan_mir::MirParam) -> Result<(), String> {
+    if is_supported_primitive_type(&param.type_name) {
         Ok(())
     } else {
         Err(format!(
@@ -377,26 +386,31 @@ fn check_supported_param_type(param: &fan_mir::MirParam) -> Result<(), String> {
 
 fn check_value_type(param: &fan_mir::MirParam, value: &Object) -> Result<(), String> {
     check_supported_param_type(param)?;
-    if param.type_name.is_empty() {
+    check_declared_value(&param.type_name, value, || format!("参数 {}", param.name))
+}
+
+fn check_declared_value(
+    type_name: &str,
+    value: &Object,
+    context: impl Fn() -> String,
+) -> Result<(), String> {
+    if type_name.is_empty() {
         return Ok(());
     }
     if let Object::Named(_) = value {
         return Err(format!(
-            "参数 {} 的 Named 包装不在受限基本类型检查子集",
-            param.name
+            "{} 的 Named 包装不在受限基本类型检查子集",
+            context()
         ));
     }
-    if param.type_name == "字节" {
+    if type_name == "字节" {
         if let Object::Int(value) = value {
             if !(0..=255).contains(value) {
-                return Err(format!(
-                    "参数 {} 字节超出范围：{value}（允许 0–255）",
-                    param.name
-                ));
+                return Err(format!("{} 字节超出范围：{value}（允许 0–255）", context()));
             }
         }
     }
-    let matches = match param.type_name.as_str() {
+    let matches = match type_name {
         "整数" => matches!(value, Object::Int(_)),
         "小数" => matches!(value, Object::Float(_)),
         "字符串" => matches!(value, Object::Str(_)),
@@ -410,7 +424,7 @@ fn check_value_type(param: &fan_mir::MirParam, value: &Object) -> Result<(), Str
             _ => false,
         },
         "" => true,
-        _ => unreachable!("参数类型已由 check_supported_param_type 验证"),
+        _ => unreachable!("调用方应先验证声明类型"),
     };
     if !matches {
         let actual = match value {
@@ -425,9 +439,48 @@ fn check_value_type(param: &fan_mir::MirParam, value: &Object) -> Result<(), Str
             other => format!("{}（{other:?}）", other.kind()),
         };
         return Err(format!(
-            "参数 {} 类型不匹配：声明为 {}，实际为 {actual}",
-            param.name, param.type_name
+            "{} 类型不匹配：声明为 {type_name}，实际为 {actual}",
+            context()
         ));
+    }
+    Ok(())
+}
+
+fn check_return_signature(function: &MirFunction) -> Result<(), String> {
+    match function.return_types.as_slice() {
+        [] => Ok(()),
+        [type_name] if is_supported_primitive_type(type_name) && !type_name.is_empty() => Ok(()),
+        [type_name] => Err(format!(
+            "函数 {} 的返回类型 {type_name} 不在受限基本类型检查子集",
+            function.name
+        )),
+        types => Err(format!(
+            "函数 {} 声明了 {} 个返回类型；多返回值契约尚未支持",
+            function.name,
+            types.len()
+        )),
+    }
+}
+
+fn check_return_values(
+    function: &MirFunction,
+    values: &[Object],
+    pos: fan_ast::Position,
+) -> Result<(), String> {
+    if function.return_types.is_empty() {
+        return Ok(());
+    }
+    if values.len() != function.return_types.len() {
+        return Err(format!(
+            "函数 {} 返回值数量不符：声明 {} 个，实际 {} 个（Return 位置 {pos:?}）",
+            function.name,
+            function.return_types.len(),
+            values.len()
+        ));
+    }
+    for (index, (type_name, value)) in function.return_types.iter().zip(values).enumerate() {
+        check_declared_value(type_name, value, || format!("第 {} 个返回值", index + 1))
+            .map_err(|error| format!("函数 {} 返回无效（位置 {pos:?}）：{error}", function.name))?;
     }
     Ok(())
 }

@@ -119,8 +119,15 @@ pub fn lower_straight_line_function(
     {
         return reject("只有最后一个参数可以是可变参数");
     }
-    if !function.return_types.is_empty() {
-        return reject("返回类型标注的运行时检查尚未纳入 MIR");
+    if function.return_types.len() > 1 {
+        return reject("多返回类型的数量与 ABI 契约尚未支持");
+    }
+    if let Some(return_type) = function.return_types.first() {
+        if primitive_type_target(return_type).is_none() {
+            return reject(&format!(
+                "返回类型尚未纳入 MIR 基本运行时检查白名单：{return_type}"
+            ));
+        }
     }
     if function.native.is_some() {
         return reject("native 函数尚未支持");
@@ -149,7 +156,21 @@ pub fn lower_straight_line_function(
             terminator: None,
         }],
     };
-    lower.run()
+    let mir_function = lower.run()?;
+    if mir_function.return_types.len() == 1 {
+        for block in &mir_function.blocks {
+            if let Some(MirTerminator::Return { values, pos }) = &block.terminator {
+                if values.len() != 1 {
+                    return Err(MirLowerError::new(
+                        *pos,
+                        "单值基本返回类型要求每个 Return 恰好返回一个值",
+                    )
+                    .in_function(function, function_index));
+                }
+            }
+        }
+    }
+    Ok(mir_function)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3993,6 +4014,43 @@ x = 2
     }
 
     #[test]
+    fn 单值基本返回类型保留并拒绝多值或复杂契约() {
+        for type_name in [
+            "整数",
+            "小数",
+            "字符串",
+            "布尔",
+            "数组",
+            "字典",
+            "字节",
+            "字符",
+        ] {
+            let source = format!("定义 函数 f(任意 x) -> {type_name}\n返回 x\n结束\n");
+            let (program, analysis) = fixture(&source);
+            let function = lower_first(&program, &analysis).unwrap();
+            assert_eq!(function.return_types, vec![type_name]);
+            validate_module(&module_with(function.clone(), analysis.clone())).unwrap();
+            assert_eq!(lower_first(&program, &analysis).unwrap(), function);
+        }
+
+        for (return_types, fragment) in [
+            (vec!["状态".to_string()], "基本运行时检查白名单"),
+            (vec!["错误".to_string()], "基本运行时检查白名单"),
+            (vec!["整数".to_string(), "字符串".to_string()], "多返回类型"),
+        ] {
+            let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n返回 x\n结束\n");
+            program.functions[0].return_types = return_types;
+            let error = lower_first(&program, &analysis).unwrap_err();
+            assert!(error.to_string().contains(fragment), "{error}");
+        }
+
+        let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n返回 x, 1\n结束\n");
+        program.functions[0].return_types = vec!["整数".to_string()];
+        let error = lower_first(&program, &analysis).unwrap_err();
+        assert!(error.to_string().contains("恰好返回一个值"), "{error}");
+    }
+
+    #[test]
     fn 未类型化末尾variadic保留元数据并拒绝畸形签名() {
         let (mut program, analysis) =
             fixture("定义 函数 f(任意 首项，任意... 其余)\n返回 其余\n结束\n");
@@ -5363,7 +5421,7 @@ x = 2
         let (mut program, analysis) = fixture("定义 函数 f(任意 x)\n返回 x\n结束\n");
         let original = program.functions[0].clone();
 
-        program.functions[0].return_types = vec!["整数".to_string()];
+        program.functions[0].return_types = vec!["状态".to_string()];
         let error = lower_first(&program, &analysis).unwrap_err();
         assert!(error.to_string().contains("返回类型"), "{error}");
 
