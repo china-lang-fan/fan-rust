@@ -101,15 +101,12 @@ pub fn lower_straight_line_function(
         Err(MirLowerError::new(function.pos, message).in_function(function, function_index))
     };
     if let Some(param) = function.params.iter().find(|param| {
-        !param.type_name.is_empty()
-            && (param.variadic || primitive_type_target(&param.type_name).is_none())
+        !param.type_name.is_empty() && primitive_type_target(&param.type_name).is_none()
     }) {
-        let reason = if param.variadic && primitive_type_target(&param.type_name).is_some() {
-            "类型化 variadic 的逐元素运行时检查尚未支持"
-        } else {
-            "参数类型尚未纳入 MIR 基本运行时检查白名单"
-        };
-        return reject(&format!("{reason}：{}", param.type_name));
+        return reject(&format!(
+            "参数类型尚未纳入 MIR 基本运行时检查白名单：{}",
+            param.type_name
+        ));
     }
     if function.params.iter().any(|param| param.default.is_some()) {
         return reject("默认参数尚未支持");
@@ -4010,9 +4007,25 @@ x = 2
         let error = lower_first(&program, &analysis).unwrap_err();
         assert!(error.to_string().contains("只有最后一个参数"), "{error}");
 
+        let (program, analysis) =
+            fixture("定义 函数 f(任意 首项，整数... 其余)\n返回 其余\n结束\n");
+        let typed = lower_first(&program, &analysis).unwrap();
+        assert_eq!(typed.params[1].type_name, "整数");
+        assert!(typed.params[1].variadic);
+        validate_module(&module_with(typed, analysis.clone())).unwrap();
+
+        let (mut union_program, union_analysis) =
+            fixture("定义 函数 f(整数... xs)\n返回 xs\n结束\n");
+        union_program.functions[0].params[0].type_name = "整数|字符串".to_string();
+        let error = lower_first(&union_program, &union_analysis).unwrap_err();
+        assert!(
+            error.to_string().contains("基本运行时检查白名单"),
+            "{error}"
+        );
+
         assert_rejected(
-            "定义 函数 f(整数... 数)\n返回 0\n结束\n",
-            "类型化 variadic 的逐元素运行时检查尚未支持",
+            "定义 函数 f(状态... 数)\n返回 0\n结束\n",
+            "基本运行时检查白名单",
         );
     }
 

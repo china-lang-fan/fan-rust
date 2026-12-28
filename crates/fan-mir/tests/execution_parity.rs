@@ -924,15 +924,94 @@ fn 基本参数错误在入口和每次直接call前明确失败() {
     let error = execute(&unknown, vec![Object::Int(1)]).unwrap_err();
     assert!(error.contains("不在受限基本类型检查子集"), "{error}");
 
-    let mut typed_variadic =
+    let mut unknown_variadic =
         lower_source("定义 函数 f(任意 首项, 任意... 其余)\n返回 其余\n结束\n");
-    typed_variadic.functions[0].params[1].type_name = "整数".to_string();
+    unknown_variadic.functions[0].params[1].type_name = "状态".to_string();
+    let error = execute(&unknown_variadic, vec![Object::Int(1)]).unwrap_err();
+    assert!(error.contains("rest"), "{error}");
+    assert!(error.contains("不在受限基本类型检查子集"), "{error}");
+}
+
+#[test]
+fn 基本类型化variadic逐元素检查并与参考引擎一致() {
+    for (type_name, value) in [
+        ("整数", Object::Int(1)),
+        ("小数", Object::Float(1.5)),
+        ("字符串", Object::string("凡")),
+        ("布尔", Object::Bool(true)),
+        ("数组", Object::array(vec![Object::Int(1)])),
+        ("字典", Object::Dict(fan_object::FanDict::new())),
+        ("字符", Object::Char('凡')),
+        ("字节", Object::Byte(7)),
+    ] {
+        let source = format!("定义 函数 f({type_name}... xs)\n返回 xs\n结束\n");
+        assert_object_parity(&source, &[value]);
+    }
+
+    let byte_source = "定义 函数 f(字节... xs)\n返回 xs\n结束\n";
+    for args in [
+        vec![],
+        vec![Object::Int(0), Object::Byte(7), Object::Int(255)],
+    ] {
+        assert_object_parity(byte_source, &args);
+    }
+
+    let source = "\
+定义 函数 f(整数 n, 整数... xs)
+    如果 n 小于等于 0 那么
+        返回 xs
+    结束
+    返回 f(n 减 1, ...xs)
+结束
+";
+    let module = lower_source(source);
+    for n in [0, 1, 3] {
+        let args = vec![Object::Int(n), Object::Int(7), Object::Int(8)];
+        let expected = assert_object_parity(source, &args);
+        for _ in 0..2 {
+            assert_eq!(execute(&module, args.clone()).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn 类型化variadic错误在打包和函数体前明确失败() {
+    let source = lower_source("定义 函数 f(整数... xs)\n返回 xs\n结束\n");
     let error = execute(
-        &typed_variadic,
-        vec![Object::Int(1), Object::string("rest")],
+        &source,
+        vec![Object::Int(1), Object::string("bad"), Object::Int(3)],
     )
     .unwrap_err();
-    assert!(error.contains("typed variadic 尚未支持"), "{error}");
+    assert!(error.contains("rest 元素 1"), "{error}");
+    assert!(error.contains("声明为 整数"), "{error}");
+
+    let byte = lower_source("定义 函数 f(字节... xs)\n返回 xs\n结束\n");
+    let error = execute(&byte, vec![Object::Byte(1), Object::Int(256)]).unwrap_err();
+    assert!(error.contains("rest 元素 1"), "{error}");
+    assert!(error.contains("字节超出范围"), "{error}");
+
+    let named = execute(&source, vec![Object::named("状态", Object::Int(1))]).unwrap_err();
+    assert!(named.contains("rest 元素 0"), "{named}");
+    assert!(named.contains("Named 包装"), "{named}");
+
+    let recursive = lower_source(
+        "\
+定义 函数 f(整数 n, 整数... xs)
+    如果 n 等于 0 那么
+        返回 f(n, \"bad\")
+    结束
+    返回 xs
+结束
+",
+    );
+    let error = execute(&recursive, vec![Object::Int(0)]).unwrap_err();
+    assert!(error.contains("调用 f 时参数类型无效"), "{error}");
+    assert!(error.contains("rest 元素 0"), "{error}");
+
+    let arity = lower_source("定义 函数 f(整数 n, 整数... xs)\n返回 xs\n结束\n");
+    let error = execute(&arity, vec![]).unwrap_err();
+    assert!(error.contains("参数数量不符"), "{error}");
+    assert!(!error.contains("类型不匹配"), "{error}");
 }
 
 #[test]

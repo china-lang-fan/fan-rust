@@ -345,78 +345,89 @@ fn check_arity(function: &MirFunction, args: &[Object]) -> Result<(), String> {
 
 fn check_argument_types(function: &MirFunction, args: &[Object]) -> Result<(), String> {
     let variadic = function.params.last().is_some_and(|param| param.variadic);
-    if variadic
-        && !function
-            .params
-            .last()
-            .expect("variadic 参数应存在")
-            .type_name
-            .is_empty()
-    {
-        return Err(format!(
-            "函数 {} 的 typed variadic 尚未支持，不能跳过 rest 元素检查",
-            function.name
-        ));
-    }
     let fixed = function.params.len() - usize::from(variadic);
     for (param, value) in function.params.iter().take(fixed).zip(args) {
-        if param.type_name == "字节" {
-            if let Object::Int(value) = value {
-                if !(0..=255).contains(value) {
-                    return Err(format!(
-                        "参数 {} 字节超出范围：{value}（允许 0–255）",
-                        param.name
-                    ));
-                }
-            }
+        check_value_type(param, value)?;
+    }
+    if variadic {
+        let param = function.params.last().expect("variadic 参数应存在");
+        check_supported_param_type(param)
+            .map_err(|error| format!("variadic rest 类型契约无效：{error}"))?;
+        for (index, value) in args[fixed..].iter().enumerate() {
+            check_value_type(param, value)
+                .map_err(|error| format!("rest 元素 {index} 无效：{error}"))?;
         }
-        if let Object::Named(_) = value {
-            if !param.type_name.is_empty() {
+    }
+    Ok(())
+}
+
+fn check_supported_param_type(param: &fan_mir::MirParam) -> Result<(), String> {
+    if matches!(
+        param.type_name.as_str(),
+        "" | "整数" | "小数" | "字符串" | "布尔" | "数组" | "字典" | "字符" | "字节"
+    ) {
+        Ok(())
+    } else {
+        Err(format!(
+            "参数 {} 的类型 {} 不在受限基本类型检查子集",
+            param.name, param.type_name
+        ))
+    }
+}
+
+fn check_value_type(param: &fan_mir::MirParam, value: &Object) -> Result<(), String> {
+    check_supported_param_type(param)?;
+    if param.type_name.is_empty() {
+        return Ok(());
+    }
+    if let Object::Named(_) = value {
+        return Err(format!(
+            "参数 {} 的 Named 包装不在受限基本类型检查子集",
+            param.name
+        ));
+    }
+    if param.type_name == "字节" {
+        if let Object::Int(value) = value {
+            if !(0..=255).contains(value) {
                 return Err(format!(
-                    "参数 {} 的 Named 包装不在受限基本类型检查子集",
+                    "参数 {} 字节超出范围：{value}（允许 0–255）",
                     param.name
                 ));
             }
-            continue;
         }
-        let matches = match param.type_name.as_str() {
-            "" => true,
-            "整数" => matches!(value, Object::Int(_)),
-            "小数" => matches!(value, Object::Float(_)),
-            "字符串" => matches!(value, Object::Str(_)),
-            "布尔" => matches!(value, Object::Bool(_)),
-            "数组" => matches!(value, Object::Array(_)),
-            "字典" => matches!(value, Object::Dict(_)),
-            "字符" => matches!(value, Object::Char(_)),
-            "字节" => match value {
-                Object::Byte(_) => true,
-                Object::Int(value) => (0..=255).contains(value),
-                _ => false,
-            },
-            other => {
-                return Err(format!(
-                    "参数 {} 的类型 {other} 不在受限基本类型检查子集",
-                    param.name
-                ));
-            }
+    }
+    let matches = match param.type_name.as_str() {
+        "整数" => matches!(value, Object::Int(_)),
+        "小数" => matches!(value, Object::Float(_)),
+        "字符串" => matches!(value, Object::Str(_)),
+        "布尔" => matches!(value, Object::Bool(_)),
+        "数组" => matches!(value, Object::Array(_)),
+        "字典" => matches!(value, Object::Dict(_)),
+        "字符" => matches!(value, Object::Char(_)),
+        "字节" => match value {
+            Object::Byte(_) => true,
+            Object::Int(value) => (0..=255).contains(value),
+            _ => false,
+        },
+        "" => true,
+        _ => unreachable!("参数类型已由 check_supported_param_type 验证"),
+    };
+    if !matches {
+        let actual = match value {
+            Object::Int(value) => format!("整数 {value}"),
+            Object::Float(value) => format!("小数 {value}"),
+            Object::Str(_) => "字符串".to_string(),
+            Object::Bool(_) => "布尔".to_string(),
+            Object::Byte(value) => format!("字节 {value}"),
+            Object::Char(value) => format!("字符 {value}"),
+            Object::Array(_) => "数组".to_string(),
+            Object::Dict(_) => "字典".to_string(),
+            other => format!("{}（{other:?}）", other.kind()),
         };
-        if !matches {
-            let actual = match value {
-                Object::Int(value) => format!("整数 {value}"),
-                Object::Float(value) => format!("小数 {value}"),
-                Object::Str(_) => "字符串".to_string(),
-                Object::Bool(_) => "布尔".to_string(),
-                Object::Byte(value) => format!("字节 {value}"),
-                Object::Char(value) => format!("字符 {value}"),
-                Object::Array(_) => "数组".to_string(),
-                Object::Dict(_) => "字典".to_string(),
-                other => format!("{}（{other:?}）", other.kind()),
-            };
-            return Err(format!(
-                "参数 {} 类型不匹配：声明为 {}，实际为 {actual}",
-                param.name, param.type_name
-            ));
-        }
+        return Err(format!(
+            "参数 {} 类型不匹配：声明为 {}，实际为 {actual}",
+            param.name, param.type_name
+        ));
     }
     Ok(())
 }
